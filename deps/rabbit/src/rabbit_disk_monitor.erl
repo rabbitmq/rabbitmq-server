@@ -322,7 +322,8 @@ internal_update(#state{limit = DataDirLimit,
                        alarmed_queue_types = AlarmedQTs} = State) ->
     DiskFree = get_disk_free(State),
     DataDirFree = maps:get(Dir, DiskFree, 'NaN'),
-    %% note: 'NaN' is considered to be less than a number
+    %% note: 'NaN' sorts after every number, so 'NaN' < DataDirLimit is false
+    %% and no alarm is raised while the free space is unknown
     NewAlarmed = DataDirFree < DataDirLimit,
     case {Alarmed, NewAlarmed} of
         {false, true} ->
@@ -401,6 +402,9 @@ alarmed_mounts(Mounts) ->
     maps:fold(
       fun (Path, #mount{available = Available,
                         limit = Limit}, Acc) when Available < Limit ->
+              %% Note: 'NaN' < Limit is false (numbers sort before atoms),
+              %% so a mount without disk information raises no alarm, as for
+              %% the data directory.
               sets:add_element(Path, Acc);
           (_Path, _Mount, Acc) ->
               Acc
@@ -413,6 +417,9 @@ alarmed_queue_types(MountPoints) ->
       fun (_Path, #mount{available = Available,
                          limit = Limit,
                          queue_types = QTs}, Acc) when Available < Limit ->
+              %% Note: 'NaN' < Limit is false (numbers sort before atoms),
+              %% so a mount without disk information raises no alarm, as for
+              %% the data directory.
               sets:union(QTs, Acc);
           (_Path, _Mount, Acc) ->
               Acc
