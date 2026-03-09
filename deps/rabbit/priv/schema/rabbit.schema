@@ -1265,6 +1265,22 @@ fun(Conf) ->
                            cuttlefish:invalid(
                              lists:flatten(io_lib:format("~p is invalid", [Other])))
                    end, #{}, Settings),
+            maps:foreach(
+              fun(Idx, Entry) ->
+                      %% All four fields are required by the pattern match in
+                      %% rabbit_disk_monitor:mounts/0, and `name' by the
+                      %% uniqueness check below, so check them first.
+                      Required = [name, mount, limit, queue_types],
+                      Missing = [K || K <- Required, not maps:is_key(K, Entry)],
+                      case Missing of
+                          [] -> ok;
+                          _ ->
+                              cuttlefish:invalid(
+                                lists:flatten(io_lib:format(
+                                  "disk_free_limits.~b is missing required fields: ~p",
+                                  [Idx, Missing])))
+                      end
+              end, Ls),
             maps:fold(
               fun(_Idx, #{name := Name}, Names) ->
                       case sets:is_element(Name, Names) of
