@@ -13,11 +13,13 @@ define PROJECT_ENV
 	    {retained_message_store, rabbit_mqtt_retained_msg_store_dets},
 	    %% only used by DETS store
 	    {retained_message_store_dets_sync_interval, 2000},
+	    {retained_message_store_replay_limit, 10000},
 	    %% per virtual host limits, both accept 'infinity'
 	    {retained_message_store_max_messages, 100000},
 	    %% 1 GB
 	    {retained_message_store_max_size_bytes, 1073741824},
 	    {prefetch, 10},
+	    {classic_queue_priorities, false},
 	    {ssl_listeners, []},
 	    {tcp_listeners, [1883]},
 	    {num_tcp_acceptors, 10},
@@ -49,7 +51,7 @@ BUILD_WITHOUT_QUIC=1
 export BUILD_WITHOUT_QUIC
 
 LOCAL_DEPS = ssl
-DEPS = ranch rabbit amqp10_common
+DEPS = ranch rabbit amqp10_common gen_batch_server
 TEST_DEPS = cowlib emqtt ct_helper rabbitmq_ct_helpers rabbitmq_ct_client_helpers rabbitmq_management amqp_client rabbitmq_consistent_hash_exchange rabbitmq_amqp_client rabbitmq_stomp rabbitmq_stream rabbitmq_federation
 
 PLT_APPS += rabbitmq_cli $(ELIXIR_ERL_EBIN)
@@ -110,7 +112,7 @@ define ct_master.erl
 	end
 endef
 
-PARALLEL_CT_SET_1_A = auth retainer federation disconnect_on_unauthorized
+PARALLEL_CT_SET_1_A = auth retainer retainer_sup retained_store retained_store_api retained_store_contract retained_write retained_fetch retained_quota federation disconnect_on_unauthorized
 PARALLEL_CT_SET_1_B = cluster command config_schema mc_mqtt packet_fragment \
     packet_prop packet_validation processor protocol_interop proxy_protocol rabbit_mqtt_confirms \
     reader util

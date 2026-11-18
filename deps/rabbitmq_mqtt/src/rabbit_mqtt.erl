@@ -28,7 +28,7 @@ start(normal, []) ->
     persist_static_configuration(),
     {ok, Listeners} = application:get_env(tcp_listeners),
     {ok, SslListeners} = application:get_env(ssl_listeners),
-    Result = rabbit_mqtt_sup:start_link({Listeners, SslListeners}, []),
+    Result = rabbit_mqtt_sup_sup:start_link({Listeners, SslListeners}),
     EMPid = case rabbit_event:start_link() of
                 {ok, Pid}                       -> Pid;
                 {error, {already_started, Pid}} -> Pid
@@ -39,6 +39,7 @@ start(normal, []) ->
     Result.
 
 stop(_) ->
+    rabbit_mqtt_retained_msg_store:reset_wildcard_replay(),
     rabbit_mqtt_sup:stop_listeners(),
     rabbit_msg_interceptor:remove(mqtt_message_interceptors()).
 
@@ -96,6 +97,7 @@ init_global_counters(ProtoVer) ->
     rabbit_msg_size_metrics:init(ProtoVer).
 
 persist_static_configuration() ->
+    ok = rabbit_mqtt_retained_msg_store:init_wildcard_replay_support(),
     rabbit_mqtt_util:init_sparkplug(),
 
     {ok, Exchange} = application:get_env(?APP_NAME, exchange),

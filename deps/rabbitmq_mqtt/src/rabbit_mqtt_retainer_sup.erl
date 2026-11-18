@@ -24,12 +24,20 @@
 start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 
--spec start_child_for_vhost(rabbit_types:vhost()) -> pid().
+-spec start_child_for_vhost(rabbit_types:vhost()) -> pid() | {error, term()}.
 start_child_for_vhost(VHost)
   when is_binary(VHost) ->
-    case supervisor:start_child(?MODULE, child_spec(VHost)) of
-        {ok, Pid}                       -> Pid;
-        {error, {already_started, Pid}} -> Pid
+    case rabbit_mqtt_retainer:whereis(VHost) of
+        undefined ->
+            try supervisor:start_child(?MODULE, child_spec(VHost)) of
+                {ok, Pid} when is_pid(Pid) -> Pid;
+                {error, {already_started, Pid}} -> Pid;
+                %% A stopped child is a vhost whose files are being deleted.
+                {error, already_present} -> {error, vhost_being_deleted};
+                {error, _} = Error -> Error
+            catch exit:Reason -> {error, Reason}
+            end;
+        Pid -> Pid
     end.
 
 -spec delete_child_for_vhost(rabbit_types:vhost()) -> rabbit_types:ok_or_error(any()).
@@ -40,6 +48,7 @@ delete_child_for_vhost(VHost) ->
     %% start cannot open them.
     Result = delete_storage(VHost),
     _ = Running andalso supervisor:delete_child(?MODULE, VHost),
+    ok = rabbit_mqtt_retained_metrics:delete_vhost(VHost),
     Result.
 
 %% Also matches files of other backends and the `.TMP` file of a DETS repair.
@@ -87,6 +96,7 @@ delete_orphaned_storage() ->
     {ok, {supervisor:sup_flags(),
           [supervisor:child_spec()]}}.
 init([]) ->
+    ok = rabbit_mqtt_retained_metrics:init(),
     {ok, {#{intensity => 5,
             period => 5},
           child_specs(rabbit_vhost:list_names())
