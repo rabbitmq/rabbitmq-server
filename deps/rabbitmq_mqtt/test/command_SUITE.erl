@@ -15,6 +15,8 @@
 -import(util, [connect/3, connect/4]).
 
 -define(COMMAND, 'Elixir.RabbitMQ.CLI.Ctl.Commands.ListMqttConnectionsCommand').
+-define(PURGE_COMMAND, 'Elixir.RabbitMQ.CLI.Ctl.Commands.MqttRetainedStorePurgeCommand').
+-define(STATUS_COMMAND, 'Elixir.RabbitMQ.CLI.Diagnostics.Commands.MqttRetainedStoreStatusCommand').
 
 all() ->
     [
@@ -25,7 +27,7 @@ all() ->
 
 groups() ->
     [
-     {unit, [], [merge_defaults]},
+     {unit, [], [merge_defaults, retained_store_status, retained_store_purge]},
      {v4, [], [run]},
      {v5, [], [run,
                user_property]}
@@ -81,6 +83,50 @@ merge_defaults(_Config) ->
     {[<<"other_key">>], #{verbose := false}} =
         ?COMMAND:merge_defaults([<<"other_key">>], #{verbose => false}).
 
+
+retained_store_purge(Config) ->
+    Node = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
+    {[], Opts} = ?PURGE_COMMAND:merge_defaults([], #{node => Node, timeout => 10_000}),
+    ?assertMatch(#{vhost := <<"/">>}, Opts),
+    ?assertEqual(ok, ?PURGE_COMMAND:validate([], Opts)),
+    ?assertEqual({validation_failure, too_many_args}, ?PURGE_COMMAND:validate([<<"extra">>], Opts)),
+    ?assertEqual({error, {no_such_vhost, <<"missing">>}},
+                 ?PURGE_COMMAND:run([], Opts#{vhost => <<"missing">>})),
+    C = connect(<<"purge-publisher">>, [{mqtt_version, v5} | Config], []),
+    try
+        {ok, _} = emqtt:publish(C, <<"purge/a">>, <<"value">>, [{qos, 1}, {retain, true}]),
+        Pid = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_mqtt_retainer_sup, start_child_for_vhost, [<<"/">>]),
+        ?assertMatch([_], rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_mqtt_retainer, fetch, [Pid, <<"purge/a">>])),
+        {ok, _} = rabbit_ct_broker_helpers:rabbitmqctl(Config, 0, ["mqtt_retained_store_purge", "-p", "/"]),
+        ?assertEqual([], rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_mqtt_retainer, fetch, [Pid, <<"purge/a">>])),
+        ?assertEqual(ok, ?PURGE_COMMAND:run([], Opts))
+    after emqtt:disconnect(C) end.
+
+retained_store_status(Config) ->
+    Node = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
+    Opts = #{node => Node, timeout => 10_000},
+    ?assertEqual(ok, ?STATUS_COMMAND:validate([], Opts)),
+    ?assertEqual({validation_failure, too_many_args}, ?STATUS_COMMAND:validate([<<"extra">>], Opts)),
+    ?assertEqual(<<"mqtt_retained_store_status">>, ?STATUS_COMMAND:usage()),
+    Previous = rabbit_ct_broker_helpers:rpc(Config, 0, application, get_env,
+                                           [rabbitmq_mqtt, retained_message_store]),
+    try
+        lists:foreach(fun(Mod) ->
+            ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env,
+                                             [rabbitmq_mqtt, retained_message_store, Mod]),
+            ?assertEqual([[{<<"Store Module">>, Mod}]], ?STATUS_COMMAND:run([], Opts)),
+            {ok, Output} = rabbit_ct_broker_helpers:rabbitmq_diagnostics(
+                             Config, 0, ["mqtt_retained_store_status"]),
+            ?assertNotEqual(nomatch, string:find(Output, atom_to_list(Mod)))
+        end, [rabbit_mqtt_retained_msg_store_dets, rabbit_mqtt_retained_msg_store_ets])
+    after
+        case Previous of
+            {ok, Value} -> rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env,
+                                                       [rabbitmq_mqtt, retained_message_store, Value]);
+            undefined -> rabbit_ct_broker_helpers:rpc(Config, 0, application, unset_env,
+                                                     [rabbitmq_mqtt, retained_message_store])
+        end
+    end.
 
 run(Config) ->
     Node = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
