@@ -25,7 +25,7 @@ init([]) ->
 
 handle_event({event, vhost_created, Info, _, _}, ?STATE) ->
     Name = pget(name, Info),
-    try rabbit_mqtt_retainer_sup:start_child_for_vhost(Name)
+    _ = try rabbit_mqtt_retainer_sup:start_child_for_vhost(Name)
     catch Class:Reason ->
               ?LOG_ERROR("Failed to start MQTT retained message store for vhost '~ts': ~tp:~tp",
                          [Name, Class, Reason])
@@ -58,4 +58,11 @@ delete_retained_msg_store_cluster_wide(VHost) ->
          ({Node, Error}) ->
               ?LOG_WARNING("Failed to delete MQTT retained message store for vhost '~ts' "
                            "on node ~ts: ~tp", [VHost, Node, Error])
-      end, lists:zip(Nodes, Results)).
+      end, lists:zip(Nodes, Results)),
+    case rabbit_mqtt_retained_msg_store:delete_vhost(VHost) of
+        ok ->
+            ok;
+        {error, Reason} ->
+            ?LOG_WARNING("Failed to delete MQTT retained messages of vhost '~ts': ~tp",
+                         [VHost, Reason])
+    end.

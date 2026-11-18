@@ -43,13 +43,6 @@ init([{Listeners, SslListeners0}]) ->
          type => worker
         },
        #{
-         id => rabbit_mqtt_retainer_sup,
-         start => {rabbit_mqtt_retainer_sup, start_link, []},
-         restart => transient,
-         shutdown => ?SUPERVISOR_WAIT,
-         type => supervisor
-        },
-       #{
          id => rabbit_mqtt_qos0_queue_cleanup,
          start => {rabbit_mqtt_qos0_queue_cleanup, start_link, []},
          restart => permanent,

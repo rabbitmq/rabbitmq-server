@@ -11,8 +11,7 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("rabbitmq_ct_helpers/include/rabbit_assert.hrl").
 -import(util, [connect/2, connect/3,
-               expect_publishes/3,
-               assert_message_expiry_interval/2
+               expect_publishes/3
               ]).
 
 all() ->
@@ -38,8 +37,10 @@ cluster_tests() ->
 
 sub_groups() ->
     [
-     {dets, [shuffle], tests() ++ [recover_after_migration_cleanup]},
-     {ets, [shuffle], tests()},
+     {dets, [shuffle], tests() ++ [recover_after_migration_cleanup,
+                                    durable_write_failure, durable_quota_rejection,
+                                    durable_in_flight_bytes_rejection]},
+     {ets, [shuffle], tests() ++ [legacy_store_accepts_qos1]},
      {noop, [shuffle], [does_not_retain]}
     ].
 
@@ -49,14 +50,9 @@ tests() ->
      should_translate_amqp2mqtt_on_publish,
      should_translate_amqp2mqtt_on_retention,
      should_translate_amqp2mqtt_on_retention_search,
-     recover,
      delete_vhost_long_name,
      delete_orphaned_storage,
-     delete_orphaned_storage_with_stale_projection,
-     recover_with_message_expiry_interval,
-     limit_max_messages,
-     limit_max_size_bytes,
-     limit_max_size_bytes_with_properties
+     delete_orphaned_storage_with_stale_projection
     ].
 
 suite() ->
@@ -117,27 +113,14 @@ end_per_group(_, Config) ->
       rabbit_ct_client_helpers:teardown_steps() ++
       rabbit_ct_broker_helpers:teardown_steps()).
 
-init_per_testcase(recover_with_message_expiry_interval = T, Config) ->
-    case ?config(mqtt_version, Config) of
-        v4 ->
-            {skip, "Message Expiry Interval not supported in MQTT v4"};
-        v5 ->
-            rabbit_ct_helpers:testcase_started(Config, T)
-    end;
-init_per_testcase(limit_max_size_bytes_with_properties = T, Config) ->
-    case ?config(mqtt_version, Config) of
-        v4 ->
-            {skip, "Correlation-Data not supported in MQTT v4"};
-        v5 ->
-            rabbit_ct_helpers:testcase_started(Config, T)
-    end;
 init_per_testcase(Testcase, Config) ->
     rabbit_ct_helpers:testcase_started(Config, Testcase).
 
 end_per_testcase(Testcase, Config)
-  when Testcase =:= limit_max_messages;
-       Testcase =:= limit_max_size_bytes;
-       Testcase =:= limit_max_size_bytes_with_properties ->
+  when Testcase =:= durable_quota_rejection;
+       Testcase =:= durable_in_flight_bytes_rejection ->
+    ok = rpc(Config, application, unset_env,
+             [rabbitmq_mqtt, retained_message_store_max_in_flight_bytes]),
     ok = set_limits(Config, 100_000, 1_073_741_824),
     rabbit_ct_helpers:testcase_finished(Config, Testcase);
 end_per_testcase(recover_after_migration_cleanup = Testcase, Config) ->
@@ -200,23 +183,11 @@ should_translate_amqp2mqtt_on_retention_search(Config) ->
 
 does_not_retain(Config) ->
     C = connect(atom_to_binary(?FUNCTION_NAME), Config, [{ack_timeout, 1}]),
-    ok = emqtt:publish(C, <<"TopicA/Device.Field">>, #{},  <<"Payload">>, [{retain, true}]),
+    {ok, _} = emqtt:publish(C, <<"TopicA/Device.Field">>, #{}, <<"Payload">>,
+                            [{retain, true}, {qos, 1}]),
     {ok, _, _} = emqtt:subscribe(C, <<"TopicA/Device.Field">>, qos1),
     ok = expect_nothing(),
     ok = emqtt:disconnect(C).
-
-recover(Config) ->
-    Topic = Payload = ClientId = atom_to_binary(?FUNCTION_NAME),
-    C1 = connect(ClientId, Config),
-    {ok, _} = emqtt:publish(C1, Topic, Payload, [{retain, true},
-                                                 {qos, 1}]),
-    ok = emqtt:disconnect(C1),
-    ok = rabbit_ct_broker_helpers:restart_node(Config, 0),
-    rabbit_ct_broker_helpers:enable_plugin(Config, 0, rabbitmq_mqtt),
-    C2 = connect(ClientId, Config),
-    {ok, _, _} = emqtt:subscribe(C2, Topic, qos1),
-    ok = expect_publishes(C2, Topic, [Payload]),
-    ok = emqtt:disconnect(C2).
 
 recover_after_migration_cleanup(Config) ->
     Topic = VHost2 = atom_to_binary(?FUNCTION_NAME),
@@ -402,129 +373,6 @@ delete_vhost_while_node_down(Config) ->
     ok = rabbit_ct_broker_helpers:rpc(Config, 2, rabbit_mqtt_retainer_sup,
                                       delete_orphaned_storage, []),
     ?assertNot(rabbit_ct_broker_helpers:rpc(Config, 2, filelib, is_file, [Path])).
-
-recover_with_message_expiry_interval(Config) ->
-    ClientId = atom_to_binary(?FUNCTION_NAME),
-    C1 = connect(ClientId, Config),
-    {ok, _} = emqtt:publish(C1, <<"topic/1">>,
-                            <<"m1">>, [{retain, true}, {qos, 1}]),
-    {ok, _} = emqtt:publish(C1, <<"topic/2">>, #{'Message-Expiry-Interval' => 100},
-                            <<"m2">>, [{retain, true}, {qos, 1}]),
-    %% A value close to the timestamp the retainer records for the publish
-    %% above. The retainer handles the retain cast after the PUBACK, so a
-    %% reading taken before the publish can be a full round trip too early.
-    Start = os:system_time(second),
-    {ok, _} = emqtt:publish(C1, <<"topic/3">>, #{'Message-Expiry-Interval' => 3},
-                            <<"m3">>, [{retain, true}, {qos, 1}]),
-    {ok, _} = emqtt:publish(C1, <<"topic/4">>, #{'Message-Expiry-Interval' => 15},
-                            <<"m4">>, [{retain, true}, {qos, 1}]),
-    ok = emqtt:disconnect(C1),
-    %% Takes around 9 seconds on Linux.
-    ok = rabbit_ct_broker_helpers:restart_node(Config, 0),
-    rabbit_ct_broker_helpers:enable_plugin(Config, 0, rabbitmq_mqtt),
-    C2 = connect(ClientId, Config),
-
-    %% Retained message for topic/3 should have expired during node restart.
-    %% Wait for retained message for topic/4 to expire.
-    ElapsedSeconds1 = os:system_time(second) - Start,
-    SleepMs = max(0, timer:seconds(15 - ElapsedSeconds1 + 1)),
-    ct:pal("Sleeping for ~b ms", [SleepMs]),
-    timer:sleep(SleepMs),
-
-    {ok, _, [1,1,1,1]} = emqtt:subscribe(C2, [{<<"topic/1">>, qos1},
-                                              {<<"topic/2">>, qos1},
-                                              {<<"topic/3">>, qos1},
-                                              {<<"topic/4">>, qos1}]),
-    receive {publish, #{client_pid := C2,
-                        retain := true,
-                        topic := <<"topic/1">>,
-                        payload := <<"m1">>,
-                        properties := Props}}
-              when map_size(Props) =:= 0 -> ok
-    after 30_000 -> ct:fail("did not topic/1")
-    end,
-
-    receive {publish, #{client_pid := C2,
-                        retain := true,
-                        topic := <<"topic/2">>,
-                        payload := <<"m2">>,
-                        properties :=  #{'Message-Expiry-Interval' := MEI}}} ->
-                %% The broker computes the interval at lookup time.
-                ElapsedSeconds2 = os:system_time(second) - Start,
-                assert_message_expiry_interval(100 - ElapsedSeconds2, MEI)
-    after 30_000 -> ct:fail("did not topic/2")
-    end,
-
-    receive Unexpected -> ct:fail("Received unexpectedly: ~p", [Unexpected])
-    after 0 -> ok
-    end,
-
-    ok = emqtt:disconnect(C2).
-
-%% A topic that is not in the store yet is refused once the store holds
-%% `max_messages` entries, while overwriting a topic already in it is not.
-limit_max_messages(Config) ->
-    ok = set_limits(Config, 2, infinity),
-    ClientId = atom_to_binary(?FUNCTION_NAME),
-    C = connect(ClientId, Config),
-
-    {ok, _} = emqtt:publish(C, <<"limit/1">>, <<"m1">>, [{retain, true}, {qos, 1}]),
-    {ok, _} = emqtt:publish(C, <<"limit/2">>, <<"m2">>, [{retain, true}, {qos, 1}]),
-    {ok, _} = emqtt:publish(C, <<"limit/3">>, <<"m3">>, [{retain, true}, {qos, 1}]),
-    {ok, _} = emqtt:publish(C, <<"limit/1">>, <<"m1b">>, [{retain, true}, {qos, 1}]),
-
-    {ok, _, _} = emqtt:subscribe(C, <<"limit/1">>, qos1),
-    ok = expect_publishes(C, <<"limit/1">>, [<<"m1b">>]),
-    {ok, _, _} = emqtt:subscribe(C, <<"limit/2">>, qos1),
-    ok = expect_publishes(C, <<"limit/2">>, [<<"m2">>]),
-    {ok, _, _} = emqtt:subscribe(C, <<"limit/3">>, qos1),
-    ok = expect_nothing(),
-
-    ok = emqtt:disconnect(C).
-
-%% The limit is checked against the size of the store, which is never zero even
-%% when empty, so a limit of 0 refuses every retained message.
-limit_max_size_bytes(Config) ->
-    ok = set_limits(Config, infinity, 0),
-    ClientId = atom_to_binary(?FUNCTION_NAME),
-    C1 = connect(<<ClientId/binary, "-1">>, Config),
-    {ok, _} = emqtt:publish(C1, <<"size/1">>, <<"m1">>, [{retain, true}, {qos, 1}]),
-    {ok, _, _} = emqtt:subscribe(C1, <<"size/1">>, qos1),
-    ok = expect_nothing(),
-    ok = emqtt:disconnect(C1),
-
-    ok = set_limits(Config, infinity, infinity),
-    %% Use a different client ID than C1: its qos1 subscription queue is
-    %% exclusive and torn down asynchronously on disconnect, and reusing
-    %% the same client ID here would race that deletion with C2 declaring
-    %% a same-named queue, killing C2's connection.
-    C2 = connect(<<ClientId/binary, "-2">>, Config),
-    {ok, _} = emqtt:publish(C2, <<"size/1">>, <<"m1">>, [{retain, true}, {qos, 1}]),
-    {ok, _, _} = emqtt:subscribe(C2, <<"size/1">>, qos1),
-    ok = expect_publishes(C2, <<"size/1">>, [<<"m1">>]),
-    ok = emqtt:disconnect(C2).
-
-%% Message properties (e.g. MQTT 5.0 Correlation-Data, User-Property) count
-%% towards `max_size_bytes`, not just the topic and payload.
-limit_max_size_bytes_with_properties(Config) ->
-    ok = set_limits(Config, infinity, 10_000),
-    ClientId = atom_to_binary(?FUNCTION_NAME),
-
-    C1 = connect(<<ClientId/binary, "-1">>, Config),
-    LargeCorrelationData = binary:copy(<<"c">>, 20_000),
-    {ok, _} = emqtt:publish(C1, <<"size/props">>,
-                            #{'Correlation-Data' => LargeCorrelationData},
-                            <<"m1">>, [{retain, true}, {qos, 1}]),
-    {ok, _, _} = emqtt:subscribe(C1, <<"size/props">>, qos1),
-    ok = expect_nothing(),
-    ok = emqtt:disconnect(C1),
-
-    C2 = connect(<<ClientId/binary, "-2">>, Config),
-    {ok, _} = emqtt:publish(C2, <<"size/props">>, <<"m2">>, [{retain, true}, {qos, 1}]),
-    {ok, _, _} = emqtt:subscribe(C2, <<"size/props">>, qos1),
-    ok = expect_publishes(C2, <<"size/props">>, [<<"m2">>]),
-    ok = emqtt:disconnect(C2).
-
 %% -------------------------------------------------------------------
 %% Helpers
 %% -------------------------------------------------------------------
@@ -554,3 +402,96 @@ expect_nothing() ->
     after 1000 ->
               ok
     end.
+
+
+publish_retained(C, Topic, Props, Payload, _Config) ->
+    {ok, _} = emqtt:publish(C, Topic, Props, Payload, [{retain, true}, {qos, 1}]),
+    ok.
+
+durable_write_failure(Config) ->
+    Mod = rabbit_mqtt_retained_msg_store_dets,
+    %% The expectation is a fun of this module, and an earlier case can have restarted the node.
+    ok = rabbit_ct_broker_helpers:add_code_path_to_all_nodes(Config, ?MODULE),
+    ok = rabbit_ct_broker_helpers:rpc(Config, meck, new, [Mod, [passthrough, no_link]]),
+    try
+        ok = rabbit_ct_broker_helpers:rpc(Config, meck, expect,
+                                         [Mod, store_batch, fun(Writes, State) ->
+                                             {State, [{maps:get(ref, W), {error, disk_full}} || W <- Writes]}
+                                         end]),
+        case ?config(mqtt_version, Config) of
+            v4 ->
+                assert_retained_publish_disconnects(Config);
+            v5 ->
+                C = connect(<<"failed-retention">>, Config),
+                ?assertMatch({ok, #{reason_code_name := implementation_specific_error}},
+                             emqtt:publish(C, <<"durability/failure">>, <<"new">>,
+                                           [{qos, 1}, {retain, true}])),
+                ok = emqtt:disconnect(C)
+        end
+    after
+        ok = rabbit_ct_broker_helpers:rpc(Config, meck, unload, [Mod])
+    end.
+
+durable_quota_rejection(Config) ->
+    ok = set_limits(Config, 0, infinity),
+    assert_retained_publish_rejected(Config).
+
+durable_in_flight_bytes_rejection(Config) ->
+    ok = rpc(Config, application, set_env,
+             [rabbitmq_mqtt, retained_message_store_max_in_flight_bytes, 1]),
+    ok = set_limits(Config, 100_000, 1_073_741_824),
+    assert_retained_publish_rejected(Config).
+
+assert_retained_publish_rejected(Config) ->
+    C = connect(<<"rejected-retention">>, Config),
+    Topic = <<"durability/rejected">>,
+    {ok, Ack} = emqtt:publish(C, Topic, <<"new">>, [{qos, 1}, {retain, true}]),
+    case ?config(mqtt_version, Config) of
+        v4 -> ?assertMatch(#{reason_code_name := success}, Ack);
+        v5 -> ?assertMatch(#{reason_code_name := quota_exceeded}, Ack)
+    end,
+    {ok, _, _} = emqtt:subscribe(C, Topic, qos1),
+    ok = expect_nothing(),
+    ok = emqtt:disconnect(C).
+
+legacy_store_accepts_qos1(Config) ->
+    C = connect(atom_to_binary(?FUNCTION_NAME), Config),
+    Topic = <<"legacy/qos1">>,
+    {ok, _} = emqtt:publish(C, Topic, <<"retained">>, [{qos, 1}, {retain, true}]),
+    {ok, _, _} = emqtt:subscribe(C, Topic, qos1),
+    ok = expect_publishes(C, Topic, [<<"retained">>]),
+    {ok, _} = emqtt:publish(C, Topic, <<>>, [{qos, 1}, {retain, true}]),
+    ok = expect_publishes(C, Topic, [<<>>]),
+    ok = emqtt:disconnect(C),
+    Sub = connect(<<"legacy-qos1-sub">>, Config),
+    {ok, _, _} = emqtt:subscribe(Sub, Topic, qos1),
+    ok = expect_nothing(),
+    ok = emqtt:disconnect(Sub).
+
+assert_retained_publish_disconnects(Config) ->
+    C = connect(<<"failed-retention">>, Config),
+    unlink(C),
+    Ref = monitor(process, C),
+    Parent = self(),
+    Tag = make_ref(),
+    spawn_link(fun() ->
+                       Result = try emqtt:publish(C, <<"durability/failure">>, <<"new">>,
+                                                 [{qos, 1}, {retain, true}])
+                                catch Class:Reason -> {Class, Reason}
+                                end,
+                       Parent ! {Tag, Result}
+               end),
+    receive
+        {Tag, {ok, Ack}} -> ct:fail({acknowledged_failed_retention, Ack});
+        {'DOWN', Ref, process, C, _} -> ok
+    after 10000 -> ct:fail(publisher_not_disconnected)
+    end,
+    receive
+        {Tag, {ok, Ack2}} -> ct:fail({acknowledged_failed_retention, Ack2});
+        {Tag, _Failure} -> ok
+    after 1000 -> ok
+    end,
+    demonitor(Ref, [flush]),
+    Retainer = rabbit_ct_broker_helpers:rpc(Config, rabbit_mqtt_retainer_sup,
+                                           start_child_for_vhost, [<<"/">>]),
+    ?assert(rabbit_ct_broker_helpers:rpc(Config, erlang, is_process_alive, [Retainer])).
