@@ -62,6 +62,7 @@ elvis
 !/deps/rabbitmq_management/
 !/deps/rabbitmq_management_agent/
 !/deps/rabbitmq_mqtt/
+!/deps/rabbitmq_mqtt_prometheus/
 !/deps/rabbitmq_peer_discovery_aws/
 !/deps/rabbitmq_peer_discovery_common/
 !/deps/rabbitmq_peer_discovery_consul/
