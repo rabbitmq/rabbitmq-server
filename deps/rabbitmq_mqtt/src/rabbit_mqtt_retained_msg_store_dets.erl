@@ -13,7 +13,8 @@
 -include("rabbit_mqtt_packet.hrl").
 -include_lib("kernel/include/logger.hrl").
 
--export([new/2, recover/2, insert/3, lookup/2, delete/2, info/1, terminate/1]).
+-export([new/2, recover/2, store_batch/2, lookup/2, purge/1, info/1, terminate/1,
+         metrics_reader/1]).
 
 -record(store_state, {table :: dets:tab_name()}).
 
@@ -38,10 +39,6 @@ recover(Dir, VHost) ->
             {error, uninitialized}
     end.
 
--spec insert(topic(), mqtt_msg(), store_state()) -> ok.
-insert(Topic, Msg, #store_state{table = T}) ->
-  ok = dets:insert(T, #retained_message{topic = Topic, mqtt_msg = Msg}).
-
 -spec lookup(topic(), store_state()) ->
     mqtt_msg() | mqtt_msg_v0() | undefined.
 lookup(Topic, #store_state{table = T}) ->
@@ -50,9 +47,29 @@ lookup(Topic, #store_state{table = T}) ->
     [#retained_message{mqtt_msg = Msg}] -> Msg
   end.
 
--spec delete(topic(), store_state()) -> ok.
-delete(Topic, #store_state{table = T}) ->
-  ok = dets:delete(T, Topic).
+-spec store_batch([rabbit_mqtt_retained_msg_store:write()], store_state()) ->
+    {store_state(), [rabbit_mqtt_retained_msg_store:write_completion()]}.
+store_batch(Writes, State = #store_state{table = T}) ->
+    Results = [begin
+                   Result = case Msg of
+                                undefined -> dets:delete(T, Topic);
+                                _ -> dets:insert(T, #retained_message{topic = Topic, mqtt_msg = Msg})
+                            end,
+                   {Ref, Confirm, Result}
+               end || #{ref := Ref, topic := Topic, message := Msg, confirm := Confirm} <- Writes],
+    Sync = case lists:any(fun({_, Confirm, Result}) -> Confirm andalso Result =:= ok end, Results) of
+               true -> dets:sync(T);
+               false -> ok
+           end,
+    {State, [{Ref, case Confirm andalso Result =:= ok of true -> Sync; false -> Result end}
+             || {Ref, Confirm, Result} <- Results]}.
+
+-spec purge(store_state()) -> ok | {error, term()}.
+purge(#store_state{table = T}) ->
+  case dets:delete_all_objects(T) of
+    ok -> dets:sync(T);
+    {error, _} = Error -> Error
+  end.
 
 -spec info(store_state()) -> rabbit_mqtt_retained_msg_store:store_info().
 info(#store_state{table = T}) ->
@@ -75,3 +92,6 @@ open_table(Dir, VHost) ->
                          {ram_file, false},
                          {repair, true},
                          {auto_save, AutoSave}]).
+
+metrics_reader(State) ->
+    {?MODULE, info, [State]}.
