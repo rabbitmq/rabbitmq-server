@@ -9,7 +9,8 @@
 
 -behaviour(rabbit_mqtt_retained_msg_store).
 
--export([new/2, recover/2, insert/3, lookup/2, delete/2, info/1, terminate/1]).
+-export([new/2, recover/2, store_batch/2, lookup/2, purge/1, info/1, terminate/1,
+         metrics_reader/1]).
 
 new(_Dir, _VHost) ->
   ok.
@@ -17,13 +18,13 @@ new(_Dir, _VHost) ->
 recover(_Dir, _VHost) ->
   {ok, ok, #{}}.
 
-insert(_Topic, _Msg, _State) ->
-  ok.
+store_batch(Writes, State) ->
+  {State, [{Ref, ok} || #{ref := Ref} <- Writes]}.
 
 lookup(_Topic, _State) ->
   undefined.
 
-delete(_Topic, _State) ->
+purge(_State) ->
   ok.
 
 info(_State) ->
@@ -31,3 +32,6 @@ info(_State) ->
 
 terminate(_State) ->
   ok.
+
+metrics_reader(State) ->
+    {?MODULE, info, [State]}.
