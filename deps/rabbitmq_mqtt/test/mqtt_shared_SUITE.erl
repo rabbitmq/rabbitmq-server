@@ -1176,17 +1176,8 @@ subscribe_same_topic_same_qos(Config) ->
 
     {ok, _} = emqtt:publish(C, Topic, <<"retained">>, [{retain, true},
                                                        {qos, 1}]),
-    %% Subscribe with QoS 0
-    {ok, _, [0]} = emqtt:subscribe(C, Topic, qos0),
-    {ok, _} = emqtt:publish(C, Topic, <<"msg1">>, qos1),
-    %% Subscribe to same topic with same QoS
-    {ok, _, [0]} = emqtt:subscribe(C, Topic, qos0),
-    {ok, _} = emqtt:publish(C, Topic, <<"msg2">>, qos1),
-
-    %% "Any existing retained messages matching the Topic Filter MUST be re-sent" [MQTT-3.8.4-3]
-    ok = expect_publishes(C, Topic, [<<"retained">>, <<"msg1">>,
-                                     <<"retained">>, <<"msg2">>
-                                    ]),
+    ok = subscribe_and_expect_retained_and_live(C, Topic, 0, <<"msg1">>),
+    ok = subscribe_and_expect_retained_and_live(C, Topic, 0, <<"msg2">>),
     ok = emqtt:disconnect(C).
 
 subscribe_same_topic_different_qos(Config) ->
@@ -1195,20 +1186,9 @@ subscribe_same_topic_different_qos(Config) ->
 
     {ok, _} = emqtt:publish(C, Topic, <<"retained">>, [{retain, true},
                                                        {qos, 1}]),
-    %% Subscribe with QoS 0
-    {ok, _, [0]} = emqtt:subscribe(C, Topic, qos0),
-    {ok, _} = emqtt:publish(C, Topic, <<"msg1">>, qos1),
-    %% Subscribe to same topic with QoS 1
-    {ok, _, [1]} = emqtt:subscribe(C, Topic, qos1),
-    {ok, _} = emqtt:publish(C, Topic, <<"msg2">>, qos1),
-    %% Subscribe to same topic with QoS 0 again
-    {ok, _, [0]} = emqtt:subscribe(C, Topic, qos0),
-    {ok, _} = emqtt:publish(C, Topic, <<"msg3">>, qos1),
-
-    %% "Any existing retained messages matching the Topic Filter MUST be re-sent" [MQTT-3.8.4-3]
-    ok = expect_publishes(C, Topic, [<<"retained">>, <<"msg1">>,
-                                     <<"retained">>, <<"msg2">>,
-                                     <<"retained">>, <<"msg3">>]),
+    ok = subscribe_and_expect_retained_and_live(C, Topic, 0, <<"msg1">>),
+    ok = subscribe_and_expect_retained_and_live(C, Topic, 1, <<"msg2">>),
+    ok = subscribe_and_expect_retained_and_live(C, Topic, 0, <<"msg3">>),
 
     %% There should be exactly one consumer for each queue: qos0 and qos1
     Consumers = rpc(Config, rabbit_amqqueue, consumers_all, [<<"/">>]),
@@ -1217,6 +1197,16 @@ subscribe_same_topic_different_qos(Config) ->
     ok = emqtt:disconnect(C),
     C1 = connect(?FUNCTION_NAME, Config, [{clean_start, true}]),
     ok = emqtt:disconnect(C1).
+
+%% "Any existing retained messages matching the Topic Filter MUST be re-sent" [MQTT-3.8.4-3]
+subscribe_and_expect_retained_and_live(C, Topic, QoS, Live) ->
+    {ok, _, [QoS]} = emqtt:subscribe(C, Topic, QoS),
+    {ok, _} = emqtt:publish(C, Topic, Live, qos1),
+    Payloads = [receive
+                    {publish, #{client_pid := C, topic := Topic, payload := Payload}} -> Payload
+                after 5000 -> ct:fail(publish_not_received)
+                end || _ <- [1, 2]],
+    ?assertEqual(lists:sort([<<"retained">>, Live]), lists:sort(Payloads)).
 
 subscribe_multiple(Config) ->
     C = connect(?FUNCTION_NAME, Config),
@@ -2044,10 +2034,10 @@ retained_message_conversion(Config) ->
     Payload = <<"my retained msg">>,
     OldMqttMsgFormat = {mqtt_msg, _Retain = true, _QoS = 1, Topic, _Dup = false, _PktId = 1, Payload},
     RetainerPid = rpc(Config, rabbit_mqtt_retainer_sup, start_child_for_vhost, [<<"/">>]),
-    RetainerState = sys:get_state(RetainerPid),
-    rabbit_mqtt_retainer = element(1, RetainerState),
-    StoreState = element(2, RetainerState),
-    ok = rpc(Config, rabbit_mqtt_retained_msg_store, insert, [Topic, OldMqttMsgFormat, StoreState]),
+    ok = rpc(Config, gen_batch_server, stop, [RetainerPid]),
+    {Module, Binary, Filename} = code:get_object_code(?MODULE),
+    {module, Module} = rpc(Config, code, load_binary, [Module, Filename, Binary]),
+    ok = rpc(Config, ?MODULE, insert_into_stopped_store, [<<"/">>, Topic, OldMqttMsgFormat]),
 
     C = connect(?FUNCTION_NAME, Config),
     {ok, _, [1]} = emqtt:subscribe(C, Topic, qos1),
@@ -2061,6 +2051,13 @@ retained_message_conversion(Config) ->
     end,
     ok = emqtt:publish(C, Topic, <<>>, [{retain, true}]),
     ok = emqtt:disconnect(C).
+
+insert_into_stopped_store(VHost, Topic, Msg) ->
+    {Store, _Expire} = rabbit_mqtt_retained_msg_store:start(VHost),
+    Ref = make_ref(),
+    Write = #{ref => Ref, topic => Topic, message => Msg, confirm => true},
+    {Store1, [{Ref, ok}]} = rabbit_mqtt_retained_msg_store:store_batch([Write], Store),
+    rabbit_mqtt_retained_msg_store:terminate(Store1).
 
 %% Test that the server can handle UTF-8 encoded strings.
 utf8(Config) ->

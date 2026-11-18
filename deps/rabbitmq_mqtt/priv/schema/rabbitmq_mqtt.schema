@@ -95,8 +95,19 @@ end}.
 {mapping, "mqtt.retained_message_store_dets_sync_interval", "rabbitmq_mqtt.retained_message_store_dets_sync_interval",
     [{datatype, integer}]}.
 
+%% Maximum retained messages enqueued per subscription replay; live delivery is unaffected.
+{mapping, "mqtt.retained_message_store.replay_limit", "rabbitmq_mqtt.retained_message_store_replay_limit",
+    [{datatype, [{atom, infinity}, {integer, non_negative}]}]}.
+
+%% Per virtual host limits on outstanding retained writes, including waiting writes.
+{mapping, "mqtt.retained_message_store.max_in_flight", "rabbitmq_mqtt.retained_message_store_max_in_flight",
+    [{datatype, {integer, positive}}]}.
+
+{mapping, "mqtt.retained_message_store.max_in_flight_bytes", "rabbitmq_mqtt.retained_message_store_max_in_flight_bytes",
+    [{datatype, {integer, positive}}]}.
+
 %% Maximum number of retained messages kept per virtual host, and the maximum
-%% total size of the store.
+%% total size of the store. Concurrent writes to distributed stores can exceed these limits.
 %%
 %% {retained_message_store_max_messages, 100000},
 %% {retained_message_store_max_size_bytes, 1073741824},
@@ -221,6 +232,12 @@ end}.
 
 {mapping, "mqtt.durable_queue_type", "rabbitmq_mqtt.durable_queue_type",
     [{datatype, {enum, [classic, quorum]}}]}.
+
+%% Enable two message priority levels on newly created classic subscription queues.
+%%
+%% {classic_queue_priorities, false},
+{mapping, "mqtt.classic_queue_priorities", "rabbitmq_mqtt.classic_queue_priorities",
+    [{datatype, boolean}]}.
 
 %% If feature flag rabbit_mqtt_qos0_queue is enabled, a pseudo queue of type rabbit_mqtt_qos0_queue is
 %% created for an MQTT "Clean Session" that subscribes with QoS 0. This queue type holds MQTT messages

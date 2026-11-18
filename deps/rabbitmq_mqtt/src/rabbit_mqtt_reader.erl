@@ -240,8 +240,8 @@ handle_info({{'DOWN', _QName}, _MRef, process, _Pid, _Reason} = Evt,
     case rabbit_mqtt_processor:handle_down(Evt, PState0) of
         {ok, PState} ->
             maybe_process_deferred_recv(control_throttle(pstate(State, PState)));
-        {error, Reason} ->
-            {stop, {shutdown, Reason}, State}
+        {error, Reason, PState} ->
+            {stop, {shutdown, Reason}, pstate(State, PState)}
     end;
 
 handle_info({'DOWN', _MRef, process, QPid, _Reason}, State) ->
@@ -313,7 +313,7 @@ log_tls_alert(Alert, ConnName) ->
     ?LOG_ERROR("MQTT detected TLS upgrade error on ~ts: alert ~ts", [ConnName, Alert]).
 
 process_received_bytes(<<>>, State) ->
-    {noreply, ensure_stats_timer(State), ?HIBERNATE_AFTER};
+    {noreply, ensure_stats_timer(control_throttle(State)), ?HIBERNATE_AFTER};
 %% Detect a TLS ClientHello (TLS record content type 22) sent to a non-TLS
 %% listener and emit a user-friendly error instead of a confusing parse failure
 %% with a large stacktrace.
@@ -331,7 +331,7 @@ process_received_bytes(Bytes, State = #state{socket = Socket,
     try rabbit_mqtt_packet:parse(Bytes, ParseState) of
         {more, ParseState1} ->
             {noreply,
-             ensure_stats_timer(State#state{parse_state = ParseState1}),
+             ensure_stats_timer(control_throttle(State#state{parse_state = ParseState1})),
              ?HIBERNATE_AFTER};
         {ok, Packet, Rest, ParseState1} ->
             case ProcState of
@@ -449,12 +449,16 @@ run_socket(State = #state{ socket = Sock }) ->
     ok = rabbit_net:setopts(Sock, [{active, once}]),
     State#state{ await_recv = true }.
 
-control_throttle(State = #state{connection_state = ConnState,
-                                blocked_by = BlockedBy,
-                                proc_state = PState,
-                                keepalive = KState
-                               }) ->
+control_throttle(State0 = #state{connection_state = ConnState,
+                                 blocked_by = BlockedBy,
+                                 proc_state = PState0,
+                                 keepalive = KState}) ->
     Conserve = not sets:is_empty(BlockedBy),
+    PState = case PState0 of
+                 connect_packet_unprocessed -> PState0;
+                 _ -> rabbit_mqtt_processor:resume_retained(BlockedBy, PState0)
+             end,
+    State = State0#state{proc_state = PState},
     Throttle = case PState of
                    connect_packet_unprocessed -> Conserve;
                    _ -> rabbit_mqtt_processor:throttle(Conserve, PState)

@@ -9,6 +9,7 @@
 
 -export([all_connection_pids/1,
          publish_qos1_timeout/4,
+         publish_retained_burst/2,
          sync_publish_result/3,
          get_global_counters/1,
          get_global_counters/2,
@@ -52,6 +53,24 @@ publish_qos1_timeout(Client, Topic, Payload, Timeout) ->
             erlang:demonitor(Mref, [flush]),
             puback_timeout
     end.
+
+publish_retained_burst(Client, Entries) ->
+    Mon = monitor(process, Client),
+    try
+        Refs = [begin
+                    Ref = make_ref(),
+                    ok = emqtt:publish_async(Client, Topic, Payload, [{qos, 1}, {retain, true}],
+                                              {fun ?MODULE:sync_publish_result/3, [self(), Ref]}),
+                    Ref
+                end || {Topic, Payload} <- Entries],
+        [receive
+             {Ref, {ok, #{reason_code := Code}}} when Code < 16#80 -> ok;
+             {Ref, Error} -> ct:fail({retained_publish_failed, Error});
+             {'DOWN', Mon, process, Client, Reason} -> ct:fail({publisher_down, Reason})
+         after 10000 -> ct:fail(retained_publish_not_confirmed)
+         end || Ref <- Refs],
+        ok
+    after demonitor(Mon, [flush]) end.
 
 sync_publish_result(Caller, Mref, Result) ->
     erlang:send(Caller, {Mref, Result}).
