@@ -16,10 +16,12 @@
          reject/2,
          remove_queue/2,
          size/1,
-         contains/2]).
+         contains/2,
+         awaiting/3]).
 
--type queue_name() :: rabbit_amqqueue:name().
--opaque state() :: #{packet_id() => #{queue_name() => ok}}.
+-type dependency() :: rabbit_amqqueue:name() | retained.
+-type correlation() :: {packet_id(), reference()}.
+-opaque state() :: #{packet_id() => {reference(), #{dependency() => ok}}}.
 -export_type([state/0]).
 
 -spec init() -> state().
@@ -34,60 +36,46 @@ size(State) ->
 contains(PktId, State) ->
     maps:is_key(PktId, State).
 
--spec insert(packet_id(), [queue_name()], state()) -> state().
-insert(PktId, QNames, State)
-  when is_integer(PktId) andalso
-       PktId > 0 andalso
-       not is_map_key(PktId, State) ->
-    QMap = maps:from_keys(QNames, ok),
-    maps:put(PktId, QMap, State).
-
--spec confirm([packet_id()], queue_name(), state()) ->
-    {[packet_id()], state()}.
-confirm(PktIds, QName, State0) ->
-    lists:foldl(fun(PktId, Acc) ->
-                        confirm_one(PktId, QName, Acc)
-                end, {[], State0}, PktIds).
-
--spec reject([packet_id()], state()) ->
-    {[packet_id()], state()}.
-reject(PktIds, State0) ->
-    lists:foldl(fun(PktId, Acc = {Rejs, S0}) ->
-                        case maps:take(PktId, S0) of
-                            {_, S} ->
-                                {[PktId | Rejs], S};
-                            error ->
-                                Acc
-                        end
-                end, {[], State0}, PktIds).
-
-%% idempotent
--spec remove_queue(queue_name(), state()) ->
-    {[packet_id()], state()}.
-remove_queue(QName, State) ->
-    PktIds = maps:fold(
-               fun(PktId, QMap, PktIds)
-                     when is_map_key(QName, QMap) ->
-                       [PktId | PktIds];
-                  (_, _, PktIds) ->
-                       PktIds
-               end, [], State),
-    confirm(PktIds, QName, State).
-
-%% INTERNAL
-
-confirm_one(PktId, QName, {PktIds, State0})
-  when is_integer(PktId) ->
-    case maps:take(PktId, State0) of
-        {QMap0, State1}
-          when is_map_key(QName, QMap0)
-               andalso map_size(QMap0) =:= 1 ->
-            %% last queue confirm
-            {[PktId| PktIds], State1};
-        {QMap0, State1} ->
-            QMap = maps:remove(QName, QMap0),
-            State = maps:put(PktId, QMap, State1),
-            {PktIds, State};
-        error ->
-            {PktIds, State0}
+-spec awaiting(correlation(), dependency(), state()) -> boolean().
+awaiting({Id, Ref}, Dependency, State) ->
+    case State of
+        #{Id := {Ref, Dependencies}} -> is_map_key(Dependency, Dependencies);
+        _ -> false
     end.
+
+-spec insert(correlation(), [dependency()], state()) -> state().
+insert({Id, Ref}, Dependencies, State) ->
+    {Ref, Existing} = maps:get(Id, State, {Ref, #{}}),
+    State#{Id => {Ref, maps:merge(Existing, maps:from_keys(Dependencies, ok))}}.
+
+-spec confirm([correlation() | 0], dependency(), state()) -> {[packet_id()], state()}.
+confirm(Correlations, Dependency, State) ->
+    lists:foldl(fun(Corr, Acc) -> confirm_one(Corr, Dependency, Acc) end,
+                {[], State}, Correlations).
+
+-spec reject([correlation() | 0], state()) -> {[packet_id()], state()}.
+reject(Correlations, State) ->
+    lists:foldl(fun({Id, Ref}, {Ids, S} = Acc) ->
+                        case S of
+                            #{Id := {Ref, _}} -> {[Id | Ids], maps:remove(Id, S)};
+                            _ -> Acc
+                        end;
+                   (_, Acc) -> Acc
+                end, {[], State}, Correlations).
+
+-spec remove_queue(rabbit_amqqueue:name(), state()) -> {[packet_id()], state()}.
+remove_queue(QName, State) ->
+    Correlations = [{Id, Ref} || Id := {Ref, Dependencies} <- State,
+                                 is_map_key(QName, Dependencies)],
+    confirm(Correlations, QName, State).
+
+confirm_one({Id, Ref}, Dependency, {Ids, State} = Acc) ->
+    case State of
+        #{Id := {Ref, Dependencies}} when is_map_key(Dependency, Dependencies) ->
+            case map_size(Dependencies) of
+                1 -> {[Id | Ids], maps:remove(Id, State)};
+                _ -> {Ids, State#{Id := {Ref, maps:remove(Dependency, Dependencies)}}}
+            end;
+        _ -> Acc
+    end;
+confirm_one(0, _, Acc) -> Acc.
