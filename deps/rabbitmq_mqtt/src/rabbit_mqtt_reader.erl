@@ -123,6 +123,8 @@ handle_cast({close_connection, Reason},
                  [ConnName, rabbit_mqtt_processor:info(client_id, PState), Reason]),
     case Reason of
         maintenance -> rabbit_mqtt_processor:send_disconnect(?RC_SERVER_SHUTTING_DOWN, PState);
+        exchange_needs_stored_bindings ->
+            rabbit_mqtt_processor:send_disconnect(?RC_ADMINISTRATIVE_ACTION, PState);
         _ -> ok
     end,
     {stop, {shutdown, {disconnect, server_initiated}}, State};

@@ -52,7 +52,7 @@
 </tr>
 <% } %>
 
-<% if (connection.auth_mechanism) { %>
+<% if (connection.auth_mechanism && !is_mqtt_protocol(connection.protocol)) { %>
 <tr>
  <th>SASL auth mechanism</th>
  <td><%= fmt_string(connection.auth_mechanism) %></td>
@@ -67,6 +67,12 @@
  <td><%= fmt_object_state(connection) %></td>
 </tr>
 <% } %>
+<% if (is_mqtt_protocol(connection.protocol)) { %>
+<tr>
+ <th>Keep Alive</th>
+ <td><%= fmt_time(connection.timeout, 's') %></td>
+</tr>
+<% } else { %>
 <tr>
  <th>Heartbeat</th>
  <td><%= fmt_time(connection.timeout, 's') %></td>
@@ -79,12 +85,32 @@
  <th>Channel limit</th>
  <td><%= connection.channel_max %> channels</td>
 </tr>
+<% } %>
 </table>
 
 </div>
 </div>
 
-<% if (!disable_stats) { %>
+<% if (is_mqtt_protocol(connection.protocol)) { %>
+<% if (typeof mqtt == 'object') { %>
+
+<div class="section" id="connection-mqtt-section">
+  <h2 class="updatable" >MQTT</h2>
+  <div class="hider updatable">
+    <%= format('mqtt-details', {'mqtt': mqtt, 'protocol': connection.protocol}) %>
+  </div>
+</div>
+
+<div class="section" id="connection-subscriptions-section">
+  <h2 class="updatable" >Subscriptions (<%=(mqtt.subscriptions.length)%>)</h2>
+  <div class="hider updatable">
+    <%= format('subscriptions-list', {'subscriptions': mqtt.subscriptions,
+                                      'protocol': connection.protocol}) %>
+  </div>
+</div>
+
+<% } %>
+<% } else if (!disable_stats) { %>
 <% if (connection.protocol === 'AMQP 1-0' ||
        connection.protocol === 'Web AMQP 1-0') { %>
 

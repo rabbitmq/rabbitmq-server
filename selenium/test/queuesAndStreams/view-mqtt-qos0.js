@@ -12,6 +12,8 @@ const QueuePage = require('../pageobjects/QueuePage')
 const ConnectionsPage = require('../pageobjects/ConnectionsPage');
 
 
+// The suites that run this test set qos0_registry to false, so that the
+// subscription has a queue of type rabbit_mqtt_qos0_queue.
 describe('Given a mqtt 5.0 connection with a qos 0 subscription with zero sessionExpiryInterval', function () {
   let driver
   let login

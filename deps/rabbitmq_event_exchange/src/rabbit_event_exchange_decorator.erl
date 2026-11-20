@@ -22,7 +22,8 @@
 
 -export([description/0, serialise_events/1]).
 -export([create/2, delete/2, policy_changed/2,
-         add_binding/3, remove_bindings/3, route/2, active_for/1]).
+         add_binding/3, remove_bindings/3, route/2, active_for/1,
+         needs_stored_bindings/1]).
 
 description() ->
     [{description, <<"Event exchange decorator">>}].
@@ -65,3 +66,6 @@ remove_bindings(_, _, _) ->
 route(_, _) -> [].
 
 active_for(_) -> noroute.
+
+needs_stored_bindings(#exchange{name = #resource{name = ?EXCH_NAME}}) -> true;
+needs_stored_bindings(_) -> false.
