@@ -87,6 +87,9 @@ delete_orphaned_storage() ->
     {ok, {supervisor:sup_flags(),
           [supervisor:child_spec()]}}.
 init([]) ->
+    %% Many new connections can call this process at the same time. `off_heap`
+    %% reduces the lock contention between them.
+    process_flag(message_queue_data, off_heap),
     {ok, {#{intensity => 5,
             period => 5},
           child_specs(rabbit_vhost:list_names())

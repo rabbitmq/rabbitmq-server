@@ -15,6 +15,7 @@
          new_with_version/9,
          new_with_version/10,
          new_target/2,
+         new_target/3,
          fields/0,
          fields/1,
          field_vhost/0,
@@ -42,6 +43,7 @@
          get_extra_bcc/1,
          % pid
          get_pid/1,
+         get_route_data/1,
          set_pid/2,
          % policy
          get_policy/1,
@@ -134,7 +136,8 @@
         {name :: rabbit_amqqueue:name(),
          target :: {rabbit_queue_type:queue_type(),
                     pid() | ra_server_id() | none,
-                    extra_bcc()}
+                    extra_bcc()},
+         route_data :: term()
         }).
 
 -opaque target() :: #queue_target{}.
@@ -357,6 +360,18 @@ new_target(Name, Target) when tuple_size(Target) =:= 3 ->
     #queue_target{name = Name,
                   target = Target}.
 
+%% `RouteData' is computed when routing and read by the queue type's `deliver/3'.
+-spec new_target(rabbit_amqqueue:name(),
+                 {rabbit_queue_type:queue_type(),
+                  pid() | ra_server_id() | none,
+                  extra_bcc()},
+                 term()) ->
+    target().
+new_target(Name, Target, RouteData) when tuple_size(Target) =:= 3 ->
+    #queue_target{name = Name,
+                  target = Target,
+                  route_data = RouteData}.
+
 -spec is_amqqueue(any()) -> boolean().
 
 is_amqqueue(#amqqueue{}) -> true.
@@ -460,6 +475,11 @@ set_name(#amqqueue{} = Queue, Name) ->
 
 get_pid(#amqqueue{pid = Pid}) -> Pid;
 get_pid(#queue_target{target = {_Type, Pid, _ExtraBcc}}) -> Pid.
+
+-spec get_route_data(amqqueue() | target()) -> term().
+
+get_route_data(#amqqueue{}) -> undefined;
+get_route_data(#queue_target{route_data = RouteData}) -> RouteData.
 
 -spec set_pid(amqqueue_v2(), pid() | ra_server_id() | none) -> amqqueue_v2().
 

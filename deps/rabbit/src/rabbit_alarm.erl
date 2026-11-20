@@ -59,7 +59,10 @@
 -spec start_link() -> rabbit_types:ok_pid_or_error().
 
 start_link() ->
-    gen_event:start_link({local, ?SERVER}).
+    %% Many new connections can call this process at the same time. `off_heap`
+    %% reduces the lock contention between them.
+    gen_event:start_link({local, ?SERVER},
+                         [{spawn_opt, [{message_queue_data, off_heap}]}]).
 
 -spec start() -> 'ok'.
 

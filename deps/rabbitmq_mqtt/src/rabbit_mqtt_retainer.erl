@@ -55,6 +55,9 @@ clear(Pid, Topic) ->
     {ok, state()}.
 init(VHost) ->
     process_flag(trap_exit, true),
+    %% Many connections call this process at the same time. `off_heap` reduces
+    %% the lock contention between them.
+    process_flag(message_queue_data, off_heap),
     {StoreState, Expire0} = rabbit_mqtt_retained_msg_store:start(VHost),
     Now = os:system_time(second),
     Expire = maps:map(fun(Topic, {Timestamp, Expiry}) ->

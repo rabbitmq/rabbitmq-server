@@ -30,7 +30,7 @@
                      db_dir, config_files, net_ticktime, enabled_plugins,
                      mem_calculation_strategy, ra_open_file_metrics,
                      rabbitmq_version, erlang_version, erlang_full_version,
-                     crypto_lib_version]).
+                     crypto_lib_version, mqtt_qos0_registry_subscriptions]).
 
 -define(TEN_MINUTES_AS_SECONDS, 600).
 
@@ -246,6 +246,10 @@ i(config_files, State) ->
     {State, [rabbit_data_coercion:to_utf8_binary(F) || F <- rabbit:config_files()]};
 i(net_ticktime, State) ->
     {State, net_kernel:get_net_ticktime()};
+i(mqtt_qos0_registry_subscriptions, State) ->
+    Labels = #{queue_type => rabbit_mqtt_qos0_queue},
+    Counters = maps:get(Labels, rabbit_global_counters:overview(), #{}),
+    {State, maps:get(mqtt_qos0_subscriptions, Counters, null)};
 i(persister_stats, State) ->
     {State, persister_stats(State)};
 i(enabled_plugins, State) ->

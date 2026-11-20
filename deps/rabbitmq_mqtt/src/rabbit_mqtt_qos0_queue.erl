@@ -137,35 +137,49 @@ supports_stateful_delivery() ->
     {[], rabbit_queue_type:actions()}.
 deliver(Qs, Msg0, Options) ->
     Msg = mc:prepare(store, Msg0),
-    Evt = {queue_event, ?MODULE,
-           {?MODULE, _QPid = none, _QMsgId = none, _Redelivered = false, Msg}},
-    {Pids, Actions} =
-        case maps:get(correlation, Options, undefined) of
-            undefined ->
-                Pids0 = lists:map(fun({Q, stateless}) -> amqqueue:get_pid(Q) end, Qs),
-                {Pids0, []};
-            Corr ->
-                %% We confirm the message directly here in the queue client.
-                %% Alternatively, we could have the target MQTT connection process confirm the message.
-                %% However, given that this message might be lost anyway between target MQTT connection
-                %% process and MQTT subscriber, and we know that the MQTT subscriber wants to receive
-                %% this message at most once, we confirm here directly.
-                %% Benefits:
-                %% 1. We do not block sending the confirmation back to the publishing client just because a single
-                %% (at-most-once) target queue out of potentially many (e.g. million) queues might be unavailable.
-                %% 2. Memory usage in this (publishing) process is kept lower because the target queue name can be
-                %% directly removed from rabbit_mqtt_confirms and rabbit_confirms.
-                %% 3. Reduced network traffic across RabbitMQ nodes.
-                %% 4. Lower latency of sending publisher confirmation back to the publishing client.
-                Corrs = [Corr],
-                lists:mapfoldl(fun({Q, stateless}, Actions) ->
-                                       {amqqueue:get_pid(Q),
-                                        [{settled, amqqueue:get_name(Q), Corrs}
-                                         | Actions]}
-                               end, [], Qs)
-        end,
-    delegate:invoke_no_result(Pids, {gen_server, cast, [Evt]}),
+    Corrs = case Options of
+                #{correlation := Corr} ->
+                    [Corr];
+                _ ->
+                    undefined
+            end,
+    {Pids, Actions} = deliver0(Qs, Msg, Options, Corrs, [], []),
+    case Pids of
+        [] ->
+            ok;
+        _ ->
+            Evt = {queue_event, ?MODULE,
+                   {?MODULE, _QPid = none, _QMsgId = none, _Redelivered = false, Msg}},
+            delegate:invoke_no_result(Pids, {gen_server, cast, [Evt]})
+    end,
     {[], Actions}.
+
+deliver0([], _Msg, _Options, _Corrs, Pids, Actions) ->
+    {Pids, Actions};
+deliver0([{Q, stateless} | Qs], Msg, Options, Corrs, Pids, Actions0) ->
+    %% We confirm the message directly here in the queue client.
+    %% Alternatively, we could have the target MQTT connection process confirm the message.
+    %% However, given that this message might be lost anyway between target MQTT connection
+    %% process and MQTT subscriber, and we know that the MQTT subscriber wants to receive
+    %% this message at most once, we confirm here directly.
+    %% Benefits:
+    %% 1. We do not block sending the confirmation back to the publishing client just because a single
+    %% (at-most-once) target queue out of potentially many (e.g. million) queues might be unavailable.
+    %% 2. Memory usage in this (publishing) process is kept lower because the target queue name can be
+    %% directly removed from rabbit_mqtt_confirms and rabbit_confirms.
+    %% 3. Reduced network traffic across RabbitMQ nodes.
+    %% 4. Lower latency of sending publisher confirmation back to the publishing client.
+    Actions = case Corrs of
+                  undefined -> Actions0;
+                  _ -> [{settled, amqqueue:get_name(Q), Corrs} | Actions0]
+              end,
+    case amqqueue:get_route_data(Q) of
+        undefined ->
+            deliver0(Qs, Msg, Options, Corrs, [amqqueue:get_pid(Q) | Pids], Actions);
+        Route ->
+            ok = rabbit_mqtt_qos0_registry:deliver(Route, Msg, Options),
+            deliver0(Qs, Msg, Options, Corrs, Pids, Actions)
+    end.
 
 -spec is_enabled() -> boolean().
 is_enabled() -> true.

@@ -433,8 +433,10 @@ delete_if_ret({ok, Deleted}) ->
     [amqqueue:target() | {amqqueue:target(), rabbit_exchange:route_infos()}].
 get_targets(Names) ->
     Table = rabbit_khepri:queue_target_table_name(),
-    lists:filtermap(fun({Name, RouteInfos})
-                          when is_map(RouteInfos) ->
+    lists:filtermap(fun({_Name, #{target := Target}}) ->
+                            {true, Target};
+                       ({Name, RouteInfos})
+                         when is_map(RouteInfos) ->
                             case lookup_target(Table, Name) of
                                 not_found -> false;
                                 Target -> {true, {Target, RouteInfos}}

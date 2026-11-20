@@ -19,7 +19,8 @@
 
 -export([description/0, serialise_events/1]).
 -export([create/2, delete/2, policy_changed/2,
-         add_binding/3, remove_bindings/3, route/2, active_for/1]).
+         add_binding/3, remove_bindings/3, route/2, active_for/1,
+         needs_stored_bindings/1]).
 
 -import(rabbit_sharding_util, [shard/1]).
 
@@ -44,6 +45,8 @@ active_for(X) ->
         true  -> noroute;
         false -> none
     end.
+
+needs_stored_bindings(_X) -> false.
 
 %% we have to remove the policy from ?SHARDING_TABLE
 delete(_Tx, X) ->

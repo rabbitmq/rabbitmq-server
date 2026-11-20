@@ -60,9 +60,11 @@
 %%----------------------------------------------------------------------------
 
 start_link() ->
+    %% Many processes send events at the same time. `off_heap` reduces the lock
+    %% contention between them.
     gen_event:start_link(
       {local, ?MODULE},
-      [{spawn_opt, [{fullsweep_after, 0}]}]
+      [{spawn_opt, [{fullsweep_after, 0}, {message_queue_data, off_heap}]}]
      ).
 
 %% The idea is, for each stat-emitting object:

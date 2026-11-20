@@ -47,7 +47,7 @@
          publish_qos1_timeout/4,
          non_clean_sess_opts/0]).
 -import(rabbit_mgmt_test_util,
-        [http_get/2,
+        [http_get/2, http_get/3,
          http_delete/3]).
 
 %% defined in MQTT v5 (not in v4 or v3)
@@ -70,7 +70,14 @@ groups() ->
          {v5, [], cluster_size_1_tests()}]},
        {cluster_size_3, [],
         [{v4, [], cluster_size_3_tests()},
-         {v5, [], cluster_size_3_tests()}]}
+         {v5, [], cluster_size_3_tests()}]},
+       {qos0_registry_disabled, [],
+        [{cluster_size_1, [],
+          [{v4, [], qos0_registry_disabled_cluster_size_1_tests()},
+           {v5, [], qos0_registry_disabled_cluster_size_1_tests()}]},
+         {cluster_size_3, [],
+          [{v4, [], qos0_registry_disabled_cluster_size_3_tests()},
+           {v5, [], qos0_registry_disabled_cluster_size_3_tests()}]}]}
       ]}
     ].
 
@@ -89,6 +96,9 @@ cluster_size_1_tests() ->
      ,cli_close_all_connections
      ,cli_close_all_user_connections
      ,management_plugin_connection
+     ,management_plugin_mqtt
+     ,max_subscriptions_per_session
+     ,topic_filter_limits
      ,management_plugin_enable
      ,disconnect
      ,pubsub_shared_connection
@@ -157,7 +167,39 @@ cluster_size_3_tests() ->
      publish_to_all_queue_types_qos0,
      publish_to_all_queue_types_qos1,
      maintenance,
-     clear_permissions_disconnects_subscriber_on_other_node
+     clear_permissions_disconnects_subscriber_on_other_node,
+     management_plugin_mqtt_other_node
+    ].
+
+%% Test cases with QoS 0 subscriptions of clean sessions, which use QoS 0 queues
+%% when the registry is disabled.
+qos0_registry_disabled_cluster_size_1_tests() ->
+    [message_size_metrics,
+     management_plugin_mqtt,
+     max_subscriptions_per_session,
+     topic_filter_limits,
+     events,
+     subscribe_same_topic_same_qos,
+     subscribe_multiple,
+     keepalive,
+     block,
+     amqp_to_mqtt_qos0,
+     clean_session_disconnect_client,
+     clean_session_node_restart,
+     clean_session_node_kill,
+     trace,
+     trace_large_message,
+     max_topic_filters_per_packet,
+     retained_message_sparkplug_topic,
+     sparkplug_retained_will_topic,
+     notify_consumer_qos0_queue_deleted,
+     subscribe_replaces_queue_declared_by_old_connection
+    ].
+
+qos0_registry_disabled_cluster_size_3_tests() ->
+    [rabbit_mqtt_qos0_queue,
+     rabbit_mqtt_qos0_queue_kill_node,
+     cli_list_queues
     ].
 
 suite() ->
@@ -198,6 +240,8 @@ init_per_group(Group, Config)
        Group =:= v4;
        Group =:= v5 ->
     rabbit_ct_helpers:set_config(Config, {mqtt_version, Group});
+init_per_group(qos0_registry_disabled, Config) ->
+    rabbit_ct_helpers:merge_app_env(Config, {rabbitmq_mqtt, [{qos0_registry, false}]});
 
 init_per_group(Group, Config0) ->
     Nodes = case Group of
@@ -233,6 +277,8 @@ end_per_group(_, Config) ->
 
 init_per_testcase(T, Config)
   when T =:= management_plugin_connection;
+       T =:= management_plugin_mqtt;
+       T =:= management_plugin_mqtt_other_node;
        T =:= management_plugin_enable ->
     inets:start(),
     init_per_testcase0(T, Config);
@@ -252,6 +298,8 @@ init_per_testcase0(Testcase, Config) ->
 
 end_per_testcase(T, Config)
   when T =:= management_plugin_connection;
+       T =:= management_plugin_mqtt;
+       T =:= management_plugin_mqtt_other_node;
        T =:= management_plugin_enable ->
     ok = inets:stop(),
     end_per_testcase0(T, Config);
@@ -647,7 +695,19 @@ events(Config) ->
     MqttTopic = <<"my/topic">>,
     AmqpTopic = <<"my.topic">>,
     {ok, _, [Qos]} = emqtt:subscribe(C, MqttTopic, Qos),
+    case util:qos0_registry_enabled(Config) of
+        true ->
+            {ok, _, _} = emqtt:unsubscribe(C, MqttTopic),
+            ok = emqtt:disconnect(C),
+            [E2] = await_events(Server, 1),
+            assert_event_type(connection_closed, E2),
+            ?assertEqual(E1#event.props, E2#event.props);
+        false ->
+            events_qos0_queue(Config, Server, C, ClientId, E1, MqttTopic, AmqpTopic, Qos)
+    end,
+    ok = gen_event:delete_handler({rabbit_event, Server}, event_recorder, []).
 
+events_qos0_queue(Config, Server, C, ClientId, E1, MqttTopic, AmqpTopic, Qos) ->
     QueueNameBin = <<"mqtt-subscription-", ClientId/binary, "qos0">>,
     QueueName = {resource, <<"/">>, queue, QueueNameBin},
     [E2, E3] = await_events(Server, 2),
@@ -690,9 +750,7 @@ events(Config) ->
                  "connection_closed event props should match connection_created event props. "
                  "See https://github.com/rabbitmq/rabbitmq-server/discussions/6331"),
     assert_event_type(queue_deleted, E6),
-    assert_event_prop({name, QueueName}, E6),
-
-    ok = gen_event:delete_handler({rabbit_event, Server}, event_recorder, []).
+    assert_event_prop({name, QueueName}, E6).
 
 internal_event_handler(Config) ->
     Server = get_node_config(Config, 0, nodename),
@@ -1380,6 +1438,161 @@ cli_close_all_user_connections(Config) ->
     ?assertEqual(match, re:run(String, "Closing .* reason: bye", [{capture, none}])),
     ok = await_exit(C).
 
+management_plugin_mqtt(Config) ->
+    ClientId = atom_to_binary(?FUNCTION_NAME),
+    V5 = ?config(mqtt_version, Config) =:= v5,
+    Props = case V5 of
+                true -> [{properties, #{'Receive-Maximum' => 7,
+                                        'User-Property' => [{<<"k">>, <<"v1">>},
+                                                            {<<"k">>, <<"v2">>}]}}];
+                false -> []
+            end,
+    C = connect(ClientId, Config, [{will_topic, <<"will/t">>}, {will_payload, <<"bye">>},
+                                   {will_qos, 1} | Props]),
+    {ok, _, _} = emqtt:subscribe(C, [{<<"t/1">>, qos0}, {<<"t/+">>, qos1}]),
+    Defaults = #{no_local => false, retain_as_published => false, retain_handling => 0},
+    Subscriptions0 = [Defaults#{topic_filter => <<"t/+">>, maximum_qos => 1},
+                      Defaults#{topic_filter => <<"t/1">>, maximum_qos => 0}],
+    Subscriptions = case V5 of
+                        true ->
+                            {ok, _, _} = emqtt:subscribe(
+                                           C, #{'Subscription-Identifier' => 7},
+                                           [{<<"t/#">>, [{qos, 0}, {nl, true}, {rap, true}, {rh, 2}]}]),
+                            [#{topic_filter => <<"t/#">>, maximum_qos => 0, no_local => true,
+                               retain_as_published => true, retain_handling => 2,
+                               subscription_identifier => 7} | Subscriptions0];
+                        false ->
+                            Subscriptions0
+                    end,
+    FilterFun = fun(#{client_properties := #{client_id := CId}}) -> CId =:= ClientId;
+                   (_) -> false
+                end,
+    eventually(?_assertMatch([_], lists:filter(FilterFun, http_get(Config, "/connections"))),
+               1000, 10),
+    [#{name := Name}] = lists:filter(FilterFun, http_get(Config, "/connections")),
+    Path = "/connections/" ++ binary_to_list(uri_string:quote(Name)) ++ "/mqtt",
+    Details = http_get(Config, Path),
+    Registry = util:qos0_registry_enabled(Config),
+    ?assertMatch(#{clean_start := true,
+                   session_expiry_interval := 0,
+                   will := #{topic := <<"will/t">>, qos := 1, retain := false,
+                             will_delay_interval := 0},
+                   qos0_registry := Registry,
+                   unacknowledged_outgoing_publishes := 0,
+                   unacknowledged_incoming_publishes := 0,
+                   qos0_messages_dropped := 0,
+                   topic_aliases := #{incoming := 0, outgoing := 0}}, Details),
+    QueuePrefix = <<"mqtt-subscription-", ClientId/binary, "qos">>,
+    ?assertEqual([<<QueuePrefix/binary, "0">> || not Registry] ++ [<<QueuePrefix/binary, "1">>],
+                 lists:sort([N || #{vhost := <<"/">>, name := N} <- maps:get(queues, Details)])),
+    ?assertEqual(Subscriptions, maps:get(subscriptions, Details)),
+    case Registry of
+        true ->
+            NodePath = "/nodes/" ++ atom_to_list(get_node_config(Config, 0, nodename)),
+            QoS0 = length([S || #{maximum_qos := 0} = S <- Subscriptions]),
+            eventually(?_assert(maps:get(mqtt_qos0_registry_subscriptions,
+                                         http_get(Config, NodePath)) >= QoS0),
+                       1000, 30);
+        false ->
+            ok
+    end,
+    case V5 of
+        true ->
+            ?assertMatch(#{receive_maximum := 7,
+                           user_property := [#{name := <<"k">>, value := <<"v1">>},
+                                             #{name := <<"k">>, value := <<"v2">>}]},
+                         Details);
+        false ->
+            ?assertMatch(#{receive_maximum := 65535, user_property := []}, Details)
+    end,
+
+    %% A user who isn't a monitor can only see their own connections.
+    User = <<"other-user">>,
+    ok = rabbit_ct_broker_helpers:add_user(Config, User),
+    ok = rabbit_ct_broker_helpers:set_user_tags(Config, 0, User, [management]),
+    rabbit_mgmt_test_util:http_get(Config, Path, User, User, ?NOT_AUTHORISED),
+    ok = rabbit_ct_broker_helpers:delete_user(Config, User),
+    ok = emqtt:disconnect(C).
+
+%% Node 1 runs the old version in mixed-version clusters.
+management_plugin_mqtt_other_node(Config) ->
+    Topic = ClientId = atom_to_binary(?FUNCTION_NAME),
+    C = connect(ClientId, Config, 1, []),
+    {ok, _, [0]} = emqtt:subscribe(C, Topic, qos0),
+    Node = get_node_config(Config, 1, nodename),
+    [#tracked_connection{name = Name}] =
+        ?awaitMatch([_], rpc(Config, 1, rabbit_connection_tracking, list_on_node, [Node]), 30_000),
+    Path = "/connections/" ++ binary_to_list(uri_string:quote(Name)) ++ "/mqtt",
+    case rabbit_ct_broker_helpers:is_feature_flag_enabled(Config, 'rabbitmq_5.0.0') of
+        true ->
+            ?assertMatch(#{subscriptions := [#{topic_filter := Topic}]},
+                         http_get(Config, Path));
+        false ->
+            http_get(Config, Path, 503)
+    end,
+    {ok, _} = emqtt:publish(C, Topic, <<"m">>, qos1),
+    ok = expect_publishes(C, Topic, [<<"m">>]),
+    ok = emqtt:disconnect(C).
+
+max_subscriptions_per_session(Config) ->
+    ok = rpc(Config, application, set_env, [rabbitmq_mqtt, max_subscriptions_per_session, 2]),
+    QuotaExceeded = case ?config(mqtt_version, Config) of
+                        v5 -> 16#97;
+                        _ -> 16#80
+                    end,
+    C = connect(?FUNCTION_NAME, Config),
+    ?assertMatch({ok, _, [0, 1, QuotaExceeded]},
+                 emqtt:subscribe(C, [{<<"m/1">>, qos0}, {<<"m/2">>, qos1}, {<<"m/3">>, qos0}])),
+    %% A SUBSCRIBE that changes the options of a subscription doesn't add one.
+    ?assertMatch({ok, _, [1]}, emqtt:subscribe(C, <<"m/1">>, qos1)),
+    ?assertMatch({ok, _, [QuotaExceeded]}, emqtt:subscribe(C, <<"m/3">>, qos0)),
+    {ok, _, _} = emqtt:unsubscribe(C, <<"m/2">>),
+    ?assertMatch({ok, _, [0]}, emqtt:subscribe(C, <<"m/3">>, qos0)),
+    ok = emqtt:disconnect(C),
+    ok = rpc(Config, application, unset_env, [rabbitmq_mqtt, max_subscriptions_per_session]).
+
+%% A topic filter with more levels than mqtt.max_topic_filter_levels, or with a
+%% binding key longer than 255 bytes, is rejected, and the connection stays open.
+topic_filter_limits(Config) ->
+    Invalid = case ?config(mqtt_version, Config) of
+                  v5 -> 16#8F;
+                  _ -> 16#80
+              end,
+    Levels = fun(Word, N) -> iolist_to_binary(lists:join(<<"/">>, lists:duplicate(N, Word))) end,
+    Bytes = fun(Char, N) -> binary:copy(Char, N) end,
+    C = connect(?FUNCTION_NAME, Config),
+    ?assertMatch({ok, _, [0, Invalid, 1, Invalid, 0, Invalid, 1, Invalid, 0]},
+                 emqtt:subscribe(C, [{Levels(<<"a">>, 32), qos0},
+                                     {Levels(<<"a">>, 33), qos0},
+                                     {Levels(<<"b">>, 32), qos1},
+                                     {Levels(<<"b">>, 33), qos1},
+                                     {Bytes(<<"c">>, 255), qos0},
+                                     {Bytes(<<"c">>, 256), qos0},
+                                     {Bytes(<<"d">>, 255), qos1},
+                                     {Bytes(<<"d">>, 256), qos1},
+                                     {<<"t/1">>, qos0}])),
+    [begin
+         Rejected = Levels(W, 33),
+         {ok, _} = emqtt:publish(C, Rejected, <<"m">>, qos1),
+         {ok, _} = emqtt:publish(C, Levels(W, 32), <<"m">>, qos1),
+         ok = expect_publishes(C, Levels(W, 32), [<<"m">>]),
+         receive {publish, #{topic := Rejected}} -> ct:fail({unexpected_publish, Rejected})
+         after 0 -> ok
+         end
+     end || W <- [<<"a">>, <<"b">>]],
+    with_sparkplug(
+      Config,
+      fun() ->
+              ?assertMatch({ok, _, [0, Invalid]},
+                           emqtt:subscribe(C, [{<<"spBv1.0/", (Bytes(<<"e">>, 245))/binary>>, qos0},
+                                               {<<"spBv1.0/", (Bytes(<<"e">>, 246))/binary>>, qos0}]))
+      end),
+    {ok, MaxLevels} = rpc(Config, application, get_env, [rabbitmq_mqtt, max_topic_filter_levels]),
+    ok = rpc(Config, application, set_env, [rabbitmq_mqtt, max_topic_filter_levels, 2]),
+    ?assertMatch({ok, _, [0, Invalid]}, emqtt:subscribe(C, [{<<"f/+">>, qos0}, {<<"f/+/#">>, qos0}])),
+    ok = rpc(Config, application, set_env, [rabbitmq_mqtt, max_topic_filter_levels, MaxLevels]),
+    ok = emqtt:disconnect(C).
+
 %% Test that MQTT connection can be listed and closed via the rabbitmq_management plugin.
 management_plugin_connection(Config) ->
     KeepaliveSecs = 99,
@@ -1460,7 +1673,13 @@ management_plugin_enable(Config) ->
 
 %% Test that queues of type rabbit_mqtt_qos0_queue can be listed via rabbitmqctl.
 cli_list_queues(Config) ->
-    C = connect(?FUNCTION_NAME, Config),
+    case util:qos0_registry_enabled(Config) of
+        true -> {skip, "QoS 0 subscriptions are stored in rabbit_mqtt_qos0_registry"};
+        false -> cli_list_queues0(Config)
+    end.
+
+cli_list_queues0(Config) ->
+    C = connect(cli_list_queues, Config),
     {ok, _, _} = emqtt:subscribe(C, <<"a/b/c">>, qos0),
 
     Qs = rabbit_ct_broker_helpers:rabbitmqctl_list(
@@ -1729,7 +1948,7 @@ clean_session_disconnect_client(Config) ->
     {ok, _, _} = emqtt:subscribe(C, <<"topic1">>, qos1),
     QsQos0 = rpc(Config, rabbit_amqqueue, list_by_type, [rabbit_mqtt_qos0_queue]),
     QsClassic = rpc(Config, rabbit_amqqueue, list_by_type, [rabbit_classic_queue]),
-    ?assertEqual(1, length(QsQos0)),
+    ?assertEqual(num_qos0_queues(Config), length(QsQos0)),
     ?assertEqual(1, length(QsClassic)),
 
     ok = emqtt:disconnect(C),
@@ -1748,9 +1967,9 @@ clean_session_node_down(NodeDown, Config) ->
     {ok, _, _} = emqtt:subscribe(C, <<"topic1">>, qos1),
     QsQos0 = rpc(Config, rabbit_amqqueue, list_by_type, [rabbit_mqtt_qos0_queue]),
     QsClassic = rpc(Config, rabbit_amqqueue, list_by_type, [rabbit_classic_queue]),
-    ?assertEqual(1, length(QsQos0)),
+    ?assertEqual(num_qos0_queues(Config), length(QsQos0)),
     ?assertEqual(1, length(QsClassic)),
-    ?assertEqual(2, rpc(Config, rabbit_amqqueue, count, [])),
+    ?assertEqual(1 + num_qos0_queues(Config), rpc(Config, rabbit_amqqueue, count, [])),
 
     unlink(C),
     ok = rabbit_ct_broker_helpers:NodeDown(Config, 0),
@@ -1759,6 +1978,12 @@ clean_session_node_down(NodeDown, Config) ->
     %% After terminating a clean session by a node crash, we expect any session
     %% state to be cleaned up on the server once the server comes back up.
     ?awaitMatch(0, rpc(Config, rabbit_amqqueue, count, []), 30_000).
+
+num_qos0_queues(Config) ->
+    case util:qos0_registry_enabled(Config) of
+        true -> 0;
+        false -> 1
+    end.
 
 rabbit_status_connection_count(Config) ->
     _Pid = rabbit_ct_client_helpers:open_connection(Config, 0),
@@ -1788,6 +2013,10 @@ trace(Config) ->
     {ok, _, [0]} = emqtt:subscribe(Sub, Topic, qos0),
     {ok, _} = emqtt:publish(Pub, Topic, Payload, qos1),
     ok = expect_publishes(Sub, Topic, [Payload]),
+    RoutedQueue = case util:qos0_registry_enabled(Config) of
+                      true -> <<"amq.rabbitmq.mqtt-qos0">>;
+                      false -> <<"mqtt-subscription-trace_subscriberqos0">>
+                  end,
 
     {_, #amqp_msg{props = #'P_basic'{headers = PublishHeaders}, payload = Payload}} =
         ?awaitMatch({#'basic.get_ok'{routing_key = <<"publish.amq.topic">>}, _},
@@ -1801,7 +2030,7 @@ trace(Config) ->
                    <<"channel">> := 0,
                    <<"user">> := <<"guest">>,
                    <<"properties">> := #{<<"delivery_mode">> := 2},
-                   <<"routed_queues">> := [<<"mqtt-subscription-trace_subscriberqos0">>]},
+                   <<"routed_queues">> := [RoutedQueue]},
                  rabbit_misc:amqp_table(PublishHeaders)),
 
     {_, #amqp_msg{props = #'P_basic'{headers = DeliverHeaders}, payload = Payload}} =
@@ -2132,8 +2361,13 @@ bind_exchange_to_exchange_single_message(Config) ->
     ok = rabbit_ct_client_helpers:close_connection_and_channel(Conn, Ch).
 
 notify_consumer_qos0_queue_deleted(Config) ->
-    Topic = atom_to_binary(?FUNCTION_NAME),
-    notify_consumer_queue_deleted(Config, Topic, <<"MQTT QoS 0">>, [{retry_interval, 1}], qos0).
+    case util:qos0_registry_enabled(Config) of
+        true ->
+            {skip, "QoS 0 subscriptions are stored in rabbit_mqtt_qos0_registry"};
+        false ->
+            Topic = atom_to_binary(?FUNCTION_NAME),
+            notify_consumer_queue_deleted(Config, Topic, <<"MQTT QoS 0">>, [{retry_interval, 1}], qos0)
+    end.
 
 notify_consumer_classic_queue_deleted(Config) ->
     Topic = atom_to_binary(?FUNCTION_NAME),
