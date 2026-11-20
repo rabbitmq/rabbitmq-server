@@ -1,0 +1,36 @@
+<% var mqtt5 = protocol.endsWith(' 5-0'); %>
+<% if (subscriptions.length > 0) { %>
+<table class="list">
+  <thead>
+    <tr>
+      <th>Topic Filter</th>
+      <th>Maximum QoS</th>
+<% if (mqtt5) { %>
+      <th>No Local</th>
+      <th>Retain As Published</th>
+      <th>Retain Handling</th>
+      <th>Subscription Identifier</th>
+<% } %>
+    </tr>
+  </thead>
+  <tbody>
+<%
+  for (var i = 0; i < subscriptions.length; i++) {
+    var subscription = subscriptions[i];
+%>
+    <tr<%= alt_rows(i) %>>
+      <td><%= fmt_string(subscription.topic_filter) %></td>
+      <td class="c"><%= fmt_string(subscription.maximum_qos) %></td>
+<% if (mqtt5) { %>
+      <td class="c"><%= fmt_boolean(subscription.no_local) %></td>
+      <td class="c"><%= fmt_boolean(subscription.retain_as_published) %></td>
+      <td class="c"><%= fmt_string(subscription.retain_handling) %></td>
+      <td class="c"><%= fmt_string(subscription.subscription_identifier, '') %></td>
+<% } %>
+    </tr>
+<% } %>
+  </tbody>
+</table>
+<% } else { %>
+  <p>... no subscriptions ...</p>
+<% } %>

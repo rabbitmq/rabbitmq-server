@@ -9,7 +9,7 @@
 
 -include_lib("rabbit_common/include/rabbit.hrl").
 
--export([select/2, set/1, active/1]).
+-export([select/2, set/1, active/1, needs_stored_bindings/1]).
 
 -behaviour(rabbit_registry_class).
 
@@ -64,6 +64,13 @@
 %% none:no callbacks, noroute:all callbacks except route, all:all callbacks
 -callback active_for(rabbit_types:exchange()) -> 'none' | 'noroute' | 'all'.
 
+%% Whether the decorator needs all bindings of the exchange to be stored in
+%% the metadata store. A decorator that doesn't implement this callback needs
+%% them.
+-callback needs_stored_bindings(rabbit_types:exchange()) -> boolean().
+
+-optional_callbacks([needs_stored_bindings/1]).
+
 %%----------------------------------------------------------------------------
 
 added_to_rabbit_registry(_Type, _ModuleName) ->
@@ -81,6 +88,14 @@ select(_, undefined) -> [].
 
 filter(Modules) ->
     [M || M <- Modules, code:which(M) =/= non_existing].
+
+-spec needs_stored_bindings(rabbit_types:exchange()) -> boolean().
+needs_stored_bindings(#exchange{decorators = Decorators} = X) ->
+    lists:any(fun(M) ->
+                      _ = code:ensure_loaded(M),
+                      not erlang:function_exported(M, needs_stored_bindings, 1)
+                      orelse M:needs_stored_bindings(X)
+              end, select(all, Decorators)).
 
 set(X) ->
     Decs = lists:foldl(fun (D, {Route, NoRoute}) ->

@@ -8,6 +8,9 @@
 -define(APP_NAME, rabbitmq_mqtt).
 -define(PG_SCOPE, pg_scope_rabbitmq_mqtt_clientid).
 -define(QUEUE_TYPE_QOS_0, rabbit_mqtt_qos0_queue).
+-define(QOS0_REGISTRY_FEATURE_FLAG, 'rabbitmq_5.0.0').
+%% Relay process names are atoms, and peers ignore a larger pool size.
+-define(QOS0_RELAY_MAX_POOL_SIZE, 1024).
 -define(PERSISTENT_TERM_MAILBOX_SOFT_LIMIT, mqtt_mailbox_soft_limit).
 -define(PERSISTENT_TERM_EXCHANGE, mqtt_exchange).
 -define(DEFAULT_MQTT_EXCHANGE, <<"amq.topic">>).

@@ -50,7 +50,10 @@ groups() ->
     [
      {mqtt, [],
       [{cluster_size_1, [shuffle], cluster_size_1_tests()},
-       {cluster_size_3, [shuffle], cluster_size_3_tests()}
+       {cluster_size_3, [shuffle], cluster_size_3_tests()},
+       {qos0_registry_disabled, [],
+        [{cluster_size_1, [shuffle], qos0_registry_disabled_cluster_size_1_tests()},
+         {cluster_size_3, [shuffle], qos0_registry_disabled_cluster_size_3_tests()}]}
       ]}
     ].
 
@@ -151,6 +154,47 @@ cluster_size_3_tests() ->
      stale_qos0_queue_deleted_after_plugin_restart
     ].
 
+%% Test cases with QoS 0 subscriptions of clean sessions, which use QoS 0 queues
+%% when the registry is disabled.
+qos0_registry_disabled_cluster_size_1_tests() ->
+    [zero_session_expiry_disconnect_autodeletes_qos0_queue,
+     unsubscribe_success,
+     subscription_option_no_local,
+     subscription_option_no_local_wildcards,
+     subscription_option_no_local_star_and_dot,
+     subscription_option_retain_as_published,
+     subscription_option_retain_as_published_wildcards,
+     subscription_option_retain_as_published_star_and_dot,
+     subscription_identifier,
+     subscription_identifier_star_and_dot,
+     subscription_identifier_star_replaces_plus,
+     subscription_identifier_retained_message,
+     subscription_identifier_retained_message_sparkplug,
+     subscription_options_modify,
+     subscription_options_modify_qos0,
+     stale_qos0_queue_delete_does_not_delete_reconnected_client_queue,
+     publish_property_response_topic_correlation_data,
+     publish_property_not_applicable,
+     disconnect_with_will,
+     will_delay_greater_than_session_expiry,
+     will_delay_less_than_session_expiry,
+     will_delay_equals_session_expiry,
+     will_delay_session_expiry_zero,
+     will_delay_reconnect_no_will,
+     will_delay_reconnect_with_will,
+     will_delay_session_takeover,
+     will_delay_properties,
+     will_properties,
+     topic_alias_client_to_server,
+     topic_alias_bidirectional
+    ].
+
+qos0_registry_disabled_cluster_size_3_tests() ->
+    [will_delay_node_restart,
+     stale_qos0_queue_deleted_after_metadata_store_timeout,
+     stale_qos0_queue_deleted_after_plugin_restart
+    ].
+
 suite() ->
     [{timetrap, {minutes, 10}}].
 
@@ -168,6 +212,8 @@ end_per_suite(Config) ->
 
 init_per_group(mqtt, Config) ->
     rabbit_ct_helpers:set_config(Config, {websocket, false});
+init_per_group(qos0_registry_disabled, Config) ->
+    rabbit_ct_helpers:merge_app_env(Config, {rabbitmq_mqtt, [{qos0_registry, false}]});
 init_per_group(Group, Config0) ->
     Nodes = case Group of
                 cluster_size_1 -> 1;
@@ -214,10 +260,17 @@ init_per_testcase(T, Config)
     init_per_testcase0(T, Config1);
 
 init_per_testcase(T, Config)
-    when T =:= zero_session_expiry_disconnect_autodeletes_qos0_queue;
-         T =:= stale_qos0_queue_delete_does_not_delete_reconnected_client_queue;
+    when T =:= stale_qos0_queue_delete_does_not_delete_reconnected_client_queue;
          T =:= stale_qos0_queue_deleted_after_metadata_store_timeout;
          T =:= stale_qos0_queue_deleted_after_plugin_restart ->
+  case util:qos0_registry_enabled(Config) of
+      true ->
+          {skip, "QoS 0 subscriptions are stored in rabbit_mqtt_qos0_registry"};
+      false ->
+          rpc(Config, rabbit_registry, register, [queue, <<"qos0">>, rabbit_mqtt_qos0_queue]),
+          init_per_testcase0(T, Config)
+  end;
+init_per_testcase(T = zero_session_expiry_disconnect_autodeletes_qos0_queue, Config) ->
   rpc(Config, rabbit_registry, register, [queue, <<"qos0">>, rabbit_mqtt_qos0_queue]),
   init_per_testcase0(T, Config);
 
@@ -506,14 +559,28 @@ zero_session_expiry_disconnect_autodeletes_qos0_queue(Config) ->
         {clean_start, false},
         {properties, #{'Session-Expiry-Interval' => 0}}]),
     {ok, _, _} = emqtt:subscribe(C, <<"topic0">>, qos0),
+    Registry = util:qos0_registry_enabled(Config),
     QsQos0 = rpc(Config, rabbit_amqqueue, list_by_type, [rabbit_mqtt_qos0_queue]),
-    ?assertEqual(1, length(QsQos0)),
+    case Registry of
+        true ->
+            ?assertEqual([], QsQos0),
+            ?assertMatch(#{subscriptions := 1}, rpc(Config, rabbit_mqtt_qos0_registry, info, []));
+        false ->
+            ?assertEqual(1, length(QsQos0))
+    end,
 
     ok = emqtt:disconnect(C),
     %% After terminating a clean session, we expect any session state to be cleaned up on the server.
     rabbit_ct_helpers:eventually(
         {?LINE, fun() -> ?assertEqual(0, length(rpc(Config, rabbit_amqqueue, list, []))) end},
-        100, 50).
+        100, 50),
+    case Registry of
+        true ->
+            rabbit_ct_helpers:await_condition(
+              fun() -> maps:get(subscriptions, rpc(Config, rabbit_mqtt_qos0_registry, info, [])) =:= 0 end);
+        false ->
+            ok
+    end.
 
 stale_qos0_queue_delete_does_not_delete_reconnected_client_queue(Config) ->
     ClientId = ?FUNCTION_NAME,
