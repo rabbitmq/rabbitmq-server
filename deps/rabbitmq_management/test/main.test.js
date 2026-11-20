@@ -167,6 +167,24 @@ describe('go_to_first_node', () => {
     });
 });
 
+describe('is_feature_flag_enabled', () => {
+    function isEnabled(featureFlagsJson) {
+        sandbox.sync_get = function() { return featureFlagsJson; };
+        return sandbox.is_feature_flag_enabled('rabbitmq_5.0.0');
+    }
+
+    it('is true only for the named flag in the enabled state', () => {
+        assert.equal(isEnabled(JSON.stringify([{ name: 'rabbitmq_5.0.0', state: 'enabled' }])), true);
+        assert.equal(isEnabled(JSON.stringify([{ name: 'rabbitmq_5.0.0', state: 'disabled' }])), false);
+        assert.equal(isEnabled(JSON.stringify([{ name: 'rabbitmq_5.0.0', state: 'state_changing' }])), false);
+        assert.equal(isEnabled(JSON.stringify([{ name: 'rabbitmq_4.4.0', state: 'enabled' }])), false);
+    });
+
+    it('is false when the feature flags cannot be fetched', () => {
+        assert.equal(isEnabled(false), false);
+    });
+});
+
 describe('put_cast_params', () => {
     it('accepts a missing list of keys', () => {
         var put = null;

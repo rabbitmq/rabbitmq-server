@@ -278,7 +278,8 @@ div.warning button {
 .chart .flot-tick-label { fill: var(--chart-tick-label-text-color); font-size: 10px; }
 
 ul#global-counts { overflow: hidden; list-style-type: none; margin: 0; padding: 0; }
-ul#global-counts li { float: left; margin: 0 1em 0 0; }
+ul#global-counts li { float: left; margin: 0 1em 0 0; display: flex; align-items: center; }
+ul#global-counts li .help { margin: 0 0 0 0.3em; }
 
 div.section, div.section-hidden { margin: 0 0 1em 0; }
 div.section-invisible div.hider { display: none; }

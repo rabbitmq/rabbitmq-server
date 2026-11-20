@@ -47,6 +47,11 @@
          prop_topic_binding_lifecycle/1
         ]).
 
+%% Used by rabbit_topic_trie_SUITE.
+-export([topic_word_gen/0,
+         topic_filter_gen/0,
+         ref_match_filter/2]).
+
 all() ->
     [
      {group, cluster_size_3}

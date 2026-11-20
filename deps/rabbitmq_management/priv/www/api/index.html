@@ -420,6 +420,25 @@ vary: accept, accept-encoding, origin</pre>
         <td></td>
         <td></td>
         <td></td>
+        <td class="path">/api/connections/<i>name</i>/mqtt</td>
+        <td>
+          The session and the subscriptions of an MQTT connection, read from the
+          connection when requested: Clean Start, Session Expiry Interval, the
+          User Property and the Will Message of the CONNECT packet, the Receive
+          Maximum, Maximum Packet Size and Topic Alias Maximum of the client,
+          the queues of the session, the QoS 1 PUBLISH packets waiting for a
+          PUBACK in each direction, the QoS 0 messages dropped since the
+          connection was established, the topic aliases in use, and the
+          subscriptions with their topic filter, subscription options and
+          Subscription Identifier. Responds with a 503 Service Unavailable
+          until the <code>rabbitmq_5.0.0</code> feature flag is enabled.
+        </td>
+      </tr>
+      <tr>
+        <td>X</td>
+        <td></td>
+        <td></td>
+        <td></td>
         <td class="path">/api/channels</td>
         <td>
           <p>

@@ -11,7 +11,6 @@
 
 -include("rabbit_mqtt.hrl").
 -include("rabbit_mqtt_packet.hrl").
--include_lib("rabbit/include/rabbit_global_counters.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
 -define(ORPHANED_STORAGE_CLEANUP_DELAY, 60_000).
@@ -83,9 +82,7 @@ list_local_mqtt_connections() ->
 init_global_counters() ->
     lists:foreach(fun init_global_counters/1, [?MQTT_PROTO_V3,
                                                ?MQTT_PROTO_V4,
-                                               ?MQTT_PROTO_V5]),
-    rabbit_global_counters:init(#{queue_type => ?QUEUE_TYPE_QOS_0, dead_letter_strategy => disabled},
-                                [?MESSAGES_DEAD_LETTERED_MAXLEN_COUNTER]).
+                                               ?MQTT_PROTO_V5]).
 
 init_global_counters(ProtoVer) ->
     Proto = #{protocol => ProtoVer},

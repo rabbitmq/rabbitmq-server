@@ -30,7 +30,8 @@ groups() ->
 
 all_tests() ->
     [
-     topic
+     topic,
+     topic_route_extension
     ].
 
 %% -------------------------------------------------------------------
@@ -168,6 +169,77 @@ topic1(_Config) ->
     %% none should match now
     test_topic_expect_match(X, [{"a.b.c", []}, {"b.b.c", []}, {"", []}]),
     passed.
+
+topic_route_extension(Config) ->
+    passed = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, topic_route_extension1, [Config]).
+
+topic_route_extension1(_Config) ->
+    XName = rabbit_misc:r(?VHOST, exchange, <<"ext-x">>),
+    AltXName = rabbit_misc:r(?VHOST, exchange, <<"ext-alt">>),
+    SrcXName = rabbit_misc:r(?VHOST, exchange, <<"ext-src">>),
+    {ok, _} = rabbit_exchange:declare(AltXName, fanout, true, false, false, [], ?USER),
+    {ok, X} = rabbit_exchange:declare(
+                XName, topic, true, false, false,
+                [{<<"alternate-exchange">>, longstr, <<"ext-alt">>}], ?USER),
+    {ok, SrcX} = rabbit_exchange:declare(SrcXName, fanout, true, false, false, [], ?USER),
+    QBound = rabbit_misc:r(?VHOST, queue, <<"ext-bound">>),
+    QAlt = rabbit_misc:r(?VHOST, queue, <<"ext-alt">>),
+    ok = create_binding(#binding{source = XName, key = <<"a.*">>,
+                                 destination = QBound, args = []}),
+    ok = create_binding(#binding{source = AltXName, key = <<>>,
+                                 destination = QAlt, args = []}),
+    ok = rabbit_binding:add(#binding{source = SrcXName, key = <<>>,
+                                     destination = XName, args = []}, ?USER),
+    ExtQName = ext_queue_name(),
+    try
+        ok = rabbit_exchange_type_topic:set_route_extension(?MODULE, <<"ext-x">>),
+
+        Hit = msg(XName, <<"a.ext">>),
+        R1 = rabbit_exchange:route(X, Hit, #{return_binding_keys => true}),
+        ?assertMatch([{ExtQName, #{target := _}},
+                      {QBound, #{binding_keys := #{<<"a.*">> := true}}}],
+                     lists:sort(R1)),
+        {ExtQName, #{target := Target}} = lists:keyfind(ExtQName, 1, R1),
+        ?assertEqual(ext, amqqueue:get_route_data(Target)),
+        ?assert(lists:member(Target, rabbit_db_queue:get_targets(R1))),
+        R2 = rabbit_exchange:route(X, Hit),
+        ?assertMatch([{ExtQName, #{target := _}}, QBound], lists:sort(R2)),
+        ?assert(lists:member(Target, rabbit_db_queue:get_targets(R2))),
+
+        %% The extension's destination prevents the alternate exchange.
+        R3 = rabbit_exchange:route(X, msg(XName, <<"ext">>), #{}),
+        ?assertMatch([{ExtQName, #{target := _}}], R3),
+        ?assertEqual([QAlt], rabbit_exchange:route(X, msg(XName, <<"other">>), #{})),
+
+        R4 = rabbit_exchange:route(SrcX, msg(SrcXName, <<"ext">>), #{}),
+        ?assertMatch([{ExtQName, #{target := _}}], R4),
+
+        ok = rabbit_exchange_type_topic:clear_route_extension(),
+        ?assertEqual([QBound], rabbit_exchange:route(X, Hit, #{}))
+    after
+        ok = rabbit_exchange_type_topic:clear_route_extension()
+    end,
+    passed.
+
+%% Called by `rabbit_exchange_type_topic:route/3'.
+route(_XName, RoutingKeys) ->
+    case lists:any(fun(RKey) -> binary:match(RKey, <<"ext">>) =/= nomatch end,
+                   RoutingKeys) of
+        true ->
+            QName = ext_queue_name(),
+            [{QName, #{target => amqqueue:new_target(
+                                   QName, {rabbit_classic_queue, none, none}, ext)}}];
+        false ->
+            []
+    end.
+
+ext_queue_name() ->
+    rabbit_misc:r(?VHOST, queue, <<"amq.ext">>).
+
+msg(XName, RoutingKey) ->
+    Message = rabbit_basic:message(XName, RoutingKey, #'P_basic'{}, <<>>),
+    {ok, Msg} = mc_amqpl:message(XName, RoutingKey, Message#basic_message.content),
+    Msg.
 
 %% Internal functions.
 

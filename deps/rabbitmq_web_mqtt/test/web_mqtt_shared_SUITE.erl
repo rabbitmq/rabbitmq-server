@@ -47,6 +47,9 @@ session_expiry(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 cli_close_all_connections(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 cli_close_all_user_connections(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 management_plugin_connection(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
+management_plugin_mqtt(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
+max_subscriptions_per_session(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
+topic_filter_limits(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 management_plugin_enable(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 disconnect(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 pubsub_shared_connection(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
@@ -106,6 +109,7 @@ publish_to_all_queue_types_qos0(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Conf
 publish_to_all_queue_types_qos1(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 maintenance(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 clear_permissions_disconnects_subscriber_on_other_node(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
+management_plugin_mqtt_other_node(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 notify_consumer_classic_queue_deleted(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 notify_consumer_quorum_queue_deleted(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 notify_consumer_qos0_queue_deleted(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).

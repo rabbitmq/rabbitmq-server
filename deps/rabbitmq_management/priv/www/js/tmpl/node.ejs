@@ -27,6 +27,12 @@
       <th>Cores</th>
       <td><%= fmt_string(node.processors) %></td>
     </tr>
+<% if (node.mqtt_qos0_registry_subscriptions != null) { %>
+    <tr>
+      <th>MQTT QoS 0 registry subscriptions <span class="help" id="mqtt-qos0-registry-subscriptions"></span></th>
+      <td><%= fmt_string(node.mqtt_qos0_registry_subscriptions) %></td>
+    </tr>
+<% } %>
 <% if (rabbit_versions_interesting) { %>
     <tr>
       <th>RabbitMQ Version</th>

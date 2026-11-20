@@ -489,10 +489,10 @@ redeliver0(#pending{delivery = Msg0,
     Msg = mc:set_annotation(?ANN_EXCHANGE, DLXName, Msg2),
     %% Because of implicit default bindings rabbit_exchange:route/2 can route to target
     %% queues that do not exist. Therefore, filter out non-existent target queues.
-    RouteToQs0 = queue_names(
-                   rabbit_amqqueue:prepend_extra_bcc(
-                     rabbit_db_queue:get_targets(
-                       rabbit_exchange:route(DLX, Msg, #{})))),
+    Targets = rabbit_amqqueue:prepend_extra_bcc(
+                rabbit_db_queue:get_targets(
+                  rabbit_exchange:route(DLX, Msg, #{}))),
+    RouteToQs0 = queue_names(Targets),
     case {RouteToQs0, Settled} of
         {[], [_|_]} ->
             %% Routes changed dynamically so that we don't await any publisher confirms anymore.
@@ -525,9 +525,13 @@ redeliver0(#pending{delivery = Msg0,
                                          rejected = []},
                     State = clear_log_no_route_once(State0#state{pendings = maps:update(OutSeq, Pend, Pendings)}),
                     Options = #{correlation => OutSeq},
+                    RouteToQsSet = sets:from_list(RouteToQs, [{version, 2}]),
+                    %% Some targets, such as MQTT QoS 0 subscriptions,
+                    %% can't be looked up again by queue name.
                     deliver_to_queues(Msg,
                                       Options,
-                                      rabbit_db_queue:get_targets(RouteToQs),
+                                      [T || T <- Targets,
+                                            sets:is_element(amqqueue:get_name(T), RouteToQsSet)],
                                       State)
             end
     end.

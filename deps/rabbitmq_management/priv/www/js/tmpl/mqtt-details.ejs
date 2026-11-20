@@ -1,0 +1,81 @@
+<% var mqtt5 = protocol.endsWith(' 5-0'); %>
+<table class="facts facts-l">
+<% if (mqtt5) { %>
+  <tr>
+    <th>Clean Start</th>
+    <td><%= fmt_boolean(mqtt.clean_start) %></td>
+  </tr>
+  <tr>
+    <th>Session Expiry Interval</th>
+    <td><%= fmt_string(mqtt.session_expiry_interval) %><% if (mqtt.session_expiry_interval !== 'infinity') { %>s<% } %></td>
+  </tr>
+<% } else { %>
+  <tr>
+    <th>Clean Session</th>
+    <td><%= fmt_boolean(mqtt.clean_start) %></td>
+  </tr>
+<% } %>
+  <tr>
+    <th>Will Message</th>
+<% if (mqtt.will) { %>
+    <td>
+      Topic <%= fmt_string(mqtt.will.topic) %>, QoS <%= fmt_string(mqtt.will.qos) %>,
+      Retain <%= fmt_boolean(mqtt.will.retain) %><% if (mqtt5) { %>,
+      Will Delay Interval <%= fmt_string(mqtt.will.will_delay_interval) %>s<% } %>
+    </td>
+<% } else { %>
+    <td>none</td>
+<% } %>
+  </tr>
+<% if (mqtt5) { %>
+  <tr>
+    <th>Receive Maximum</th>
+    <td><%= fmt_string(mqtt.receive_maximum) %></td>
+  </tr>
+  <tr>
+    <th>Maximum Packet Size</th>
+    <td><%= fmt_string(mqtt.maximum_packet_size) %> bytes</td>
+  </tr>
+  <tr>
+    <th>Topic Alias Maximum</th>
+    <td><%= fmt_string(mqtt.topic_alias_maximum) %></td>
+  </tr>
+<% } %>
+  <tr>
+    <th>QoS 0 subscription registry <span class="help" id="mqtt-qos0-registry"></span></th>
+    <td><%= fmt_boolean(mqtt.qos0_registry) %></td>
+  </tr>
+  <tr>
+    <th>Queues</th>
+    <td>
+<% if (mqtt.queues.length == 0) { %>
+      none
+<% } %>
+<% for (var i = 0; i < mqtt.queues.length; i++) { %>
+      <%= link_queue(mqtt.queues[i].vhost, mqtt.queues[i].name) %><br/>
+<% } %>
+    </td>
+  </tr>
+</table>
+
+<table class="facts">
+  <tr>
+    <th>Unacknowledged outgoing PUBLISH <span class="help" id="mqtt-unacknowledged-outgoing"></span></th>
+    <td><%= fmt_string(mqtt.unacknowledged_outgoing_publishes) %></td>
+  </tr>
+  <tr>
+    <th>Unacknowledged incoming PUBLISH <span class="help" id="mqtt-unacknowledged-incoming"></span></th>
+    <td><%= fmt_string(mqtt.unacknowledged_incoming_publishes) %></td>
+  </tr>
+  <tr>
+    <th>QoS 0 messages dropped <span class="help" id="mqtt-qos0-dropped"></span></th>
+    <td><%= fmt_string(mqtt.qos0_messages_dropped) %></td>
+  </tr>
+<% if (mqtt5) { %>
+  <tr>
+    <th>Topic aliases <span class="help" id="mqtt-topic-aliases"></span></th>
+    <td>incoming <%= fmt_string(mqtt.topic_aliases.incoming) %>,
+        outgoing <%= fmt_string(mqtt.topic_aliases.outgoing) %></td>
+  </tr>
+<% } %>
+</table>

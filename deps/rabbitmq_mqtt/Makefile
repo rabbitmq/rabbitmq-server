@@ -30,11 +30,15 @@ define PROJECT_ENV
 	    {proxy_protocol, false},
 	    {sparkplug, false},
 	    {mailbox_soft_limit, 200},
+	    {qos0_registry, true},
+	    {qos0_relay_max_wait_ms, 1000},
+	    {qos0_relay_mailbox_hard_limit, 100000},
 	    {max_packet_size_unauthenticated, 65536},
 	    %% 256 MB is upper limit defined by MQTT spec
 	    %% We set 16 MB as defined in deps/rabbit/Makefile max_message_size
 	    {max_packet_size_authenticated, 16777216},
 	    {max_topic_filters_per_packet, 512},
+	    {max_topic_filter_levels, 32},
 	    {max_user_properties_per_packet, 512},
 	    {topic_alias_maximum, 16}
 	  ]
@@ -50,7 +54,7 @@ export BUILD_WITHOUT_QUIC
 
 LOCAL_DEPS = ssl
 DEPS = ranch rabbit amqp10_common
-TEST_DEPS = cowlib emqtt ct_helper rabbitmq_ct_helpers rabbitmq_ct_client_helpers rabbitmq_management amqp_client rabbitmq_consistent_hash_exchange rabbitmq_amqp_client rabbitmq_stomp rabbitmq_stream rabbitmq_federation
+TEST_DEPS = cowlib emqtt ct_helper rabbitmq_ct_helpers rabbitmq_ct_client_helpers rabbitmq_management amqp_client rabbitmq_consistent_hash_exchange rabbitmq_amqp_client rabbitmq_stomp rabbitmq_stream rabbitmq_federation rabbitmq_event_exchange
 
 PLT_APPS += rabbitmq_cli $(ELIXIR_ERL_EBIN)
 
@@ -115,7 +119,7 @@ PARALLEL_CT_SET_1_B = cluster command config_schema mc_mqtt packet_fragment \
     packet_prop packet_validation processor protocol_interop proxy_protocol rabbit_mqtt_confirms \
     reader util
 PARALLEL_CT_SET_1_C = java v5
-PARALLEL_CT_SET_1_D = mqtt_shared
+PARALLEL_CT_SET_1_D = mqtt_shared qos0_registry
 
 PARALLEL_CT_SUITES = $(PARALLEL_CT_SET_1_A) $(PARALLEL_CT_SET_1_B) $(PARALLEL_CT_SET_1_C) $(PARALLEL_CT_SET_1_D)
 
