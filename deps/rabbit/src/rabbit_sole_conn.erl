@@ -59,6 +59,7 @@
          recover/0,
          ensure_running/0,
          stop/0,
+         reset_local_store/0,
          is_resizing/0,
          get_ra_system/0,
          get_store_id/0,
@@ -245,7 +246,7 @@ evict_node(Node) ->
             %% and clears Khepri memory caches.
             ?LOG_INFO("~ts: Target node ~w is reachable, executing Khepri reset",
                       [?MODULE, Node]),
-            try erpc:call(Node, khepri_cluster, reset, [StoreId], ?RPC_TIMEOUT) of
+            try erpc:call(Node, ?MODULE, reset_local_store, [], ?RPC_TIMEOUT) of
                 ok ->
                     ok;
                 {error, _} = Err ->
@@ -254,7 +255,9 @@ evict_node(Node) ->
                 error:{erpc, timeout} ->
                     {error, timeout};
                 error:{erpc, RpcReason} ->
-                    {error, RpcReason}
+                    {error, RpcReason};
+                error:{exception, ExceptionReason, _Stacktrace} ->
+                    {error, ExceptionReason}
             end;
         pang ->
             %% Node is offline, we can't ask it to reset itself.
@@ -286,6 +289,24 @@ evict_node(Node) ->
                     {error, timeout};
                 {error, _} = Err ->
                     Err
+            end
+    end.
+
+%% `rabbitmqctl stop_app` stops Ra and Khepri on the node, and Khepri can only
+%% reset a running store.
+-spec reset_local_store() -> ok | {error, term()}.
+reset_local_store() ->
+    StoreId = get_store_id(),
+    {ok, _} = application:ensure_all_started(khepri),
+    ok = rabbit_ra_systems:ensure_ra_system_started(?RA_SYSTEM),
+    case ra_directory:uid_of(?RA_SYSTEM, StoreId) of
+        undefined ->
+            ok;
+        _ ->
+            maybe
+                {ok, _} ?= khepri:start(?RA_SYSTEM, make_ra_server_config()),
+                ok ?= khepri_cluster:wait_for_leader(StoreId, default_timeout()),
+                khepri_cluster:reset(StoreId)
             end
     end.
 
