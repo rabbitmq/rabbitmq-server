@@ -182,12 +182,9 @@ maybe_resize_cluster() ->
                     %% Extract the nodes currently in the Khepri cluster
                     MemberNodes = [Node || {_, Node} <- Members],
                     %% Get the state of the broader RabbitMQ cluster
-                    Present = rabbit_nodes:list_running(),
                     RabbitNodes = rabbit_nodes:list_members(),
-                    %% Explicitly compute nodes that are allowed to be added
-                    %% They are members of the cluster and running, which is
-                    %% necessary to bootstrap the Khepri store
-                    AddableNodes = [N || N <- RabbitNodes, lists:member(N, Present)],
+                    %% Only running members can bootstrap the Khepri store.
+                    AddableNodes = rabbit_nodes:list_running(),
                     %% Calculate nodes to add
                     case AddableNodes -- MemberNodes of
                         [] ->
