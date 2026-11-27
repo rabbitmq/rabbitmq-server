@@ -574,12 +574,15 @@ reachable_coord_members() ->
 
 version() -> 9.
 
-%% Machine versions up to 7 are served by the frozen rabbit_stream_coordinator_v7
-%% module (a verbatim copy of the v7 implementation), so old-version log entries
-%% and the mixed-version window during a rolling upgrade replay against byte
-%% identical code. Version 8 and later are served by this module.
+%% Machine versions up to 7 and 8 to 9 are served by the frozen
+%% rabbit_stream_coordinator_v7 and rabbit_stream_coordinator_v9 modules, so
+%% old-version log entries and the mixed-version window during a rolling upgrade
+%% replay against byte identical code. Version 10 and later are served by this
+%% module.
 which_module(V) when V =< 7 ->
     rabbit_stream_coordinator_v7;
+which_module(V) when V =< 9 ->
+    rabbit_stream_coordinator_v9;
 which_module(_) ->
     ?MODULE.
 
