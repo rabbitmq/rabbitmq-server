@@ -47,7 +47,9 @@
                     {sleeping, nodeup | non_neg_integer()},
          %% record the "current" config used
          conf :: undefined | osiris:config(),
-         target = running :: running | stopped | deleted}).
+         target = running :: running | stopped | deleted,
+         %% v10+: must remain the last field, see `member_from_v9/1`.
+         last_running_epoch :: undefined | osiris:epoch()}).
 
 %% member lifecycle:
 %% down(epoch) ->
