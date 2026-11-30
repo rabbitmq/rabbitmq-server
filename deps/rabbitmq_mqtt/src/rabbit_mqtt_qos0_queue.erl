@@ -135,7 +135,8 @@ supports_stateful_delivery() ->
               Msg :: mc:state(),
               rabbit_queue_type:delivery_options()) ->
     {[], rabbit_queue_type:actions()}.
-deliver(Qs, Msg, Options) ->
+deliver(Qs, Msg0, Options) ->
+    Msg = mc:prepare(store, Msg0),
     Evt = {queue_event, ?MODULE,
            {?MODULE, _QPid = none, _QMsgId = none, _Redelivered = false, Msg}},
     {Pids, Actions} =
