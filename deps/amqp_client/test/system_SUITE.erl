@@ -838,10 +838,10 @@ direct_channel_shutdown(Config) ->
     {ok, Connection} = new_connection(Config),
     try
         {ok, Channel} = amqp_connection:open_channel(Connection),
-        Infos = rabbit_ct_broker_helpers:rpc(
-                  Config, 0, rabbit_channel, info_local, [[pid, connection]]),
-        [ServerChannel] = [Pid || [{pid, Pid}, {connection, Conn}] <- Infos,
-                                  Conn =:= Connection],
+        Pids = rabbit_ct_broker_helpers:rpc(
+                 Config, 0, rabbit_channel, list_local, []),
+        [ServerChannel] = [Pid || Pid <- Pids,
+                                  channel_connection(Pid) =:= Connection],
         Ref = erlang:monitor(process, ServerChannel),
         try
             ok = rabbit_channel:shutdown(ServerChannel),
@@ -857,6 +857,14 @@ direct_channel_shutdown(Config) ->
         end
     after
         amqp_connection:close(Connection)
+    end.
+
+channel_connection(Pid) ->
+    %% Channels of other parallel test cases can die at any time.
+    try rabbit_channel:info(Pid, [connection]) of
+        [{connection, Conn}] -> Conn
+    catch
+        exit:_ -> undefined
     end.
 
 %% -------------------------------------------------------------------
