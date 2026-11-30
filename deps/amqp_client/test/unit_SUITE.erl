@@ -35,7 +35,8 @@ all() ->
       main_reader_rejects_buffered_frame_above_negotiated_frame_max,
       main_reader_assembles_frame_split_across_packets,
       connection_closed_on_frame_above_negotiated_frame_max,
-      negotiated_frame_max_below_minimum_is_rejected
+      negotiated_frame_max_below_minimum_is_rejected,
+      dropped_frame_log_omits_content
     ].
 
 %% -------------------------------------------------------------------
@@ -632,3 +633,37 @@ negotiated_frame_max_below_minimum_is_rejected(_Config) ->
                 amqp_network_connection:sanity_check_frame_max(8)),
     ?assertExit({frame_max_too_low, 8191, ?FRAME_MIN_SIZE},
                 amqp_network_connection:sanity_check_frame_max(8191)).
+
+%% -------------------------------------------------------------------
+%% Channels manager.
+%% -------------------------------------------------------------------
+
+dropped_frame_log_omits_content(_Config) ->
+    {ok, ChMgr} = amqp_channels_manager:start_link(self(), <<"test">>, undefined),
+    #{level := Level} = logger:get_primary_config(),
+    ok = logger:set_primary_config(level, info),
+    ok = logger:add_handler(?FUNCTION_NAME, ?MODULE, #{config => self()}),
+    try
+        Body = <<"message-content-must-not-be-logged">>,
+        amqp_channels_manager:pass_frame(ChMgr, 7, {content_body, Body}),
+        amqp_channels_manager:pass_frame(
+          ChMgr, 7, {method, 'basic.deliver', Body}),
+        Logged = [receive
+                      {log, "Dropping " ++ _ = Text} -> Text
+                  after 5000 -> ct:fail(no_dropped_frame_log)
+                  end || _ <- [content_body, method]],
+        ?assertMatch(["Dropping content_body frame" ++ _,
+                      "Dropping 'basic.deliver' frame" ++ _], Logged),
+        [?assertEqual(nomatch, string:find(Text, binary_to_list(Body)))
+         || Text <- Logged]
+    after
+        _ = logger:remove_handler(?FUNCTION_NAME),
+        ok = logger:set_primary_config(level, Level),
+        unlink(ChMgr),
+        exit(ChMgr, kill)
+    end.
+
+log(#{msg := {Fmt, Args}}, #{config := Pid}) ->
+    Pid ! {log, lists:flatten(io_lib:format(Fmt, Args))};
+log(_, _) ->
+    ok.
