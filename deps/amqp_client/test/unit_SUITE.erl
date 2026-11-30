@@ -663,7 +663,7 @@ dropped_frame_log_omits_content(_Config) ->
         exit(ChMgr, kill)
     end.
 
-log(#{msg := {Fmt, Args}}, #{config := Pid}) ->
+log(#{msg := {Fmt, Args}}, #{config := Pid}) when is_list(Fmt) ->
     Pid ! {log, lists:flatten(io_lib:format(Fmt, Args))};
 log(_, _) ->
     ok.
