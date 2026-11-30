@@ -22,7 +22,8 @@ groups() ->
                                 ignores_colons_in_username_if_option_set,
                                 interprets_colons_in_username_if_option_not_set,
                                 get_vhosts_from_global_runtime_parameter,
-                                get_vhost
+                                get_vhost,
+                                get_vhost_cert_login
                                ]}
     ].
 
@@ -188,6 +189,12 @@ get_vhost(_Config) ->
     {_, {<<"port-vhost">>, <<"guest">>}} = rabbit_mqtt_processor:get_vhost(<<"guest">>, none, 1883),
     clear_vhost_global_parameters(),
     ok.
+
+get_vhost_cert_login(_Config) ->
+    clear_vhost_global_parameters(),
+    Name = <<"va:alice">>,
+    {_, {<<"/">>, Name}} = rabbit_mqtt_processor:get_vhost(Name, none, Name, 1883),
+    {_, {<<"va">>, <<"alice">>}} = rabbit_mqtt_processor:get_vhost(Name, <<"pass">>, Name, 1883).
 
 set_global_parameter(Key, Term) ->
     set_global_parameters([{Key, Term}]).
