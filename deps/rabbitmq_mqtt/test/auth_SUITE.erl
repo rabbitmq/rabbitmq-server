@@ -64,6 +64,7 @@ sub_groups() ->
       [anonymous_auth_failure,
        user_credentials_auth,
        ssl_user_auth_success,
+       ssl_user_colon_in_cert_name,
        ssl_user_vhost_not_allowed,
        ssl_user_vhost_parameter_mapping_success,
        ssl_user_vhost_parameter_mapping_not_allowed,
@@ -288,6 +289,15 @@ init_per_testcase(T = ssl_user_vhost_parameter_mapping_not_allowed, Config) ->
     VhostForCertUser = ?config(temp_vhost_for_ssl_user, Config2),
     ok = rabbit_ct_broker_helpers:clear_permissions(Config2, User, VhostForCertUser),
     testcase_started(Config2, T);
+init_per_testcase(T = ssl_user_colon_in_cert_name, Config) ->
+    User = <<"/:cert-user">>,
+    ok = rabbit_ct_broker_helpers:add_user(Config, 0, User, ""),
+    ok = set_full_permissions(Config, User, <<"/">>),
+    %% The name of the generated client certificate has no colon.
+    rabbit_ct_broker_helpers:setup_meck(Config),
+    ok = rpc(Config, 0, meck, new, [rabbit_ssl, [no_link, passthrough]]),
+    ok = rpc(Config, 0, meck, expect, [rabbit_ssl, peer_cert_auth_name, 1, User]),
+    testcase_started(rabbit_ct_helpers:set_config(Config, {temp_ssl_user, User}), T);
 init_per_testcase(T = user_credentials_auth, Config) ->
     User = <<"new-user">>,
     Pass = <<"new-user-pass">>,
@@ -429,6 +439,11 @@ end_per_testcase(TestCase, Config) when TestCase == ssl_user_vhost_parameter_map
     ok = rabbit_ct_broker_helpers:clear_global_parameter(Config, mqtt_default_vhosts),
     close_all_connections(Config),
     rabbit_ct_helpers:testcase_finished(Config, TestCase);
+end_per_testcase(T = ssl_user_colon_in_cert_name, Config) ->
+    ok = rpc(Config, 0, meck, unload, [rabbit_ssl]),
+    delete_cert_user(Config),
+    close_all_connections(Config),
+    rabbit_ct_helpers:testcase_finished(Config, T);
 end_per_testcase(user_credentials_auth, Config) ->
     User = ?config(new_user, Config),
     {ok,_} = rabbit_ct_broker_helpers:rabbitmqctl(Config, 0, ["delete_user", User]),
@@ -552,6 +567,9 @@ anonymous_auth_failure(Config) ->
     expect_authentication_failure(fun connect_anonymous/1, Config).
 
 ssl_user_auth_success(Config) ->
+    expect_successful_connection(fun connect_ssl/1, Config).
+
+ssl_user_colon_in_cert_name(Config) ->
     expect_successful_connection(fun connect_ssl/1, Config).
 
 ssl_user_auth_failure(Config) ->
