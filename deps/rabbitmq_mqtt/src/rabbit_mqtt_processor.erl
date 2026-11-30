@@ -18,6 +18,7 @@
 -ifdef(TEST).
 -export([get_vhost_username/1,
          get_vhost/3,
+         get_vhost/4,
          get_vhost_from_user_mapping/2]).
 -endif.
 
@@ -194,7 +195,7 @@ process_connect(
         {ok, ClientId1} ?= extract_client_id_from_certificate(ClientId0, Socket),
         {ok, ClientId} ?= ensure_client_id(ClientId1, CleanStart, ProtoVer),
         {ok, Username1, Password} ?= check_credentials(Username0, Password0, SslLoginName, PeerIp),
-        {VHostPickedUsing, {VHost, Username2}} = get_vhost(Username1, SslLoginName, Port),
+        {VHostPickedUsing, {VHost, Username2}} = get_vhost(Username1, Password, SslLoginName, Port),
         ?LOG_DEBUG("MQTT connection ~s picked vhost using ~s", [ConnName0, VHostPickedUsing]),
         ok ?= check_vhost_exists(VHost, Username2, PeerIp),
         ok ?= check_vhost_alive(VHost),
@@ -1245,10 +1246,16 @@ ensure_credential_expiry_timer(User = #user{username = Username}, PeerIp) ->
             end
     end.
 
+%% Password `none` marks a certificate login, whose name is never split.
+get_vhost(UserBin, none, SslLoginName, Port) ->
+    get_vhost_ssl(UserBin, SslLoginName, Port, undefined);
+get_vhost(UserBin, _Password, SslLoginName, Port) ->
+    get_vhost(UserBin, SslLoginName, Port).
+
 get_vhost(UserBin, none, Port) ->
     get_vhost_no_ssl(UserBin, Port);
 get_vhost(UserBin, SslLogin, Port) ->
-    get_vhost_ssl(UserBin, SslLogin, Port).
+    get_vhost_ssl(UserBin, SslLogin, Port, get_vhost_username(UserBin)).
 
 get_vhost_no_ssl(UserBin, Port) ->
     case get_vhost_username(UserBin) of
@@ -1264,16 +1271,16 @@ get_vhost_no_ssl(UserBin, Port) ->
             {vhost_in_username, VHostUser}
     end.
 
-get_vhost_ssl(UserBin, SslLoginName, Port) ->
+get_vhost_ssl(UserBin, SslLoginName, Port, VHostUser) ->
     case get_vhost_from_user_mapping(SslLoginName) of
         undefined ->
             case get_vhost_from_port_mapping(Port) of
                 undefined ->
-                    case get_vhost_username(UserBin) of
+                    case VHostUser of
                         undefined ->
                             VhostFromConfig = rabbit_mqtt_util:env(vhost),
                             {plugin_configuration_or_default_vhost, {VhostFromConfig, UserBin}};
-                        VHostUser ->
+                        _ ->
                             {vhost_in_username, VHostUser}
                     end;
                 VHostFromPortMapping ->
