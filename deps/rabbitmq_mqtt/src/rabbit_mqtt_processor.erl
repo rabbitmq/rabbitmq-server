@@ -1239,7 +1239,6 @@ ensure_credential_expiry_timer(User = #user{username = Username}, PeerIp) ->
             end
     end.
 
-%% Password `none` marks a certificate login, whose name is never split.
 get_vhost(UserBin, none, SslLoginName, Port) ->
     get_vhost_ssl(UserBin, SslLoginName, Port, undefined);
 get_vhost(UserBin, _Password, SslLoginName, Port) ->
