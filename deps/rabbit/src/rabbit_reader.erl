@@ -541,9 +541,13 @@ mainloop(Deb, Buf, BufLen, State = #v1{sock = Sock,
             stop(tcp_healthcheck, State);
         closed ->
             stop(closed, State);
+        %% The only portable way to detect disconnect on blocked
+        %% connection is to wait for heartbeat send failure.
+        {other, {heartbeat_send_error, _}} when State#v1.connection_state =:= closed ->
+            State;
+        {other, {heartbeat_send_error, closed}} ->
+            stop(closed, State);
         {other, {heartbeat_send_error, _}=ErrHeartbeat} ->
-            %% The only portable way to detect disconnect on blocked
-            %% connection is to wait for heartbeat send failure.
             stop(ErrHeartbeat, State);
         {error, Reason} ->
             stop(Reason, State);
