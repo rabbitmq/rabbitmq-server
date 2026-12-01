@@ -121,6 +121,8 @@ sub_groups() ->
        topic_write_permission,
        topic_write_permission_variable_expansion,
        topic_write_permission_client_id_regex_not_injected,
+       topic_read_permission_client_id_with_wildcard_word,
+       session_resume_rejects_connect_for_client_id_with_wildcard_word,
        loopback_user_connects_from_remote_host,
        connect_permission
       ]
@@ -540,7 +542,9 @@ end_per_testcase(T, Config)
   when T == session_resume_revokes_subscription_on_topic_permission_change;
        T == session_resume_revokes_qos0_subscription_on_topic_permission_change;
        T == session_resume_by_different_user_does_not_inherit_subscription;
-       T == session_resume_rejects_connect_when_any_subscription_loses_topic_access ->
+       T == session_resume_rejects_connect_when_any_subscription_loses_topic_access;
+       T == topic_read_permission_client_id_with_wildcard_word;
+       T == session_resume_rejects_connect_for_client_id_with_wildcard_word ->
     %% Best-effort: a failed assertion above skips the test's own cleanup.
     catch set_topic_permissions(".*", ".*", Config),
     catch rabbit_ct_broker_helpers:rabbitmqctl(
@@ -1387,6 +1391,45 @@ topic_write_permission_client_id_regex_not_injected(Config) ->
                 fun () -> stop end}
              ]),
     ok.
+
+topic_read_permission_client_id_with_wildcard_word(Config) ->
+    set_permissions(".*", ".*", ".*", Config),
+    set_topic_permissions(".*", "^devices\\.{client_id}\\.", Config),
+    User = ?config(mqtt_user, Config),
+    Password = ?config(mqtt_password, Config),
+    {ok, C1} = connect_user(User, Password, Config, <<"d1">>),
+    {ok, _} = emqtt:connect(C1),
+    {ok, _, [1]} = emqtt:subscribe(C1, <<"devices/d1/inbox">>, qos1),
+    ok = emqtt:disconnect(C1),
+
+    {ok, C2} = connect_user(User, Password, Config, <<"*">>),
+    {ok, _} = emqtt:connect(C2),
+    process_flag(trap_exit, true),
+    ExpectedReasonCode = suback_error_code(?RC_NOT_AUTHORIZED, Config),
+    {ok, _, [ExpectedReasonCode]} = emqtt:subscribe(C2, <<"devices/+/inbox">>, qos1),
+    ok = assert_connection_closed(C2).
+
+session_resume_rejects_connect_for_client_id_with_wildcard_word(Config) ->
+    User = ?config(mqtt_user, Config),
+    set_full_permissions(Config, User, ?config(mqtt_vhost, Config)),
+    set_topic_permissions(".*", ".*", Config),
+    Password = ?config(mqtt_password, Config),
+    {ok, C1} = connect_user(User, Password, Config, <<"*">>, non_clean_sess_opts()),
+    {ok, _} = emqtt:connect(C1),
+    {ok, _, [1]} = emqtt:subscribe(C1, <<"devices/+/inbox">>, qos1),
+    ok = emqtt:disconnect(C1),
+
+    set_topic_permissions(".*", "^devices\\.{client_id}\\.", Config),
+    {ok, C2} = connect_user(User, Password, Config, <<"*">>, non_clean_sess_opts()),
+    unlink(C2),
+    process_flag(trap_exit, true),
+    ExpectedError = expected_topic_access_error(Config),
+    ?assertMatch({error, {ExpectedError, _}}, emqtt:connect(C2)),
+
+    set_topic_permissions(".*", ".*", Config),
+    {ok, C3} = connect_user(User, Password, Config, <<"*">>, [{clean_start, true}]),
+    {ok, _} = emqtt:connect(C3),
+    ok = emqtt:disconnect(C3).
 
 loopback_user_connects_from_remote_host(Config) ->
     set_permissions(".*", ".*", ".*", Config),
