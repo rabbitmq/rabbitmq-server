@@ -26,7 +26,13 @@ groups() ->
                                    path_prefix_test,
                                    regex_dos_test,
                                    has_json_extension_test,
+<<<<<<< HEAD
                                    sort_list_test
+=======
+                                   sort_list_test,
+                                   list_range_test,
+                                   static_path_info_validation_test
+>>>>>>> 7d7ab5b (HTTP API: minor refactoring to how static files are served)
                                   ]},
      {sequential_tests, [], [
                               referrer_policy_header_set_when_configured,
@@ -200,3 +206,35 @@ sort_list_test(_Config) ->
     ItemList = [{name, <<"e">>}, {tags, [<<"tag1">>, <<"tag2">>]}],
     ?assertEqual([ItemList], rabbit_mgmt_util:sort_list([ItemList], ["tags.foo"])),
     ok.
+<<<<<<< HEAD
+=======
+
+list_range_test(_Config) ->
+    Req = fun(Age, Incr) ->
+                  #{qs => iolist_to_binary(
+                            io_lib:format("lengths_age=~b&lengths_incr=~b",
+                                          [Age, Incr]))}
+          end,
+    {#range{}, no_range, no_range, no_range} = rabbit_mgmt_util:range(Req(600, 5)),
+    {#range{}, no_range, no_range, no_range} = rabbit_mgmt_util:range_ceil(Req(600, 5)),
+    {#range{}, no_range, no_range, no_range} = rabbit_mgmt_util:list_range(Req(300, 5)),
+    {#range{}, no_range, no_range, no_range} = rabbit_mgmt_util:list_range_ceil(Req(300, 5)),
+    {no_range, no_range, no_range, no_range} = rabbit_mgmt_util:list_range(#{qs => <<>>}),
+    ?assertThrow({error, invalid_range_parameters, _},
+                 rabbit_mgmt_util:list_range(Req(305, 5))),
+    ?assertThrow({error, invalid_range_parameters, _},
+                 rabbit_mgmt_util:list_range_ceil(Req(600, 5))),
+    ok.
+
+static_path_info_validation_test(_Config) ->
+    V = fun rabbit_mgmt_wm_static:validate_path_info/1,
+    ok = V([]),
+    ok = V([<<"js">>, <<"main.js">>]),
+    ok = V([binary:copy(<<"a">>, 255)]),
+    error = V([binary:copy(<<"a">>, 256)]),
+    error = V([<<"js">>, binary:copy(<<"a">>, 3604)]),
+    error = V(lists:duplicate(5, binary:copy(<<"a">>, 255))),
+    error = V([<<"..">>, <<"etc">>]),
+    error = V([<<"a\\b">>]),
+    ok.
+>>>>>>> 7d7ab5b (HTTP API: minor refactoring to how static files are served)
