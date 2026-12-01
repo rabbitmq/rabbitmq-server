@@ -189,11 +189,11 @@ subscribe_topic_authorisation_username_with_wildcard_word(Config) ->
     StompPort = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_stomp),
     {ok, Client} = rabbit_stomp_client:connect(Version, ".*", "pass", StompPort),
     rabbit_stomp_client:send(
-        Client, 'SUBSCRIBE', [{<<"destination">>, <<"/topic/.*.Authorised">>},
-                              {<<"id">>, <<"s0">>},
-                              {<<"durable">>, <<"true">>}]),
-    {ok, _Client1, Hdrs, _} = stomp_receive(Client, 'ERROR'),
-    <<"access_refused">> = maps:get(<<"message">>, Hdrs),
+        Client, "SUBSCRIBE", [{"destination", "/topic/.*.Authorised"},
+                              {"id", "s0"},
+                              {"durable", "true"}]),
+    {ok, _Client1, Hdrs, _} = stomp_receive(Client, "ERROR"),
+    "access_refused" = proplists:get_value("message", Hdrs),
     rabbit_stomp_client:disconnect(Client),
     ok.
 
