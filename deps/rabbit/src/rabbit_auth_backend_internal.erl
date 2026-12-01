@@ -200,13 +200,15 @@ check_topic_access(#auth_user{username = Username},
                              <<"">> -> <<$^, $$>>;
                              RE     -> RE
                          end,
-            PermRegexpExpanded = expand_topic_permission(
-                PermRegexp,
-                maps:get(variable_map, Context, undefined)
-            ),
+            VariableMap = maps:get(variable_map, Context, undefined),
+            PermRegexpExpanded = expand_topic_permission(PermRegexp, VariableMap),
             case rabbit_re:run(maps:get(routing_key, Context),
                                PermRegexpExpanded) of
-                match   -> true;
+                match   ->
+                    %% A `read` check is made against a binding key, where
+                    %% `*` and `#` are wildcards.
+                    not (Permission =:= read andalso
+                         has_wildcard_variable(PermRegexp, VariableMap));
                 nomatch -> false;
                 _Error  -> false
             end
@@ -224,6 +226,19 @@ expand_topic_permission(Permission, ToExpand) when is_map(ToExpand) ->
     maps:fold(ReplaceFun, Permission, ToExpand);
 expand_topic_permission(Permission, _ToExpand) ->
     Permission.
+
+-spec has_wildcard_variable(binary(), #{binary() => binary()} | undefined) ->
+    boolean().
+has_wildcard_variable(Permission, Variables) when is_map(Variables) ->
+    maps:fold(
+      fun(K, V, Acc) ->
+              Acc orelse
+              (binary:match(Permission, <<"{", K/binary, "}">>) =/= nomatch andalso
+               lists:any(fun(W) -> W =:= <<"*">> orelse W =:= <<"#">> end,
+                         binary:split(V, <<".">>, [global])))
+      end, false, Variables);
+has_wildcard_variable(_Permission, _Variables) ->
+    false.
 
 permission_index(configure) -> #permission.configure;
 permission_index(write)     -> #permission.write;
