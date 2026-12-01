@@ -852,7 +852,8 @@ members() ->
             end
     end.
 
-maybe_resize_coordinator_cluster(LeaderPid, SacNodes, MachineVersion) ->
+maybe_resize_coordinator_cluster(LeaderPid, SacNodes, Deleting,
+                                 MachineVersion) ->
     spawn(fun() ->
                   RabbitIsRunning = rabbit:is_running(),
                   case members() of
@@ -890,11 +891,40 @@ maybe_resize_coordinator_cluster(LeaderPid, SacNodes, MachineVersion) ->
                           end,
                           maybe_handle_stale_nodes(SacNodes, RabbitNodes,
                                                    LeaderPid,
-                                                   MachineVersion);
+                                                   MachineVersion),
+                          retry_deletes_on_removed_nodes(Deleting, RabbitNodes);
                       _ ->
                           ok
                   end
           end).
+
+%% A node that was forgotten while down never sends `{nodeup, Node}`, so the
+%% delete of its members is retried here instead.
+%% rabbitmq/rabbitmq-server#18475.
+deletes_awaiting_nodeup(#?STATE{streams = Streams}) ->
+    maps:fold(
+      fun (StreamId, #stream{members = Members}, Acc0) ->
+              maps:fold(fun (Node, #member{target = deleted,
+                                           current = {sleeping, nodeup},
+                                           role = {_, Epoch}}, Acc) ->
+                                [{StreamId, Node, Epoch} | Acc];
+                            (_, _, Acc) ->
+                                Acc
+                        end, Acc0, Members)
+      end, [], Streams).
+
+retry_deletes_on_removed_nodes(Deleting, RabbitNodes)
+  when length(RabbitNodes) > 0 ->
+    _ = [send_self_command({action_failed, StreamId,
+                            #{action => sleeping,
+                              index => nodeup,
+                              node => Node,
+                              epoch => Epoch}})
+         || {StreamId, Node, Epoch} <- Deleting,
+            not lists:member(Node, RabbitNodes)],
+    ok;
+retry_deletes_on_removed_nodes(_Deleting, _RabbitNodes) ->
+    ok.
 
 maybe_handle_stale_nodes(SacNodes, BrokerNodes, LeaderPid, _Vsn) ->
     case SacNodes -- BrokerNodes of
@@ -1046,8 +1076,11 @@ handle_aux(leader, _, maybe_resize_coordinator_cluster,
            #?AUX{resizer = undefined} = Aux, RaAux) ->
     Leader = ra_aux:leader_id(RaAux),
     MachineVersion = ra_aux:effective_machine_version(RaAux),
-    SacNodes = sac_list_nodes(ra_aux:machine_state(RaAux), MachineVersion),
-    Pid = maybe_resize_coordinator_cluster(Leader, SacNodes, MachineVersion),
+    MacState = ra_aux:machine_state(RaAux),
+    SacNodes = sac_list_nodes(MacState, MachineVersion),
+    Deleting = deletes_awaiting_nodeup(MacState),
+    Pid = maybe_resize_coordinator_cluster(Leader, SacNodes, Deleting,
+                                           MachineVersion),
     {no_reply, Aux#?AUX{resizer = Pid}, RaAux, [{monitor, process, aux, Pid}]};
 handle_aux(leader, _, maybe_resize_coordinator_cluster,
            AuxState, RaAux) ->
