@@ -46,7 +46,8 @@ tests() ->
      classic_clean_session_false,
      event_authentication_failure,
      rabbit_mqtt_qos0_queue_overflow,
-     connection_churn
+     connection_churn,
+     dynamic_socket_buffer
     ].
 
 suite() ->
@@ -181,6 +182,26 @@ stats(Config) ->
     %% If the coarse entry is present, stats were successfully emitted
     [{Pid, _, _, _, _}] = rpc(Config, ets, lookup,
                               [connection_coarse_metrics, Pid]),
+    ok = emqtt:disconnect(C).
+
+dynamic_socket_buffer(Config) ->
+    C = connect(?FUNCTION_NAME, Config),
+    rabbit_ct_helpers:await_condition(fun() ->
+        length(all_connection_pids(Config)) =:= 1
+    end, 10_000),
+    [Pid] = all_connection_pids(Config),
+    {links, Links} = rpc(Config, erlang, process_info, [Pid, links]),
+    [Sock] = [L || L <- Links, is_port(L)],
+    ?assertEqual({ok, [{buffer, 128}]}, rpc(Config, inet, getopts, [Sock, [buffer]])),
+    Payload = binary:copy(<<"x">>, 64_000),
+    eventually(?_assert(
+                  begin
+                      ok = emqtt:publish(C, <<"dynamic/buffer">>, Payload, qos0),
+                      {ok, [{buffer, Buffer}]} = rpc(Config, inet, getopts, [Sock, [buffer]]),
+                      Buffer > 128 andalso Buffer =< 16_384
+                  end), 50, 100),
+    lists:foreach(fun(_) -> pong = emqtt:ping(C) end, lists:seq(1, 100)),
+    ?assertEqual({ok, [{buffer, 128}]}, rpc(Config, inet, getopts, [Sock, [buffer]])),
     ok = emqtt:disconnect(C).
 
 get_durable_queue_type(Server, QNameBin) ->

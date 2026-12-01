@@ -700,10 +700,13 @@ tune_buffer_size(Sock, static_buffer) ->
                       exit(normal)
     end.
 
--spec dynamic_buffer(amqp) -> dynamic_buffer().
+-spec dynamic_buffer(amqp | mqtt) -> dynamic_buffer().
 dynamic_buffer(amqp) ->
     Min = 128,
-    {Min, 0.0, {Min, 131_072}}.
+    {Min, 0.0, {Min, 131_072}};
+dynamic_buffer(mqtt) ->
+    Min = 128,
+    {Min, 0.0, {Min, 16_384}}.
 
 %% Adjusts the `buffer` option to the moving average of the received data sizes.
 %% Floats keep small sizes able to grow despite rounding.

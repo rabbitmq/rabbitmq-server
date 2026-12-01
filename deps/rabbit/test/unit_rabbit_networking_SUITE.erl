@@ -83,7 +83,8 @@ ip_binary_is_parsed(_Config) ->
                    [{port, 15672}, {ip, <<"127.0.0.1">>}])).
 
 dynamic_buffer_bounds(_Config) ->
-    check_dynamic_buffer_bounds({amqp, 128, 131_072}).
+    lists:foreach(fun check_dynamic_buffer_bounds/1,
+                  [{amqp, 128, 131_072}, {mqtt, 128, 16_384}]).
 
 check_dynamic_buffer_bounds({Protocol, Min, Max}) ->
     {ok, Sock} = gen_tcp:listen(0, [{buffer, Min}]),

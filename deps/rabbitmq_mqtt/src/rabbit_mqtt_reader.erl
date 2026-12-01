@@ -32,6 +32,7 @@
          proxy_socket :: option({rabbit_proxy_socket, any(), any()}),
          await_recv :: boolean(),
          deferred_recv :: option(binary()),
+         dynamic_buffer :: rabbit_networking:dynamic_buffer(),
          parse_state :: rabbit_mqtt_packet:state(),
          proc_state = connect_packet_unprocessed :: connect_packet_unprocessed |
                                                     rabbit_mqtt_processor:state(),
@@ -72,8 +73,9 @@ init(Ref) ->
     process_flag(trap_exit, true),
     logger:set_process_metadata(#{domain => ?RMQLOG_DOMAIN_CONN ++ [mqtt]}),
     rabbit_access_control:set_max_heap_size_unauthenticated(?APP_NAME),
+    Buffer = rabbit_networking:dynamic_buffer(mqtt),
     {ok, Sock} = rabbit_networking:handshake(Ref,
-        application:get_env(?APP_NAME, proxy_protocol, false)),
+        application:get_env(?APP_NAME, proxy_protocol, false), Buffer),
     RealSocket = rabbit_net:unwrap_socket(Sock),
     case rabbit_net:connection_string(Sock, inbound) of
         {ok, ConnStr} ->
@@ -83,6 +85,7 @@ init(Ref) ->
             LoginTimeout = application:get_env(?APP_NAME, login_timeout, 10_000),
             erlang:send_after(LoginTimeout, self(), login_timeout),
             State0 = #state{socket = RealSocket,
+                            dynamic_buffer = Buffer,
                             proxy_socket = rabbit_net:maybe_get_proxy_socket(Sock),
                             conn_name = ConnName,
                             await_recv = false,
@@ -174,10 +177,17 @@ handle_info({Tag, Sock, Data},
     {noreply, State#state{ deferred_recv = Data }, ?HIBERNATE_AFTER};
 
 handle_info({Tag, Sock, Data},
-            State = #state{ socket = Sock, connection_state = running })
+            State = #state{ socket = Sock, connection_state = running,
+                            dynamic_buffer = Buffer0 })
             when Tag =:= tcp; Tag =:= ssl ->
-    process_received_bytes(
-      Data, control_throttle(State #state{ await_recv = false }));
+    case rabbit_networking:resize_dynamic_buffer(Sock, byte_size(Data), Buffer0) of
+        {ok, Buffer} ->
+            process_received_bytes(
+              Data, control_throttle(State #state{ await_recv = false,
+                                                   dynamic_buffer = Buffer }));
+        {error, Reason} ->
+            network_error(Reason, State)
+    end;
 
 handle_info({Tag, Sock}, State = #state{socket = Sock})
             when Tag =:= tcp_closed; Tag =:= ssl_closed ->
