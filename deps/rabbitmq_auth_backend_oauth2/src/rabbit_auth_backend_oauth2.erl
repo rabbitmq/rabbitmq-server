@@ -115,8 +115,15 @@ check_topic_access(#auth_user{impl = DecodedTokenFun},
                    Resource, Permission, Context) ->
     with_decoded_token(DecodedTokenFun(),
         fun(Token) ->
+<<<<<<< HEAD
             Scopes = get_expanded_scopes(Token, Resource),
             rabbit_oauth2_scope:topic_access(Resource, Permission, Context, Scopes)
+=======
+            with_scopes_for_resource_syntax(Token, Resource, Permission =:= read,
+                fun(Syntax, Scopes) ->
+                    rabbit_oauth2_scope:topic_access(Resource, Permission, Context, Scopes, Syntax)
+                end)
+>>>>>>> b4258e0 (OAuth 2: limit variable expansion in topic permissions)
         end).
 
 -spec update_state(rabbit_types:auth_user(), term()) ->
@@ -207,6 +214,17 @@ with_decoded_token(DecodedToken, Fun) ->
             Err
     end.
 
+<<<<<<< HEAD
+=======
+with_scopes_for_resource_syntax(Token, Resource, Fun) ->
+    with_scopes_for_resource_syntax(Token, Resource, false, Fun).
+
+with_scopes_for_resource_syntax(Token, Resource, IsBindingKey, Fun) ->
+    Syntax = maps:get(<<"x-rmq-scope-pattern-syntax">>, Token, wildcard),
+    Scopes = get_expanded_scopes(Token, Resource, Syntax, IsBindingKey),
+    Fun(Syntax, Scopes).
+
+>>>>>>> b4258e0 (OAuth 2: limit variable expansion in topic permissions)
 %% This is a helper function used with HOFs that may return errors.
 -spec auth_user_from_token(Token, ResourceServer) -> Result
     when Token :: decoded_jwt_token(),
@@ -467,8 +485,22 @@ find_claim_in_token(Claim, Token) ->
     end.
 
 -spec get_expanded_scopes(map(), #resource{}) -> [binary()].
+<<<<<<< HEAD
 get_expanded_scopes(Token, #resource{virtual_host = VHost}) ->
     Context = #{ token => Token , vhost => VHost},
+=======
+get_expanded_scopes(Token, Resource) ->
+    get_expanded_scopes(Token, Resource, wildcard).
+
+-spec get_expanded_scopes(map(), #resource{}, scope_pattern_syntax()) -> [binary()].
+get_expanded_scopes(Token, Resource, Syntax) ->
+    get_expanded_scopes(Token, Resource, Syntax, false).
+
+-spec get_expanded_scopes(map(), #resource{}, scope_pattern_syntax(), boolean()) -> [binary()].
+get_expanded_scopes(Token, #resource{virtual_host = VHost}, Syntax, IsBindingKey) ->
+    Context = #{ token => Token, vhost => VHost, syntax => Syntax,
+                 binding_key => IsBindingKey },
+>>>>>>> b4258e0 (OAuth 2: limit variable expansion in topic permissions)
     case get_scope(Token) of
         [] -> [];
         Scopes -> lists:map(fun(Scope) -> list_to_binary(parse_scope(Scope, Context)) end, Scopes)
@@ -491,13 +523,26 @@ parse_scope_part(Elem, Acc, Stage, Context) ->
         _ -> Stage(Elem, Acc, Context)
     end.
 
+<<<<<<< HEAD
 capture_var_name(Elem, Acc, #{ token := Token, vhost := Vhost}) ->
     { Acc ++ resolve_scope_var(Elem, Token, Vhost), fun expect_closing_var/3}.
+=======
+capture_var_name(Elem, Acc, #{ token := Token, vhost := Vhost, syntax := Syntax,
+                               binding_key := IsBindingKey }) ->
+    case resolve_scope_var(Elem, Token, Vhost, Syntax, IsBindingKey) of
+        error -> {"", error};
+        Value -> { Acc ++ Value, fun expect_closing_var/3 }
+    end.
+>>>>>>> b4258e0 (OAuth 2: limit variable expansion in topic permissions)
 
 expect_closing_var("}" , Acc, _Context) -> { Acc , undefined };
 expect_closing_var(_ , _Acc, _Context) -> {"", error}.
 
+<<<<<<< HEAD
 resolve_scope_var(Elem, Token, Vhost) ->
+=======
+resolve_scope_var(Elem, Token, Vhost, Syntax, IsBindingKey) ->
+>>>>>>> b4258e0 (OAuth 2: limit variable expansion in topic permissions)
     Raw = case Elem of
               "vhost" -> binary_to_list(Vhost);
               _ ->
@@ -509,7 +554,24 @@ resolve_scope_var(Elem, Token, Vhost) ->
           end,
     %% The expanded scope is parsed after the substitution, so a substituted
     %% value must not be able to change its structure.
+<<<<<<< HEAD
     escape_wildcard_metacharacters(Raw).
+=======
+    case {IsBindingKey andalso has_wildcard_word(Raw), Syntax} of
+        {true, _} -> error;
+        {_, regex} -> escape_regex_metacharacters(Raw);
+        {_, _}     -> escape_wildcard_metacharacters(Raw)
+    end.
+
+has_wildcard_word(Str) ->
+    lists:any(fun(W) -> W =:= <<"*">> orelse W =:= <<"#">> end,
+              binary:split(list_to_binary(Str), <<".">>, [global])).
+
+%% "/" is not a regex metacharacter but it separates scope segments.
+escape_regex_metacharacters(Str) ->
+    Escaped = rabbit_re:escape(iolist_to_binary(Str)),
+    binary_to_list(binary:replace(Escaped, <<"/">>, <<"\\x2F">>, [global])).
+>>>>>>> b4258e0 (OAuth 2: limit variable expansion in topic permissions)
 
 %% `wildcard:match/2` percent-decodes each part of the pattern after the
 %% split on "*", so an encoded value only matches itself.
