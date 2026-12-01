@@ -461,17 +461,22 @@ ping_before_login(State = #state{pings_before_login = N}) ->
     {[], State#state{pings_before_login = N + 1}, hibernate}.
 
 handle_credits(State0) ->
-    State = #state{connection_state = CS,
-                   send_buffer_full = Full} = control_throttle(State0),
-    {[{active, CS =:= running andalso not Full}], State, hibernate}.
+    State = #state{connection_state = CS} = control_throttle(State0),
+    Active = case CS of
+                 running -> true;
+                 blocked -> false
+             end,
+    {[{active, Active}], State, hibernate}.
 
 control_throttle(State = #state{connection_state = ConnState,
                                 blocked_by = BlockedBy,
+                                send_buffer_full = Full,
                                 proc_state = PState,
                                 keepalive = KState
                                }) ->
     Conserve = not sets:is_empty(BlockedBy),
-    Throttle = case PState of
+    Throttle = Full orelse
+               case PState of
                    connect_packet_unprocessed -> Conserve;
                    _ -> rabbit_mqtt_processor:throttle(Conserve, PState)
                end,
