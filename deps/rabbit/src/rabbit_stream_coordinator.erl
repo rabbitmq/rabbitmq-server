@@ -664,7 +664,15 @@ apply(#{machine_version := Vsn} = Meta, {down, Pid, Reason} = Cmd,
     Effects1 = Effects0 ++ SacEffects,
     State1 = State#?MODULE{single_active_consumer = SacState1},
     case maps:take(Pid, Monitors0) of
-        {{PidStreams, listener}, Monitors} ->
+        {{PidStreams, Role}, _}
+          when Reason == noconnection andalso
+               (Role == listener orelse Role == disconnected_listener) ->
+            %% Keep the listener: `{nodeup, Node}` monitors it again and
+            %% resends what it may have missed. rabbitmq/rabbitmq-server#18572.
+            Monitors = Monitors0#{Pid => {PidStreams, disconnected_listener}},
+            return(Meta, State1#?MODULE{monitors = Monitors}, ok, Effects1);
+        {{PidStreams, Role}, Monitors}
+          when Role == listener orelse Role == disconnected_listener ->
             Streams = maps:fold(
                 fun(StreamId, _, Acc) ->
                     case Acc of
@@ -722,8 +730,8 @@ apply(#{machine_version := MachineVersion} = Meta,
             {Listeners, Effects} = eval_listener(MachineVersion, LKey, LValue,
                                                  {Listeners0, []}, Stream0),
             Stream = Stream0#stream{listeners = Listeners},
-            {PidStreams, listener} = maps:get(Pid, Monitors0, {#{}, listener}),
-            Monitors = maps:put(Pid, {PidStreams#{StreamId => ok}, listener}, Monitors0),
+            {PidStreams, Role} = maps:get(Pid, Monitors0, {#{}, listener}),
+            Monitors = maps:put(Pid, {PidStreams#{StreamId => ok}, Role}, Monitors0),
             return(Meta,
                    State0#?MODULE{streams = maps:put(StreamId, Stream, Streams),
                                   monitors = Monitors}, ok,
@@ -731,7 +739,7 @@ apply(#{machine_version := MachineVersion} = Meta,
         _ ->
             return(Meta, State0, stream_not_found, [])
     end;
-apply(Meta, {nodeup, Node} = Cmd,
+apply(#{machine_version := Vsn} = Meta, {nodeup, Node} = Cmd,
       #?MODULE{monitors = Monitors0,
                streams = Streams0,
                single_active_consumer = Sac0} = State) ->
@@ -740,7 +748,7 @@ apply(Meta, {nodeup, Node} = Cmd,
     %% whose pending action went to sleep waiting for the node. Every other
     %% stream is left untouched rather than re-evaluating all of them, which is
     %% O(total streams) and, in steady state, a no-op.
-    {Streams, Monitors, Effects0} =
+    {Streams1, Monitors1, EffectsM} =
         maps:fold(
           fun(Id, #stream{members = M} = S0, {Ss, Mon, E0}) ->
                   case M of
@@ -760,6 +768,8 @@ apply(Meta, {nodeup, Node} = Cmd,
                           {Ss, Mon, E0}
                   end
           end, {Streams0, Monitors0, []}, Streams0),
+    {Streams, Monitors, Effects0} =
+        reconnect_listeners(Vsn, Node, Monitors1, Streams1, EffectsM),
     {Sac1, Effects1} = sac_handle_node_reconnected(Meta, Node, Sac0, Effects0),
     return(Meta, State#?MODULE{monitors = Monitors,
                                streams = Streams,
@@ -1893,6 +1903,49 @@ inform_listeners_eol(_Vsn,
 inform_listeners_eol(_, _) ->
     [].
 
+
+%% A notification sent while the node was disconnected may have been dropped,
+%% so the listener's leader and local member are reset before they are
+%% evaluated again.
+reconnect_listeners(Vsn, Node, Monitors0, Streams0, Effects0) ->
+    maps:fold(
+      fun (P, {PidStreams, disconnected_listener}, {Ss0, Mons, Es0})
+            when node(P) == Node ->
+              {Ss, Es} = maps:fold(
+                           fun (Id, _, {SAcc, EAcc} = Acc) ->
+                                   case SAcc of
+                                       #{Id := S0} ->
+                                           {S, E} = reset_listener(Vsn, P, S0,
+                                                                   EAcc),
+                                           {SAcc#{Id => S}, E};
+                                       _ ->
+                                           Acc
+                                   end
+                           end, {Ss0, Es0}, PidStreams),
+              {Ss, Mons#{P => {PidStreams, listener}},
+               [{monitor, process, P} | Es]};
+          (_, _, Acc) ->
+              Acc
+      end, {Streams0, Monitors0, Effects0}, Monitors0).
+
+reset_listener(Vsn, P, #stream{listeners = Listeners0} = Stream, Effects0) ->
+    Reset = case Listeners0 of
+                #{{P, member} := {ListNode, _}} ->
+                    [{{P, member}, {ListNode, undefined}}];
+                _ ->
+                    []
+            end ++
+            case Listeners0 of
+                #{{P, leader} := _} ->
+                    [{{P, leader}, undefined}];
+                _ ->
+                    []
+            end,
+    {Listeners, Effects} =
+        lists:foldl(fun ({Key, Value}, Acc) ->
+                            eval_listener(Vsn, Key, Value, Acc, Stream)
+                    end, {Listeners0, Effects0}, Reset),
+    {Stream#stream{listeners = Listeners}, Effects}.
 
 eval_listeners(MachineVersion, #stream{} = Stream, Effects) ->
     eval_listeners(MachineVersion, Stream, undefined, Effects).
