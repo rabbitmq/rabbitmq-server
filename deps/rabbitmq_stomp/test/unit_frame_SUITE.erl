@@ -23,7 +23,10 @@ all() ->
      duplicates_do_not_count,
      first_occurrence_wins,
      unique_and_duplicate_mix,
-     long_headers_fed_byte_by_byte
+     long_headers_fed_byte_by_byte,
+     long_header_without_colon_rejected,
+     long_escaped_header_name_rejected,
+     long_escaped_header_value_rejected
     ].
 
 %% Exactly LIMIT unique headers must be accepted.
@@ -78,7 +81,23 @@ long_headers_fed_byte_by_byte(_) ->
     ?assertMatch({ok, _, <<>>}, Expected),
     ?assertEqual(Expected, parse_byte_by_byte(Bin, rabbit_stomp_frame:initial_state())).
 
+long_header_without_colon_rejected(_) ->
+    Bin = iolist_to_binary(["SEND\n", lists:duplicate(11, $a), "\n\n\0"]),
+    ?assertEqual({error, {max_header_length, 10}}, parse_with_max_header_length(Bin, 10)).
+
+long_escaped_header_name_rejected(_) ->
+    Bin = iolist_to_binary(["SEND\n", lists:duplicate(11, "\\c"), ":v\n\n\0"]),
+    ?assertEqual({error, {max_header_length, 10}}, parse_with_max_header_length(Bin, 10)).
+
+long_escaped_header_value_rejected(_) ->
+    Bin = iolist_to_binary(["SEND\nk:", lists:duplicate(11, "\\c"), "\n\n\0"]),
+    ?assertEqual({error, {max_header_length, 10}}, parse_with_max_header_length(Bin, 10)).
+
 %%-------------------------------------------------------------------
+
+parse_with_max_header_length(Bin, Max) ->
+    Config = #stomp_parser_config{max_header_length = Max},
+    rabbit_stomp_frame:parse(Bin, rabbit_stomp_frame:initial_state(Config)).
 
 parse_byte_by_byte(<<B:1/binary, Rest/binary>>, State) ->
     case parse(B, State) of
