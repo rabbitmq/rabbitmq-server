@@ -261,7 +261,12 @@ websocket_info({conserve_resources, Source, Conserve},
                         sets:del_element(Source, BlockedBy0)
                 end,
     handle_credits(State#state{blocked_by = BlockedBy});
-websocket_info({send_buffer_full, Full}, State) ->
+websocket_info({send_buffer_full, Full}, State = #state{state = CS, heartbeat = Heartbeat}) ->
+    case Full of
+        true -> rabbit_heartbeat:pause_monitor(Heartbeat);
+        false when CS =/= blocked -> rabbit_heartbeat:resume_monitor(Heartbeat);
+        false -> ok
+    end,
     handle_credits(State#state{send_buffer_full = Full});
 websocket_info({bump_credit, Msg}, State) ->
     credit_flow:handle_bump_msg(Msg),
@@ -313,7 +318,8 @@ websocket_info({start_heartbeats, {SendTimeout, ReceiveTimeout}},
                State = #state{socket         = Sock,
                               heartbeat_sup  = SupPid,
                               heartbeat_mode = heartbeat,
-                              state          = ConnState}) ->
+                              state          = ConnState,
+                              send_buffer_full = Full}) ->
     Self = self(),
     SendFun = fun () -> Self ! {send, <<$\n>>}, ok end,
     ReceiveFun = fun() -> Self ! client_timeout end,
@@ -334,9 +340,9 @@ websocket_info({start_heartbeats, {SendTimeout, ReceiveTimeout}},
             rabbit_heartbeat:start(SupPid, Sock, SendTimeout,
                                    SendFun, ReceiveTimeout, ReceiveFun)
     end,
-    case ConnState of
-        blocked -> rabbit_heartbeat:pause_monitor(Heartbeat);
-        _ -> ok
+    case ConnState =:= blocked orelse Full of
+        true -> rabbit_heartbeat:pause_monitor(Heartbeat);
+        false -> ok
     end,
     {ok, State#state{heartbeat = Heartbeat}};
 websocket_info(client_timeout, State) ->
@@ -590,7 +596,7 @@ control_throttle(State = #state{state = CS, blocked_by = BlockedBy}) ->
 blocking(State) ->
     State#state{state = blocking}.
 
-running(State = #state{state = blocked, heartbeat = Heartbeat}) ->
+running(State = #state{state = blocked, heartbeat = Heartbeat, send_buffer_full = false}) ->
     rabbit_heartbeat:resume_monitor(Heartbeat),
     State#state{state = running};
 running(State) ->

@@ -368,8 +368,10 @@ wss_http2_send_buffer_limit(Config, Limit, Grace) ->
         {error, {stream_error, {stream_error, internal_error, _}}} = gun:await(ConnPid, StreamRef, 5000),
         StreamRef2 = gun:ws_upgrade(ConnPid, "/ws", []),
         {upgrade, [<<"websocket">>], _} = gun:await(ConnPid, StreamRef2),
-        ConnProcs = lists:append([rabbit_ct_broker_helpers:rpc(Config, 0, ranch, procs, [Ref, connections])
-                                  || Ref <- Refs]),
+        ConnProcs = [Proc || Ref <- Refs,
+                             Sup <- rabbit_ct_broker_helpers:rpc(Config, 0, ranch, procs, [Ref, connections]),
+                             {cowboy_tls, Proc, worker, _} <- rabbit_ct_broker_helpers:rpc(
+                                                                Config, 0, supervisor, which_children, [Sup])],
         ?assertNotEqual([], ConnProcs),
         [begin
              true = rabbit_ct_broker_helpers:rpc(Config, 0, erlang, garbage_collect, [Proc]),
