@@ -108,6 +108,7 @@ groups() ->
         transaction_body_limit,
         transaction_body_limit_is_released,
         commit_of_failed_transaction_has_no_receipt,
+        commit_of_unknown_long_transaction_id,
         send_unroutable_with_receipt,
         global_counters,
         global_counters_after_close,
@@ -402,6 +403,14 @@ commit_of_failed_transaction_has_no_receipt(Config) ->
     ?assertEqual(<<"not_found">>, maps:get(<<"message">>, Hdrs)),
     ?assertEqual([], Buffered),
     ?assertEqual({error, closed}, gen_tcp:recv(Sock, 0, 30_000)).
+
+commit_of_unknown_long_transaction_id(Config) ->
+    Client = ?config(stomp_client, Config),
+    rabbit_stomp_client:send(
+      Client, 'COMMIT', [{<<"transaction">>, binary:copy(<<1>>, 100_000)}]),
+    {ok, _, Hdrs, Body} = stomp_receive(Client, 'ERROR'),
+    ?assertEqual(<<"Bad transaction">>, maps:get(<<"message">>, Hdrs)),
+    ?assert(iolist_size(Body) < 256).
 
 send_unroutable_with_receipt(Config) ->
     Version = ?config(version, Config),

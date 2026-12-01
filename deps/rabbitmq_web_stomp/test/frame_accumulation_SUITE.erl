@@ -18,7 +18,8 @@ all() ->
     [unauth_frame_split_within_budget,
      unauth_incomplete_frame_exceeds_budget,
      unauth_completed_frame_exceeds_budget,
-     authenticated_frame_exceeds_unauth_budget].
+     authenticated_frame_exceeds_unauth_budget,
+     long_framing_error_close_reason].
 
 init_per_suite(Config) ->
     rabbit_ct_helpers:log_environment(),
@@ -104,6 +105,13 @@ authenticated_frame_exceeds_unauth_budget(Config) ->
     ok = send_in_chunks(WS, Frame, ?CHUNK),
     {<<"MESSAGE">>, _, Body} = raw_recv(WS),
     {close, _} = rfc6455_client:close(WS),
+    ok.
+
+long_framing_error_close_reason(Config) ->
+    WS = open_ws(Config),
+    ok = rfc6455_client:send(WS, <<"SEND\n", (binary:copy(<<1>>, 4000))/binary, "\n\n">>),
+    {close, {1007, Reason}} = rfc6455_client:recv(WS, 5000),
+    ?assert(iolist_size(Reason) =< 123),
     ok.
 
 %%

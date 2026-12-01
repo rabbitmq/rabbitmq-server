@@ -440,7 +440,9 @@ handle_data(Data, State0) ->
         {ok, State1 = #state{state = blocked}} ->
             {[{set_options, #{idle_timeout => infinity}}, {active, false}], State1};
         {error, Error0} ->
-            Error1 = rabbit_misc:format("~tp", [Error0]),
+            %% A WebSocket Close reason is limited to 123 bytes. `~P` without `t`
+            %% produces one byte per character.
+            Error1 = lists:sublist(rabbit_misc:format("~0P", [Error0, 10]), 123),
             ?LOG_ERROR("STOMP detected framing error '~ts'", [Error1]),
             stop(State0, 1007, Error1);
         Other ->
