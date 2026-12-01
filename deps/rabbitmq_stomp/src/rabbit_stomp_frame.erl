@@ -180,6 +180,8 @@ parse_hdr(Bin, From, S = #ps{config = #stomp_parser_config{max_header_length = M
             end;
         has_escapes ->
             parse_hdrname_esc(Bin, S#ps{acc = [], acc_len = 0});
+        {no_value, Name} when byte_size(Name) > MaxHL ->
+            {error, {max_header_length, MaxHL}};
         {no_value, Name} ->
             {error, {header_no_value, Name}};
         {more, Len, Resume} ->
@@ -207,6 +209,11 @@ parse_hdrname_esc(<<?COLON, Rest/binary>>, S = #ps{acc = Acc}) ->
                                   hdrname = list_to_binary(lists:reverse(Acc))});
 parse_hdrname_esc(<<?BSL>>, S) ->
     more(fun(Rest) -> parse_hdrname_esc(<<?BSL, Rest/binary>>, S) end);
+parse_hdrname_esc(<<?BSL, _:8, _/binary>>, #ps{acc_len = Len,
+                                                config = #stomp_parser_config{
+                                                            max_header_length = Max}})
+  when Len >= Max ->
+    {error, {max_header_length, Max}};
 parse_hdrname_esc(<<?BSL, Ch:8, Rest/binary>>, S) ->
     unescape(Ch, fun(Ech) -> parse_hdrname_esc(Rest, accum(Ech, S)) end);
 parse_hdrname_esc(<<Ch:8, Rest/binary>>, S = #ps{acc_len = Len,
@@ -230,6 +237,11 @@ parse_hdrvalue_esc(<<?LF, Rest/binary>>, S) ->
     finish_hdr_esc(Rest, S);
 parse_hdrvalue_esc(<<?BSL>>, S) ->
     more(fun(Rest) -> parse_hdrvalue_esc(<<?BSL, Rest/binary>>, S) end);
+parse_hdrvalue_esc(<<?BSL, _:8, _/binary>>, #ps{acc_len = Len,
+                                                 config = #stomp_parser_config{
+                                                             max_header_length = Max}})
+  when Len >= Max ->
+    {error, {max_header_length, Max}};
 parse_hdrvalue_esc(<<?BSL, Ch:8, Rest/binary>>, S) ->
     unescape(Ch, fun(Ech) -> parse_hdrvalue_esc(Rest, accum(Ech, S)) end);
 parse_hdrvalue_esc(<<Ch:8, Rest/binary>>, S = #ps{acc_len = Len,
