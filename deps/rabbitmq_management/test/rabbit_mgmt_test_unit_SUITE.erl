@@ -29,7 +29,8 @@ groups() ->
                                    filter_by_field_test,
                                    has_json_extension_test,
                                    sort_list_test,
-                                   list_range_test
+                                   list_range_test,
+                                   static_path_info_validation_test
                                   ]},
      {sequential_tests, [], [
                               referrer_policy_header_set_when_configured,
@@ -271,4 +272,16 @@ list_range_test(_Config) ->
                  rabbit_mgmt_util:list_range(Req(305, 5))),
     ?assertThrow({error, invalid_range_parameters, _},
                  rabbit_mgmt_util:list_range_ceil(Req(600, 5))),
+    ok.
+
+static_path_info_validation_test(_Config) ->
+    V = fun rabbit_mgmt_wm_static:validate_path_info/1,
+    ok = V([]),
+    ok = V([<<"js">>, <<"main.js">>]),
+    ok = V([binary:copy(<<"a">>, 255)]),
+    error = V([binary:copy(<<"a">>, 256)]),
+    error = V([<<"js">>, binary:copy(<<"a">>, 3604)]),
+    error = V(lists:duplicate(5, binary:copy(<<"a">>, 255))),
+    error = V([<<"..">>, <<"etc">>]),
+    error = V([<<"a\\b">>]),
     ok.
