@@ -119,7 +119,7 @@ check_topic_access(#auth_user{impl = DecodedTokenFun},
                    Resource, Permission, Context) ->
     with_decoded_token(DecodedTokenFun(),
         fun(Token) ->
-            with_scopes_for_resource_syntax(Token, Resource,
+            with_scopes_for_resource_syntax(Token, Resource, Permission =:= read,
                 fun(Syntax, Scopes) ->
                     rabbit_oauth2_scope:topic_access(Resource, Permission, Context, Scopes, Syntax)
                 end)
@@ -216,8 +216,11 @@ with_decoded_token(DecodedToken, Fun) ->
     end.
 
 with_scopes_for_resource_syntax(Token, Resource, Fun) ->
+    with_scopes_for_resource_syntax(Token, Resource, false, Fun).
+
+with_scopes_for_resource_syntax(Token, Resource, IsBindingKey, Fun) ->
     Syntax = maps:get(<<"x-rmq-scope-pattern-syntax">>, Token, wildcard),
-    Scopes = get_expanded_scopes(Token, Resource, Syntax),
+    Scopes = get_expanded_scopes(Token, Resource, Syntax, IsBindingKey),
     Fun(Syntax, Scopes).
 
 %% This is a helper function used with HOFs that may return errors.
@@ -486,8 +489,13 @@ get_expanded_scopes(Token, Resource) ->
     get_expanded_scopes(Token, Resource, wildcard).
 
 -spec get_expanded_scopes(map(), #resource{}, scope_pattern_syntax()) -> [binary()].
-get_expanded_scopes(Token, #resource{virtual_host = VHost}, Syntax) ->
-    Context = #{ token => Token, vhost => VHost, syntax => Syntax },
+get_expanded_scopes(Token, Resource, Syntax) ->
+    get_expanded_scopes(Token, Resource, Syntax, false).
+
+-spec get_expanded_scopes(map(), #resource{}, scope_pattern_syntax(), boolean()) -> [binary()].
+get_expanded_scopes(Token, #resource{virtual_host = VHost}, Syntax, IsBindingKey) ->
+    Context = #{ token => Token, vhost => VHost, syntax => Syntax,
+                 binding_key => IsBindingKey },
     case get_scope(Token) of
         [] -> [];
         Scopes -> lists:map(fun(Scope) -> list_to_binary(parse_scope(Scope, Context)) end, Scopes)
@@ -510,13 +518,17 @@ parse_scope_part(Elem, Acc, Stage, Context) ->
         _ -> Stage(Elem, Acc, Context)
     end.
 
-capture_var_name(Elem, Acc, #{ token := Token, vhost := Vhost, syntax := Syntax }) ->
-    { Acc ++ resolve_scope_var(Elem, Token, Vhost, Syntax), fun expect_closing_var/3 }.
+capture_var_name(Elem, Acc, #{ token := Token, vhost := Vhost, syntax := Syntax,
+                               binding_key := IsBindingKey }) ->
+    case resolve_scope_var(Elem, Token, Vhost, Syntax, IsBindingKey) of
+        error -> {"", error};
+        Value -> { Acc ++ Value, fun expect_closing_var/3 }
+    end.
 
 expect_closing_var("}" , Acc, _Context) -> { Acc , undefined };
 expect_closing_var(_ , _Acc, _Context) -> {"", error}.
 
-resolve_scope_var(Elem, Token, Vhost, Syntax) ->
+resolve_scope_var(Elem, Token, Vhost, Syntax, IsBindingKey) ->
     Raw = case Elem of
               "vhost" -> binary_to_list(Vhost);
               _ ->
@@ -528,10 +540,15 @@ resolve_scope_var(Elem, Token, Vhost, Syntax) ->
           end,
     %% The expanded scope is parsed after the substitution, so a substituted
     %% value must not be able to change its structure.
-    case Syntax of
-        regex -> escape_regex_metacharacters(Raw);
-        _       -> escape_wildcard_metacharacters(Raw)
+    case {IsBindingKey andalso has_wildcard_word(Raw), Syntax} of
+        {true, _} -> error;
+        {_, regex} -> escape_regex_metacharacters(Raw);
+        {_, _}     -> escape_wildcard_metacharacters(Raw)
     end.
+
+has_wildcard_word(Str) ->
+    lists:any(fun(W) -> W =:= <<"*">> orelse W =:= <<"#">> end,
+              binary:split(list_to_binary(Str), <<".">>, [global])).
 
 %% "/" is not a regex metacharacter but it separates scope segments.
 escape_regex_metacharacters(Str) ->
