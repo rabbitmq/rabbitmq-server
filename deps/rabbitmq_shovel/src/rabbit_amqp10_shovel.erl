@@ -477,12 +477,11 @@ nack(Tags, State = #{source := #{current := #{link := LinkRef}}}) ->
                   end, serial_number:ranges(Tags)),
     State.
 
-<<<<<<< HEAD
 reject_source_msg(Tag, Reason, State = #{name := Name,
                                          ack_mode := AckMode,
                                          source := #{current := #{link := LinkRef}}}) ->
-    ?LOG_WARNING("Shovel ~ts could not parse a source message: ~tp",
-                 [Name, Reason]),
+    ?LOG_WARNING("Shovel ~ts could not parse a source message: ~tP",
+                 [Name, Reason, ?FORMAT_DEPTH_LIMIT]),
     case AckMode of
         no_ack ->
             ok;
@@ -490,21 +489,6 @@ reject_source_msg(Tag, Reason, State = #{name := Name,
             ok = amqp10_client_session:disposition(LinkRef, Tag, Tag, true, rejected)
     end,
     rabbit_shovel_behaviour:decr_remaining(1, State).
-=======
-reject_source_msg(Tag, Reason, State = #{name := Name}) ->
-    ?LOG_WARNING("Shovel ~ts could not parse a source message: ~tP",
-                 [Name, Reason, ?FORMAT_DEPTH_LIMIT]),
-    reject_source_msg(Tag, State).
-
-reject_source_msg(Tag, State) ->
-    rabbit_shovel_behaviour:decr_remaining(
-      1, rabbit_shovel_behaviour:reject(Tag, State)).
-
--spec reject(tag(), state()) -> state().
-reject(Tag, State = #{source := #{current := #{link := LinkRef}}}) ->
-    ok = amqp10_client_session:disposition(LinkRef, Tag, Tag, true, rejected),
-    State.
->>>>>>> e51c37c (Logging: limit input formatting depth in more places)
 
 status(#{dest := #{current := #{link_state := attached}}}) ->
     flow;
