@@ -35,7 +35,8 @@ all() ->
       main_reader_rejects_buffered_frame_above_negotiated_frame_max,
       main_reader_assembles_frame_split_across_packets,
       connection_closed_on_frame_above_negotiated_frame_max,
-      negotiated_frame_max_below_minimum_is_rejected
+      negotiated_frame_max_below_minimum_is_rejected,
+      frame_for_unknown_channel_is_logged_without_content
     ].
 
 %% -------------------------------------------------------------------
@@ -632,3 +633,38 @@ negotiated_frame_max_below_minimum_is_rejected(_Config) ->
                 amqp_network_connection:sanity_check_frame_max(8)),
     ?assertExit({frame_max_too_low, 8191, ?FRAME_MIN_SIZE},
                 amqp_network_connection:sanity_check_frame_max(8191)).
+
+frame_for_unknown_channel_is_logged_without_content(_Config) ->
+    {ok, ChMgr} = amqp_channels_manager:start_link(
+                    self(), <<"unit_SUITE">>, undefined),
+    unlink(ChMgr),
+    #{level := Level} = logger:get_primary_config(),
+    ok = logger:set_primary_config(level, info),
+    ok = logger:add_handler(?FUNCTION_NAME, ?MODULE, #{config => self()}),
+    Content = <<"message content">>,
+    Suffix = " frame for invalid or closed channel number 3",
+    try
+        ?assertEqual("Dropping 'basic.deliver'" ++ Suffix,
+                     drop_frame(ChMgr, {method, 'basic.deliver', Content})),
+        ?assertEqual("Dropping content_header" ++ Suffix,
+                     drop_frame(ChMgr, {content_header, 60, 0, 15, Content})),
+        ?assertEqual("Dropping content_body" ++ Suffix,
+                     drop_frame(ChMgr, {content_body, Content}))
+    after
+        _ = logger:remove_handler(?FUNCTION_NAME),
+        ok = logger:set_primary_config(level, Level),
+        exit(ChMgr, kill)
+    end.
+
+drop_frame(ChMgr, Frame) ->
+    amqp_channels_manager:pass_frame(ChMgr, 3, Frame),
+    receive
+        {log, "Dropping " ++ _ = Text} -> Text
+    after 5000 ->
+        ct:fail({no_log_for, Frame})
+    end.
+
+log(#{msg := {Format, Args}}, #{config := Pid}) when is_list(Format) ->
+    Pid ! {log, lists:flatten(io_lib:format(Format, Args))};
+log(_LogEvent, _HandlerConfig) ->
+    ok.

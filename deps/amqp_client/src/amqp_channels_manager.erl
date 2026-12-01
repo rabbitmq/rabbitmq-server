@@ -206,13 +206,17 @@ handle_connection_closing(ChannelCloseType, Reason,
 internal_pass_frame(Number, Frame, State) ->
     case internal_lookup_npa(Number, State) of
         undefined ->
-            ?LOG_INFO("Dropping frame ~tp for invalid or closed "
-                      "channel number ~tp", [Frame, Number]),
+            ?LOG_INFO("Dropping ~tp frame for invalid or closed "
+                      "channel number ~tp", [frame_type(Frame), Number]),
             State;
         {ChPid, AState} ->
             NewAState = process_channel_frame(Frame, Number, ChPid, AState),
             internal_update_npa(Number, ChPid, NewAState, State)
     end.
+
+%% Frames carry message properties and payloads, which must not be logged.
+frame_type({method, MethodName, _Fields}) -> MethodName;
+frame_type(Frame)                         -> element(1, Frame).
 
 internal_register(Number, Pid, AState,
                   State = #state{map_num_pa = MapNPA, map_pid_num = MapPN}) ->
