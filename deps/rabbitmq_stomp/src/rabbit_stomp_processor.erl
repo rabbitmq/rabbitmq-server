@@ -727,8 +727,8 @@ cancel_subscription({ok, ConsumerTag, Description}, Frame,
         error ->
             error("No subscription found",
                   "UNSUBSCRIBE must refer to an existing subscription.~n"
-                  "Subscription to ~tp not found.~n",
-                  [Description],
+                  "Subscription to ~0tP not found.~n",
+                  [Description, 10],
                   State);
         {ok, Subscription = #subscription{queue_name = Queue}} ->
 
@@ -1636,8 +1636,8 @@ with_transaction(Transaction, State, Fun) ->
     case get({transaction, Transaction}) of
         undefined ->
             error("Bad transaction",
-                  "Invalid transaction identifier: ~tp~n",
-                  [Transaction],
+                  "Invalid transaction identifier: ~0tP~n",
+                  [Transaction, 10],
                   State);
         Actions ->
             Fun(Actions, State)
