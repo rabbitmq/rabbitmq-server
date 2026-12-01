@@ -23,15 +23,8 @@ groups() ->
         publish_topic_authorisation,
         subscribe_topic_authorisation,
         publish_topic_authorisation_regex_not_injected,
-<<<<<<< HEAD
-        change_default_topic_exchange
-=======
         subscribe_topic_authorisation_username_with_wildcard_word,
-        change_default_topic_exchange,
-        subscribe_exchange_authorisation_refused_without_read,
-        subscribe_exchange_authorisation_refused_without_write,
-        subscribe_exchange_authorisation_allowed
->>>>>>> d6d09cd (Topic permissions: limit variable expansion)
+        change_default_topic_exchange
     ],
 
     [{list_to_atom("version_" ++ V), [sequence], Tests}
