@@ -188,6 +188,7 @@
 -define(START_CLUSTER_RPC_TIMEOUT, 60_000). %% needs to be longer than START_CLUSTER_TIMEOUT
 -define(TICK_INTERVAL, 5000). %% the ra server tick time
 -define(DELETE_TIMEOUT, 5000).
+-define(DELETE_OWNER_TIMEOUT, 15_000).
 -define(FORCE_DELETE_TIMEOUT, 30_000).
 -define(MEMBER_EXIT_TIMEOUT, 5000).
 -define(MEMBER_CHANGE_TIMEOUT, 20_000).
@@ -1423,19 +1424,28 @@ delete(Q, _IfUnused, _IfEmpty, ActingUser) when ?amqqueue_is_quorum(Q) ->
 %% outlives a delete attempt that fails, and would block later deletes.
 delete_as_owner(Q, ActingUser, WaitForOwner) ->
     QName = amqqueue:get_name(Q),
-    Caller = self(),
+    Alias = erlang:alias(),
     {Pid, MRef} = spawn_monitor(
                     fun() ->
-                            Caller ! {self(),
-                                      delete_owned(Q, ActingUser, WaitForOwner)}
+                            Alias ! {self(),
+                                     delete_owned(Q, ActingUser, WaitForOwner)}
                     end),
     receive
         {Pid, Result} ->
+            erlang:unalias(Alias),
             erlang:demonitor(MRef, [flush]),
             Result;
         {'DOWN', MRef, process, Pid, Reason} ->
+            erlang:unalias(Alias),
             {protocol_error, internal_error, "Cannot delete ~ts: ~255p",
              [rabbit_misc:rs(QName), Reason]}
+    after ?DELETE_OWNER_TIMEOUT ->
+            %% The owner keeps running and can still finish the delete.
+            erlang:unalias(Alias),
+            erlang:demonitor(MRef, [flush]),
+            receive {Pid, Result} -> Result
+            after 0 -> being_deleted_error(QName)
+            end
     end.
 
 delete_owned(Q0, ActingUser, WaitForOwner) ->
