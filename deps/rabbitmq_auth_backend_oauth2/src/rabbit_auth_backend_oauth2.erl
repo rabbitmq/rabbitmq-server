@@ -115,7 +115,7 @@ check_topic_access(#auth_user{impl = DecodedTokenFun},
                    Resource, Permission, Context) ->
     with_decoded_token(DecodedTokenFun(),
         fun(Token) ->
-            Scopes = get_expanded_scopes(Token, Resource),
+            Scopes = get_expanded_scopes(Token, Resource, Permission =:= read),
             rabbit_oauth2_scope:topic_access(Resource, Permission, Context, Scopes)
         end).
 
@@ -467,8 +467,12 @@ find_claim_in_token(Claim, Token) ->
     end.
 
 -spec get_expanded_scopes(map(), #resource{}) -> [binary()].
-get_expanded_scopes(Token, #resource{virtual_host = VHost}) ->
-    Context = #{ token => Token , vhost => VHost},
+get_expanded_scopes(Token, Resource) ->
+    get_expanded_scopes(Token, Resource, false).
+
+-spec get_expanded_scopes(map(), #resource{}, boolean()) -> [binary()].
+get_expanded_scopes(Token, #resource{virtual_host = VHost}, IsBindingKey) ->
+    Context = #{ token => Token, vhost => VHost, binding_key => IsBindingKey },
     case get_scope(Token) of
         [] -> [];
         Scopes -> lists:map(fun(Scope) -> list_to_binary(parse_scope(Scope, Context)) end, Scopes)
@@ -491,13 +495,17 @@ parse_scope_part(Elem, Acc, Stage, Context) ->
         _ -> Stage(Elem, Acc, Context)
     end.
 
-capture_var_name(Elem, Acc, #{ token := Token, vhost := Vhost}) ->
-    { Acc ++ resolve_scope_var(Elem, Token, Vhost), fun expect_closing_var/3}.
+capture_var_name(Elem, Acc, #{ token := Token, vhost := Vhost,
+                               binding_key := IsBindingKey }) ->
+    case resolve_scope_var(Elem, Token, Vhost, IsBindingKey) of
+        error -> {"", error};
+        Value -> { Acc ++ Value, fun expect_closing_var/3 }
+    end.
 
 expect_closing_var("}" , Acc, _Context) -> { Acc , undefined };
 expect_closing_var(_ , _Acc, _Context) -> {"", error}.
 
-resolve_scope_var(Elem, Token, Vhost) ->
+resolve_scope_var(Elem, Token, Vhost, IsBindingKey) ->
     Raw = case Elem of
               "vhost" -> binary_to_list(Vhost);
               _ ->
@@ -509,7 +517,14 @@ resolve_scope_var(Elem, Token, Vhost) ->
           end,
     %% The expanded scope is parsed after the substitution, so a substituted
     %% value must not be able to change its structure.
-    escape_wildcard_metacharacters(Raw).
+    case IsBindingKey andalso has_wildcard_word(Raw) of
+        true  -> error;
+        false -> escape_wildcard_metacharacters(Raw)
+    end.
+
+has_wildcard_word(Str) ->
+    lists:any(fun(W) -> W =:= <<"*">> orelse W =:= <<"#">> end,
+              binary:split(list_to_binary(Str), <<".">>, [global])).
 
 %% `wildcard:match/2` percent-decodes each part of the pattern after the
 %% split on "*", so an encoded value only matches itself.
