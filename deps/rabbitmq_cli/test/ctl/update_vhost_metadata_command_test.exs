@@ -33,6 +33,15 @@ defmodule UpdateVhostMetadataCommandTest do
     assert @command.validate(["a-vhost"], %{}) == {:validation_failure, :not_enough_args}
   end
 
+  test "validate: more than 32 tags fails validation" do
+    tags = Enum.map_join(1..33, ",", &"tag-#{&1}")
+
+    assert {:validation_failure, {:bad_argument, msg}} =
+             @command.validate(["a-vhost"], %{tags: tags})
+
+    assert msg =~ "at most 32 tags"
+  end
+
   test "validate: virtual host name and one or more metadata options succeeds" do
     assert @command.validate(["a-vhost"], %{description: "Used by team A"}) == :ok
 

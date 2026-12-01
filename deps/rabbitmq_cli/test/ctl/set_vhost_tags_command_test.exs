@@ -35,6 +35,18 @@ defmodule SetVhostTagsCommandTest do
     assert @command.validate([], %{}) == {:validation_failure, :not_enough_args}
   end
 
+  test "validate: rejects more than 32 tags" do
+    tags = for n <- 1..33, do: "tag-#{n}"
+
+    assert {:validation_failure, {:bad_argument, msg}} = @command.validate([@vhost | tags], %{})
+    assert msg =~ "at most 32 tags"
+  end
+
+  test "validate: accepts exactly 32 tags" do
+    tags = for n <- 1..32, do: "tag-#{n}"
+    assert @command.validate([@vhost | tags], %{}) == :ok
+  end
+
   test "run: throws a badrpc when instructed to contact an unreachable RabbitMQ node" do
     opts = %{node: :jake@thedog, timeout: 200}
 

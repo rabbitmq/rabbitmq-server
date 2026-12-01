@@ -45,6 +45,16 @@ defmodule AddVhostCommandTest do
            }) == :ok
   end
 
+  test "validate: more than 32 tags fails validation" do
+    tags = Enum.map_join(1..33, ",", &"tag-#{&1}")
+
+    assert {:validation_failure, {:bad_argument, msg}} =
+             @command.validate(["new-vhost"], %{tags: tags})
+
+    assert msg =~ "at most 32 tags"
+    assert @command.validate(["new-vhost"], %{tags: String.replace(tags, ",tag-33", "")}) == :ok
+  end
+
   test "validate: empty string default queue type fails validation" do
     assert @command.validate(["new-vhost"], %{default_queue_type: ""}) ==
              {:validation_failure,
