@@ -9,6 +9,7 @@
 
 -behaviour(rabbit_shovel_behaviour).
 
+-include_lib("rabbit_common/include/rabbit.hrl").
 -include_lib("rabbit/include/mc.hrl").
 -include("rabbit_shovel.hrl").
 -include_lib("amqp10_common/include/amqp10_framing.hrl").
@@ -478,8 +479,8 @@ nack(Tags, State = #{source := #{current := #{link := LinkRef}}}) ->
     State.
 
 reject_source_msg(Tag, Reason, State = #{name := Name}) ->
-    ?LOG_WARNING("Shovel ~ts could not parse a source message: ~tp",
-                 [Name, Reason]),
+    ?LOG_WARNING("Shovel ~ts could not parse a source message: ~tP",
+                 [Name, Reason, ?FORMAT_DEPTH_LIMIT]),
     reject_source_msg(Tag, State).
 
 reject_source_msg(Tag, State) ->
