@@ -30,7 +30,8 @@ all() ->
         literal_pattern_text_is_not_escaped,
         substituted_value_matches_self_under_regex,
         hyphen_in_substituted_value_is_escaped,
-        crafted_value_cannot_form_range_inside_char_class
+        crafted_value_cannot_form_range_inside_char_class,
+        topic_read_scope_with_a_wildcard_word_in_a_variable
     ].
 
 resource(VHost) ->
@@ -161,3 +162,33 @@ crafted_value_cannot_form_range_inside_char_class(_Config) ->
         <<"q">>, [Expanded], regex)),
     ?assertEqual(false, rabbit_oauth2_scope:vhost_access(
         <<"m">>, [Expanded], regex)).
+
+topic_read_scope_with_a_wildcard_word_in_a_variable(_Config) ->
+    [begin
+         Access = fun(UserName, Permission, Key) ->
+                          topic_access(Syntax, Scope, UserName, Permission, Key)
+                  end,
+         ?assertEqual(true,  Access(<<"bob">>, read, <<"chat.bob.inbox">>)),
+         ?assertEqual(true,  Access(<<"bob">>, read, <<"chat.bob.#">>)),
+         ?assertEqual(true,  Access(<<"a.b">>, read, <<"chat.a.b.inbox">>)),
+         ?assertEqual(true,  Access(<<"b*b">>, read, <<"chat.b*b.inbox">>)),
+         ?assertEqual(false, Access(<<"bob">>, read, <<"chat.*.inbox">>)),
+         ?assertEqual(false, Access(<<"*">>, read, <<"chat.*.inbox">>)),
+         ?assertEqual(false, Access(<<"#">>, read, <<"chat.#.inbox">>)),
+         ?assertEqual(false, Access(<<"a.*">>, read, <<"chat.a.*.inbox">>)),
+         ?assertEqual(true,  Access(<<"*">>, write, <<"chat.*.inbox">>)),
+         ?assertEqual(false, Access(<<"*">>, write, <<"chat.bob.inbox">>))
+     end || {Syntax, Scope} <-
+                [{wildcard, <<"*/amq.topic/chat.{user_name}.*">>},
+                 {regex, <<".*/amq\\.topic/chat\\.{user_name}\\..*">>}]].
+
+topic_access(Syntax, Scope, UserName, Permission, Key) ->
+    Token = #{<<"exp">> => os:system_time(seconds) + 60,
+              <<"x-rmq-scope-pattern-syntax">> => Syntax,
+              <<"user_name">> => UserName,
+              <<"scope">> => [<<"read:", Scope/binary>>,
+                              <<"write:", Scope/binary>>]},
+    rabbit_auth_backend_oauth2:check_topic_access(
+      #auth_user{username = UserName, impl = fun() -> Token end},
+      #resource{virtual_host = <<"vh">>, kind = topic, name = <<"amq.topic">>},
+      Permission, #{routing_key => Key}).
