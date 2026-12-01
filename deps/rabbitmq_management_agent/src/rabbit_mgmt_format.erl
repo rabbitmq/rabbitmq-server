@@ -406,7 +406,10 @@ tokenise(Str) ->
                   tokenise(string:sub_string(Str, Count + 2))]
     end.
 
-to_amqp_table(V) -> rabbit_misc:to_amqp_table(copy_binaries(V)).
+to_amqp_table(V) when is_map(V); is_list(V) ->
+    rabbit_misc:to_amqp_table(copy_binaries(V));
+to_amqp_table(_) ->
+    err(not_table, arguments).
 
 %% Decoded JSON strings are sub-binaries that keep the whole request body alive.
 copy_binaries(B) when is_binary(B) ->
@@ -496,7 +499,9 @@ record(Record, Fields) ->
                              end, {[], 2}, Fields),
     Res.
 
-to_basic_properties(Props) when is_map(Props) ->
+to_basic_properties(Props) when not is_map(Props) ->
+    err(not_object, properties);
+to_basic_properties(Props) ->
     E = fun err/2,
     Fmt = fun (headers,       H) when is_map(H); H =:= [] -> to_amqp_table(H);
               (headers,       _H)                         -> E(not_table, headers);
