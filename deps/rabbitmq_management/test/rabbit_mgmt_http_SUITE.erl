@@ -85,6 +85,7 @@ some_tests() ->
         users_protected_bulk_delete_test,
         exchanges_test,
         queues_test,
+        wrong_field_types_test,
         bindings_test,
         policy_test,
         policy_limits_test,
@@ -1598,6 +1599,19 @@ exchanges_test(Config) ->
     http_delete(Config, "/vhosts/myvhost", {group, '2xx'}),
     http_get(Config, "/exchanges/badvhost", ?NOT_FOUND),
     passed.
+
+wrong_field_types_test(Config) ->
+    http_post(Config, "/exchanges/%2F/amq.default/publish",
+              [{properties, <<"x">>}, {routing_key, <<"q1">>},
+               {payload, <<"x">>}, {payload_encoding, <<"string">>}],
+              ?BAD_REQUEST),
+    http_put(Config, "/queues/%2F/wrong-types-q",
+             [{durable, true}, {arguments, <<"x">>}], ?BAD_REQUEST),
+    http_post(Config, "/bindings/%2F/e/amq.topic/q/wrong-types-q",
+              [{routing_key, <<"k">>}, {arguments, <<"x">>}], ?BAD_REQUEST),
+    http_put(Config, "/users/wrong-types-user",
+             [{password, <<"p">>}, {tags, 123}], ?BAD_REQUEST),
+    ok.
 
 queues_test(Config) ->
     Good = [{durable, true}],
