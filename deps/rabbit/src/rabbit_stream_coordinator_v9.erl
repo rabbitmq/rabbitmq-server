@@ -874,7 +874,7 @@ maybe_resize_coordinator_cluster(LeaderPid, SacNodes, Deleting,
                                   ?LOG_INFO("~ts: New rabbit node(s) detected, "
                                                   "adding : ~w",
                                                   [rabbit_stream_coordinator, New]),
-                                  add_member(Members, New)
+                                  add_member(Members, New, MachineVersion)
                           end,
                           case MemberNodes -- RabbitNodes of
                               [] ->
@@ -948,8 +948,11 @@ maybe_update_sac_configuration(SacState) ->
             []
     end.
 
-add_member(Members, Node) ->
-    MinMacVersion = erpc:call(Node, rabbit_stream_coordinator, version, []),
+%% A new member starts at the effective machine version of the cluster, as a
+%% newer version would apply the existing log differently.
+add_member(Members, Node, EffectiveVersion) ->
+    MinMacVersion = min(erpc:call(Node, rabbit_stream_coordinator, version, []),
+                        EffectiveVersion),
     Conf = make_ra_conf(Node, [N || {_, N} <- Members], MinMacVersion),
     ServerId = {rabbit_stream_coordinator, Node},
     case ra:start_server(?RA_SYSTEM, Conf) of

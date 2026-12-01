@@ -313,10 +313,20 @@ end_per_group(_, Config) ->
                                 rabbit_ct_broker_helpers:teardown_steps()).
 
 init_per_testcase(TestCase, Config) ->
-    Config1 = rabbit_ct_helpers:testcase_started(Config, TestCase),
-    Q = rabbit_data_coercion:to_binary(TestCase),
-    Config2 = rabbit_ct_helpers:set_config(Config1, [{queue_name, Q}]),
-    rabbit_ct_helpers:run_steps(Config2, rabbit_ct_client_helpers:setup_steps()).
+    case TestCase == add_replica andalso rabbit_ct_helpers:is_mixed_versions() of
+        true ->
+            %% Until the secondary umbrella has the fix in `add_member/3`, its
+            %% coordinator leader starts members of joining nodes at their own
+            %% machine version, and their state diverges.
+            {skip, "an older coordinator leader adds members at the wrong "
+                   "machine version"};
+        false ->
+            Config1 = rabbit_ct_helpers:testcase_started(Config, TestCase),
+            Q = rabbit_data_coercion:to_binary(TestCase),
+            Config2 = rabbit_ct_helpers:set_config(Config1, [{queue_name, Q}]),
+            rabbit_ct_helpers:run_steps(Config2,
+                                        rabbit_ct_client_helpers:setup_steps())
+    end.
 
 merge_app_env(Config) ->
       rabbit_ct_helpers:merge_app_env(Config,
