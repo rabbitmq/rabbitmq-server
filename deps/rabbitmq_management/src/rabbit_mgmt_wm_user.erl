@@ -103,5 +103,7 @@ validate_tag_count(#{tags := Tags}) when is_list(Tags); is_binary(Tags) ->
                     [Max, N]),
             {error, iolist_to_binary(Msg)}
     end;
+validate_tag_count(#{tags := _}) ->
+    {error, <<"tags must be a string or an array">>};
 validate_tag_count(_) ->
     ok.
