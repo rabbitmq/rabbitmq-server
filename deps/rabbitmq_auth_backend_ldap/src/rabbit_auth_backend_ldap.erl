@@ -179,12 +179,17 @@ check_topic_access(User = #auth_user{username = Username,
     UserDN = (ImplFun())#impl.user_dn,
     OptionsArgs = context_as_options(Context, undefined),
     ADArgs = rabbit_auth_backend_ldap_util:get_active_directory_args(Username),
-    Args = [{username,   Username},
-            {user_dn,    UserDN},
-            {vhost,      VHost},
-            {resource,   Resource},
-            {name,       Name},
-            {permission, Permission}] ++ OptionsArgs ++ ADArgs,
+    Args0 = [{username,   Username},
+             {user_dn,    UserDN},
+             {vhost,      VHost},
+             {resource,   Resource},
+             {name,       Name},
+             {permission, Permission}] ++ OptionsArgs ++ ADArgs,
+    Args = case Permission of
+               read -> [A || {K, V} = A <- Args0,
+                             K =:= routing_key orelse not has_wildcard_word(V)];
+               _    -> Args0
+           end,
     ?L("CHECK: ~ts for ~ts", [log_resource(Args), log_user(User)]),
     R0 = evaluate_ldap(env(topic_access_query), Args, User),
     R1 = ensure_rabbit_authz_backend_result(R0),
@@ -192,6 +197,12 @@ check_topic_access(User = #auth_user{username = Username,
         [log_resource(Args), log_user(User),
          log_result(R0), log_result(R1)]),
     R1.
+
+has_wildcard_word(V) when is_binary(V) ->
+    lists:any(fun(W) -> W =:= <<"*">> orelse W =:= <<"#">> end,
+              binary:split(V, <<".">>, [global]));
+has_wildcard_word(_) ->
+    false.
 
 expiry_timestamp(_) -> never.
 
