@@ -19,6 +19,8 @@
 -include_lib("rabbit_common/include/rabbit.hrl").
 -include_lib("kernel/include/logger.hrl").
 
+-define(MAX_VHOST_TAGS, 32).
+
 -dialyzer({nowarn_function, accept_content/2}).
 
 %%--------------------------------------------------------------------
@@ -71,7 +73,7 @@ accept_content(ReqData0, Context = #context{user = #user{username = Username}}) 
               %% so fall back to it. See rabbitmq/rabbitmq-server#7734.
               FallbackQT = maps:get(defaultqueuetype, BodyMap, undefined),
               DefaultQT = maps:get(default_queue_type, BodyMap, FallbackQT),
-              case rabbit_queue_type:validate_default_queue_type(DefaultQT) of
+              case validate_request(Tags, DefaultQT) of
                   ok ->
                       case rabbit_vhost:put_vhost(Name, Description, Tags, DefaultQT, Trace, Username) of
                           ok ->
@@ -102,6 +104,30 @@ accept_content(ReqData0, Context = #context{user = #user{username = Username}}) 
                       rabbit_mgmt_util:bad_request(Msg, ReqData, Context)
               end
       end).
+
+validate_request(Tags, DefaultQT) ->
+    case validate_tag_count(Tags) of
+        ok ->
+            rabbit_queue_type:validate_default_queue_type(DefaultQT);
+        {error, _} = Err ->
+            Err
+    end.
+
+%% Tags are converted to atoms, so the count is checked before that happens.
+validate_tag_count(Tags) ->
+    N = case Tags of
+            Bin when is_binary(Bin) -> length(binary:split(Bin, <<",">>, [global]));
+            List when is_list(List) -> length(List);
+            _                       -> 0
+        end,
+    case N =< ?MAX_VHOST_TAGS of
+        true ->
+            ok;
+        false ->
+            Msg = rabbit_misc:format("A virtual host can have at most ~b tags (received ~b)",
+                                     [?MAX_VHOST_TAGS, N]),
+            {error, iolist_to_binary(Msg)}
+    end.
 
 delete_resource(ReqData, Context = #context{user = #user{username = Username}}) ->
     VHost = id(ReqData),

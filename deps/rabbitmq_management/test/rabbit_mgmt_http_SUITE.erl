@@ -151,6 +151,7 @@ all_tests() -> [
     ets_tables_memory_test,
     vhosts_test,
     vhosts_description_test,
+    vhosts_too_many_tags_rejected_test,
     vhosts_trace_test,
     vhosts_default_queue_type_empty_string_rejected_test,
     vhosts_default_queue_type_unknown_rejected_test,
@@ -652,6 +653,13 @@ vhosts_description_test(Config) ->
     %% Delete it
     http_delete(Config, "/vhosts/myvhost", {group, '2xx'}),
 
+    passed.
+
+vhosts_too_many_tags_rejected_test(Config) ->
+    Tags = [list_to_binary("vhost-tag-" ++ integer_to_list(N)) || N <- lists:seq(1, 33)],
+    http_put(Config, "/vhosts/too-many-tags-vhost",
+             [{tags, Tags}], ?BAD_REQUEST),
+    http_get(Config, "/vhosts/too-many-tags-vhost", ?NOT_FOUND),
     passed.
 
 vhosts_trace_test(Config) ->
