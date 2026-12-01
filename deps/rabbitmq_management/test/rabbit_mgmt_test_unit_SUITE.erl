@@ -26,7 +26,8 @@ groups() ->
                                    path_prefix_test,
                                    regex_dos_test,
                                    has_json_extension_test,
-                                   sort_list_test
+                                   sort_list_test,
+                                   static_path_info_validation_test
                                   ]},
      {sequential_tests, [], [
                               referrer_policy_header_set_when_configured,
@@ -199,4 +200,16 @@ sort_list_test(_Config) ->
     %% Dotted traversal into lists of non-2-tuples
     ItemList = [{name, <<"e">>}, {tags, [<<"tag1">>, <<"tag2">>]}],
     ?assertEqual([ItemList], rabbit_mgmt_util:sort_list([ItemList], ["tags.foo"])),
+    ok.
+
+static_path_info_validation_test(_Config) ->
+    V = fun rabbit_mgmt_wm_static:validate_path_info/1,
+    ok = V([]),
+    ok = V([<<"js">>, <<"main.js">>]),
+    ok = V([binary:copy(<<"a">>, 255)]),
+    error = V([binary:copy(<<"a">>, 256)]),
+    error = V([<<"js">>, binary:copy(<<"a">>, 3604)]),
+    error = V(lists:duplicate(5, binary:copy(<<"a">>, 255))),
+    error = V([<<"..">>, <<"etc">>]),
+    error = V([<<"a\\b">>]),
     ok.

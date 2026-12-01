@@ -23,6 +23,14 @@
 -export([generate_etag/2]).
 -export([get_file/2]).
 
+-ifdef(TEST).
+-export([validate_path_info/1]).
+-endif.
+
+%% URI path length limits
+-define(MAX_SEGMENT_LENGTH, 255).
+-define(MAX_PATH_INFO_LENGTH, 1024).
+
 
 init(Req0, {priv_file, _App, _Path}=Opts) ->
     Req1 = rabbit_mgmt_headers:set_common_permission_headers(Req0, ?MODULE),
@@ -60,18 +68,26 @@ do_init(Req, App, Path) ->
 %%
 %% This mirrors the validation that `cowboy_static` performs internally
 %% except that this validation must happen before the one in Cowboy.
-validate_path_info([]) ->
+validate_path_info(PathInfo) ->
+    case iolist_size(PathInfo) =< ?MAX_PATH_INFO_LENGTH of
+        true  -> validate_segments(PathInfo);
+        false -> error
+    end.
+
+validate_segments([]) ->
     ok;
-validate_path_info([<<".">>|_]) ->
+validate_segments([<<".">>|_]) ->
     error;
-validate_path_info([<<"..">>|_]) ->
+validate_segments([<<"..">>|_]) ->
     error;
-validate_path_info([Segment|Tail]) ->
+validate_segments([Segment|Tail]) ->
     case validate_segment(Segment) of
-        ok    -> validate_path_info(Tail);
+        ok    -> validate_segments(Tail);
         error -> error
     end.
 
+validate_segment(Segment) when byte_size(Segment) > ?MAX_SEGMENT_LENGTH ->
+    error;
 validate_segment(Segment) ->
     case binary:match(Segment, [<<$/>>, <<$\\>>, <<0>>]) of
         nomatch -> ok;
