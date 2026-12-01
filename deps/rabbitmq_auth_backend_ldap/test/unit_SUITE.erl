@@ -25,6 +25,7 @@ all() ->
      fill_does_not_expand_substituted_values,
      fill_re,
      match_query_variables_in_regular_expression,
+     topic_read_query_variables_with_wildcard_word,
      rfc4514_escape_value,
      rfc4514_fill_dn,
      dn_lookup_fallback_dn_escaping,
@@ -834,6 +835,53 @@ with_login_failing_once(Creds, Error, Opts) ->
                   Previous  -> {retried, Previous, LDAP}
               end
       end).
+
+topic_read_query_variables_with_wildcard_word(_Config) ->
+    Keys = [servers, other_bind, port, idle_timeout, anon_auth, timeout,
+            topic_access_query],
+    Prev = [{K, application:get_env(rabbitmq_auth_backend_ldap, K)} || K <- Keys],
+    try
+        [ok = application:set_env(rabbitmq_auth_backend_ldap, K, V) ||
+            {K, V} <- [{servers, ["localhost"]},
+                       {other_bind, anon},
+                       {port, 389},
+                       {idle_timeout, 0},
+                       {anon_auth, true},
+                       {timeout, infinity},
+                       {topic_access_query,
+                        {match, {string, "${routing_key}"},
+                         {string, "^devices\\.${variable_map.client_id}\\."}}}]],
+        ok = meck:new(worker_pool, [unstick, passthrough]),
+        meck:expect(worker_pool, submit, fun(_Pool, F, _Strategy) -> F() end),
+        with_mocked_eldap(
+          fun() ->
+                  Check = fun(ClientId, RoutingKey, Permission) ->
+                                  User = #auth_user{username = <<"u">>,
+                                                    impl = fun() -> #impl{user_dn = "cn=u"} end},
+                                  Resource = #resource{virtual_host = <<"/">>,
+                                                       kind = topic,
+                                                       name = <<"amq.topic">>},
+                                  Context = #{routing_key  => RoutingKey,
+                                              variable_map => #{<<"client_id">> => ClientId}},
+                                  rabbit_auth_backend_ldap:check_topic_access(
+                                    User, Resource, Permission, Context)
+                          end,
+                  [begin
+                       ?assert(Check(<<"abc">>, <<"devices.abc.x">>, Perm)),
+                       ?assert(Check(<<"a.b">>, <<"devices.a.b.x">>, Perm)),
+                       ?assertNot(Check(<<"abc">>, <<"devices.*.x">>, Perm))
+                   end || Perm <- [read, write]],
+                  ?assert(Check(<<"dev*1">>, <<"devices.dev*1.x">>, read)),
+                  ?assert(Check(<<"*">>, <<"devices.*.x">>, write)),
+                  ?assertNot(Check(<<"*">>, <<"devices.*.x">>, read)),
+                  ?assertNot(Check(<<"#">>, <<"devices.#">>, read)),
+                  ?assertNot(Check(<<"a.*">>, <<"devices.a.*">>, read))
+          end)
+    after
+        try meck:unload(worker_pool) catch _:_ -> ok end,
+        [restore_env(K, V) || {K, V} <- Prev]
+    end,
+    ok.
 
 with_mocked_eldap(Fun) ->
     PrevStartTls = application:get_env(rabbitmq_auth_backend_ldap, use_starttls),
