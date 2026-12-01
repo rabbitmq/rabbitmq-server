@@ -40,6 +40,8 @@
     proc_state,
     state,
     blocked_by = sets:new([{version, 2}]) :: sets:set(rabbit_alarm:resource_alarm_source()),
+    send_buffer_full = false :: boolean(),
+    replies_before_login = 0 :: non_neg_integer(),
     socket,
     peername,
     auth_hd,
@@ -51,6 +53,7 @@
 }).
 
 -define(APP, rabbitmq_web_stomp).
+-define(MAX_REPLIES_BEFORE_LOGIN, 100).
 
 %% cowboy_sub_protcol
 upgrade(Req, Env, Handler, HandlerState) ->
@@ -236,11 +239,18 @@ websocket_handle({text, Data}, State) ->
     handle_data(Data, State);
 websocket_handle({binary, Data}, State) ->
     handle_data(Data, State);
+websocket_handle(ping, State) ->
+    reply_before_login(State);
+websocket_handle({ping, _}, State) ->
+    reply_before_login(State);
 websocket_handle(_Frame, State) ->
     {ok, State}.
 
 websocket_info({send, Msg}, State=#state{frame_type=FrameType}) ->
-    {reply, {FrameType, Msg}, State};
+    case reply_before_login(State) of
+        {ok, State1} -> {reply, {FrameType, Msg}, State1};
+        Stop -> Stop
+    end;
 
 websocket_info({conserve_resources, Source, Conserve},
                State = #state{blocked_by = BlockedBy0}) ->
@@ -251,6 +261,8 @@ websocket_info({conserve_resources, Source, Conserve},
                         sets:del_element(Source, BlockedBy0)
                 end,
     handle_credits(State#state{blocked_by = BlockedBy});
+websocket_info({send_buffer_full, Full}, State) ->
+    handle_credits(State#state{send_buffer_full = Full});
 websocket_info({bump_credit, Msg}, State) ->
     credit_flow:handle_bump_msg(Msg),
     handle_credits(State);
@@ -538,6 +550,16 @@ maybe_block(State, _) ->
 stop(State) ->
     stop(State, 1000, "STOMP died").
 
+reply_before_login(State = #state{proc_state = ProcState, replies_before_login = N}) ->
+    case rabbit_stomp_processor:info(user, ProcState) of
+        undefined when N >= ?MAX_REPLIES_BEFORE_LOGIN ->
+            stop(State, 1002, "Too many frames before CONNECT");
+        undefined ->
+            {ok, State#state{replies_before_login = N + 1}};
+        _ ->
+            {ok, State}
+    end.
+
 stop(State, CloseCode, Error0) ->
     maybe_emit_stats(State),
     Error1 = rabbit_data_coercion:to_binary(Error0),
@@ -546,15 +568,14 @@ stop(State, CloseCode, Error0) ->
 %%----------------------------------------------------------------------------
 
 handle_credits(State0) ->
-    State = control_throttle(State0),
-    case {State0#state.state, State#state.state} of
+    State = #state{state = CS, send_buffer_full = Full} = control_throttle(State0),
+    Active = {active, CS =/= blocked andalso not Full},
+    case {State0#state.state, CS} of
         {blocked, running} ->
             {[{set_options, #{idle_timeout => State#state.idle_timeout}},
-              {active, true}], State};
-        {_, running} ->
-            {[{active, true}], State};
+              Active], State};
         _ ->
-            {ok, State}
+            {[Active], State}
     end.
 
 control_throttle(State = #state{state = CS, blocked_by = BlockedBy}) ->
