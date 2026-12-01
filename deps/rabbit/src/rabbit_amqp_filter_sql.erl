@@ -9,6 +9,7 @@
 
 -include_lib("amqp10_common/include/amqp10_filter.hrl").
 -include_lib("kernel/include/logger.hrl").
+-include_lib("rabbit_common/include/rabbit.hrl").
 
 -type parsed_expression() :: {ApplicationProperties :: boolean(),
                               rabbit_amqp_sql_ast:ast()}.
@@ -311,8 +312,8 @@ sql_to_list(SQL) ->
         String when is_list(String) ->
             {ok, String};
         Error ->
-            ?LOG_WARNING("SQL expression ~p is not UTF-8 encoded: ~p",
-                         [SQL, Error]),
+            ?LOG_WARNING("SQL expression ~tP is not UTF-8 encoded: ~tP",
+                         [SQL, ?FORMAT_DEPTH_LIMIT, Error, ?FORMAT_DEPTH_LIMIT]),
             error
     end.
 
@@ -348,8 +349,8 @@ check_token_count(_, _) ->
 parse(Tokens, SQL) ->
     case rabbit_amqp_sql_parser:parse(Tokens) of
         {error, Reason} ->
-            ?LOG_WARNING("failed to parse SQL expression '~ts': ~p",
-                         [SQL, Reason]),
+            ?LOG_WARNING("failed to parse SQL expression '~ts': ~tP",
+                         [SQL, Reason, ?FORMAT_DEPTH_LIMIT]),
             error;
         Ok ->
             Ok
