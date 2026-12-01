@@ -23,7 +23,15 @@ groups() ->
         publish_topic_authorisation,
         subscribe_topic_authorisation,
         publish_topic_authorisation_regex_not_injected,
+<<<<<<< HEAD
         change_default_topic_exchange
+=======
+        subscribe_topic_authorisation_username_with_wildcard_word,
+        change_default_topic_exchange,
+        subscribe_exchange_authorisation_refused_without_read,
+        subscribe_exchange_authorisation_refused_without_write,
+        subscribe_exchange_authorisation_allowed
+>>>>>>> d6d09cd (Topic permissions: limit variable expansion)
     ],
 
     [{list_to_atom("version_" ++ V), [sequence], Tests}
@@ -87,6 +95,8 @@ end_per_testcase0(Config) ->
     rabbit_stomp_client:disconnect(ClientFoo),
     rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_auth_backend_internal, delete_user,
                                  [<<"user">>, <<"acting-user">>]),
+    _ = catch rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_auth_backend_internal, delete_user,
+                                           [<<".*">>, <<"acting-user">>]),
     Config.
 
 publish_topic_authorisation(Config) ->
@@ -149,7 +159,7 @@ publish_topic_authorisation_regex_not_injected(Config) ->
     rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_auth_backend_internal, set_permissions, [
         Username, <<"/">>, <<".*">>, <<".*">>, <<".*">>, <<"acting-user">>]),
     rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_auth_backend_internal, set_topic_permissions, [
-        Username, <<"/">>, <<"amq.topic">>, <<"^{username}\\.Authorised">>, <<"^{username}\\.Authorised">>, <<"acting-user">>]),
+        Username, <<"/">>, <<"amq.topic">>, <<"^{username}\\.Authorised">>, <<".*">>, <<"acting-user">>]),
     Version = ?config(version, Config),
     StompPort = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_stomp),
     {ok, ClientRegex} = rabbit_stomp_client:connect(Version, ".*", "pass", StompPort),
@@ -171,6 +181,27 @@ publish_topic_authorisation_regex_not_injected(Config) ->
     rabbit_stomp_client:disconnect(ClientRegex),
     rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_auth_backend_internal, delete_user,
                                  [Username, <<"acting-user">>]),
+    ok.
+
+subscribe_topic_authorisation_username_with_wildcard_word(Config) ->
+    Username = <<".*">>,
+    Password = <<"pass">>,
+    rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_auth_backend_internal, add_user,
+                                 [Username, Password, <<"acting-user">>]),
+    rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_auth_backend_internal, set_permissions, [
+        Username, <<"/">>, <<".*">>, <<".*">>, <<".*">>, <<"acting-user">>]),
+    rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_auth_backend_internal, set_topic_permissions, [
+        Username, <<"/">>, <<"amq.topic">>, <<".*">>, <<"^{username}\\.Authorised">>, <<"acting-user">>]),
+    Version = ?config(version, Config),
+    StompPort = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_stomp),
+    {ok, Client} = rabbit_stomp_client:connect(Version, ".*", "pass", StompPort),
+    rabbit_stomp_client:send(
+        Client, 'SUBSCRIBE', [{<<"destination">>, <<"/topic/.*.Authorised">>},
+                              {<<"id">>, <<"s0">>},
+                              {<<"durable">>, <<"true">>}]),
+    {ok, _Client1, Hdrs, _} = stomp_receive(Client, 'ERROR'),
+    <<"access_refused">> = maps:get(<<"message">>, Hdrs),
+    rabbit_stomp_client:disconnect(Client),
     ok.
 
 change_default_topic_exchange(Config) ->

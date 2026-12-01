@@ -512,6 +512,44 @@ topic_permission_checks1(_Config) ->
          false = Check(<<"a">>,   <<"b-sensors">>, Perm)
      end || Perm <- Permissions],
 
+    rabbit_auth_backend_internal:set_topic_permissions(
+        <<"guest">>, <<"other-vhost">>, <<"amq.topic">>,
+        "^dev\\.{client_id}(\\.|$)", "^dev\\.{client_id}(\\.|$)", <<"acting-user">>
+    ),
+    [begin
+         true  = Check(<<"abc">>, <<"dev.abc.x">>, Perm),
+         true  = Check(<<"a.b">>, <<"dev.a.b.x">>, Perm),
+         false = Check(<<"abc">>, <<"dev.*.x">>, Perm)
+     end || Perm <- Permissions],
+    true  = Check(<<"*">>, <<"dev.*.x">>, write),
+    false = Check(<<"*">>, <<"dev.*.x">>, read),
+    false = Check(<<"#">>, <<"dev.#">>, read),
+    false = Check(<<"a.*">>, <<"dev.a.*">>, read),
+    true  = Check(<<"dev*1">>, <<"dev.dev*1.x">>, read),
+
+    rabbit_auth_backend_internal:set_topic_permissions(
+        <<"guest">>, <<"other-vhost">>, <<"amq.topic">>,
+        "^public\\.", "^public\\.", <<"acting-user">>
+    ),
+    [true = Check(<<"*">>, <<"public.*">>, Perm) || Perm <- Permissions],
+
+    rabbit_auth_backend_internal:set_topic_permissions(
+        <<"guest">>, <<"other-vhost">>, <<"amq.topic">>,
+        "^{vhost}\\.{username}\\.", "^{vhost}\\.{username}\\.", <<"acting-user">>
+    ),
+    CheckUser = fun(Username, VHost, RoutingKey, Perm) ->
+                        rabbit_auth_backend_internal:check_topic_access(
+                          User, Topic#resource{virtual_host = <<"other-vhost">>}, Perm,
+                          #{routing_key  => RoutingKey,
+                            variable_map => #{<<"username">> => Username,
+                                              <<"vhost">>    => VHost}})
+                end,
+    [true = CheckUser(<<"u">>, <<"v">>, <<"v.u.x">>, Perm) || Perm <- Permissions],
+    true  = CheckUser(<<"*">>, <<"v">>, <<"v.*.x">>, write),
+    false = CheckUser(<<"*">>, <<"v">>, <<"v.*.x">>, read),
+    false = CheckUser(<<"#.example">>, <<"v">>, <<"v.#.example.x">>, read),
+    false = CheckUser(<<"u">>, <<"*">>, <<"*.u.x">>, read),
+
     ok.
 
 %% Topic permission checks must fail closed on metadata store errors.
