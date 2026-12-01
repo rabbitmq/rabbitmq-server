@@ -27,7 +27,8 @@ groups() ->
           ranch_ref_names_the_first_address,
           ip_tuple_is_used_as_is,
           ip_string_is_parsed,
-          ip_binary_is_parsed
+          ip_binary_is_parsed,
+          dynamic_buffer_bounds
         ]}
     ].
 
@@ -80,3 +81,22 @@ ip_binary_is_parsed(_Config) ->
     ?assertEqual([{127, 0, 0, 1}],
                  rabbit_networking:listener_ip_addresses(
                    [{port, 15672}, {ip, <<"127.0.0.1">>}])).
+
+dynamic_buffer_bounds(_Config) ->
+    check_dynamic_buffer_bounds({amqp, 128, 131_072}).
+
+check_dynamic_buffer_bounds({Protocol, Min, Max}) ->
+    {ok, Sock} = gen_tcp:listen(0, [{buffer, Min}]),
+    try
+        Resize = fun(DataLen, Buffer0) ->
+                     {ok, Buffer} = rabbit_networking:resize_dynamic_buffer(Sock, DataLen, Buffer0),
+                     Buffer
+                 end,
+        Initial = rabbit_networking:dynamic_buffer(Protocol),
+        Grown = lists:foldl(Resize, Initial, lists:duplicate(100, 131_072)),
+        ?assertEqual({ok, [{buffer, Max}]}, inet:getopts(Sock, [buffer])),
+        _ = lists:foldl(Resize, Grown, lists:duplicate(100, 2)),
+        ?assertEqual({ok, [{buffer, Min}]}, inet:getopts(Sock, [buffer]))
+    after
+        gen_tcp:close(Sock)
+    end.

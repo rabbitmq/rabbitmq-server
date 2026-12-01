@@ -43,7 +43,7 @@
 unpack_from_0_9_1(
   {Sock, PendingRecv, SupPid, Buf, BufLen, ProxySocket,
    ConnectionName, Host, PeerHost, Port, PeerPort, ConnectedAt, StatsTimer,
-   RanchRef},
+   RanchRef, Buffer},
   Parent) ->
     logger:update_process_metadata(#{connection => ConnectionName}),
     #v1{parent           = Parent,
@@ -52,6 +52,7 @@ unpack_from_0_9_1(
         ranch_ref        = RanchRef,
         callback         = {frame_header, sasl},
         pending_recv     = PendingRecv,
+        dynamic_buffer   = Buffer,
         helper_sup       = SupPid,
         buf              = Buf,
         buf_len          = BufLen,
@@ -146,35 +147,12 @@ mainloop(Deb, State = #v1{sock = Sock, buf = Buf, buf_len = BufLen}) ->
             end
     end.
 
-maybe_resize_buffer(State=#v1{sock=Sock, dynamic_buffer_size=BufferSize0,
-        dynamic_buffer_moving_average=MovingAvg0}, Data) ->
-    LowDynamicBuffer = 128,
-    HighDynamicBuffer = 131072,
-    DataLen = byte_size(Data),
-    MovingAvg = (MovingAvg0 * 7 + DataLen) / 8,
-    if
-        BufferSize0 < HighDynamicBuffer andalso MovingAvg > BufferSize0 * 0.9 ->
-            BufferSize = min(BufferSize0 * 2, HighDynamicBuffer),
-            case rabbit_net:setopts(Sock, [{buffer, BufferSize}]) of
-                ok -> State#v1{
-                    dynamic_buffer_size=BufferSize,
-                    dynamic_buffer_moving_average=MovingAvg
-                };
-                {error, Reason} ->
-                    throw({inet_error, Reason})
-            end;
-        BufferSize0 > LowDynamicBuffer andalso MovingAvg < BufferSize0 * 0.4 ->
-            BufferSize = max(BufferSize0 div 2, LowDynamicBuffer),
-            case rabbit_net:setopts(Sock, [{buffer, BufferSize}]) of
-                ok -> State#v1{
-                    dynamic_buffer_size=BufferSize,
-                    dynamic_buffer_moving_average=MovingAvg
-                };
-                {error, Reason} ->
-                    throw({inet_error, Reason})
-            end;
-        true ->
-            State#v1{dynamic_buffer_moving_average=MovingAvg}
+maybe_resize_buffer(State = #v1{sock = Sock, dynamic_buffer = Buffer0}, Data) ->
+    case rabbit_networking:resize_dynamic_buffer(Sock, byte_size(Data), Buffer0) of
+        {ok, Buffer} ->
+            State#v1{dynamic_buffer = Buffer};
+        {error, Reason} ->
+            throw({inet_error, Reason})
     end.
 
 -spec handle_other(any(), state()) -> state() | stop.

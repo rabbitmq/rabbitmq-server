@@ -32,7 +32,7 @@
          close_connection/2, close_connections/2, close_all_connections/1,
          close_all_user_connections/2,
          force_connection_event_refresh/1, force_non_amqp_connection_event_refresh/1,
-         handshake/2, handshake/3, tcp_host/1,
+         handshake/2, handshake/3, dynamic_buffer/1, resize_dynamic_buffer/3, tcp_host/1,
          ranch_ref/1, ranch_ref/2, ranch_refs_of_protocol/1, ranch_ref_to_protocol/1,
          listener_ip_addresses/1, listener_per_ip_address/1,
          listeners_of_protocol/1, stop_ranch_listeners_of_protocol/1,
@@ -76,7 +76,10 @@
 
 %%----------------------------------------------------------------------------
 
--export_type([ip_port/0, hostname/0]).
+-export_type([ip_port/0, hostname/0, dynamic_buffer/0]).
+
+-type dynamic_buffer() :: {Size :: pos_integer(), MovingAverage :: float(),
+                           Bounds :: {pos_integer(), pos_integer()}}.
 
 -type hostname() :: rabbit_net:hostname().
 -type ip_port() :: rabbit_net:ip_port().
@@ -683,7 +686,9 @@ ranch_handshake(Ref) ->
     end.
 
 tune_buffer_size(Sock, dynamic_buffer) ->
-    case rabbit_net:setopts(Sock, [{buffer, 128}]) of
+    tune_buffer_size(Sock, dynamic_buffer(amqp));
+tune_buffer_size(Sock, {Size, _, _}) ->
+    case rabbit_net:setopts(Sock, [{buffer, Size}]) of
         ok         -> ok;
         {error, _} -> _ = rabbit_net:fast_close(Sock),
                       exit(normal)
@@ -693,6 +698,36 @@ tune_buffer_size(Sock, static_buffer) ->
         ok         -> ok;
         {error, _} -> _ = rabbit_net:fast_close(Sock),
                       exit(normal)
+    end.
+
+-spec dynamic_buffer(amqp) -> dynamic_buffer().
+dynamic_buffer(amqp) ->
+    Min = 128,
+    {Min, 0.0, {Min, 131_072}}.
+
+%% Adjusts the `buffer` option to the moving average of the received data sizes.
+%% Floats keep small sizes able to grow despite rounding.
+-spec resize_dynamic_buffer(rabbit_net:socket(), non_neg_integer(), dynamic_buffer()) ->
+    {ok, dynamic_buffer()} | {error, term()}.
+resize_dynamic_buffer(Sock, DataLen, {Size0, MovingAvg0, {Min, Max} = Bounds}) ->
+    MovingAvg = (MovingAvg0 * 7 + DataLen) / 8,
+    Size = if
+               Size0 < Max andalso MovingAvg > Size0 * 0.9 ->
+                   min(Size0 * 2, Max);
+               Size0 > Min andalso MovingAvg < Size0 * 0.4 ->
+                   max(Size0 div 2, Min);
+               true ->
+                   Size0
+           end,
+    Buffer = {Size, MovingAvg, Bounds},
+    case Size of
+        Size0 ->
+            {ok, Buffer};
+        _ ->
+            case rabbit_net:setopts(Sock, [{buffer, Size}]) of
+                ok -> {ok, Buffer};
+                {error, _} = Error -> Error
+            end
     end.
 
 tune_buffer_size_static(Sock) ->

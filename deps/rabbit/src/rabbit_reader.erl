@@ -104,9 +104,7 @@
           %% credit- and resource-driven flow control
           throttle,
           proxy_socket,
-          %% dynamic buffer
-          dynamic_buffer_size = 128,
-          dynamic_buffer_moving_average = 0.0,
+          dynamic_buffer :: rabbit_networking:dynamic_buffer(),
           credential_expiry_timer
 }).
 
@@ -166,9 +164,10 @@ init(Parent, HelperSups, Ref) ->
     ?LG_PROCESS_TYPE(reader),
     rabbit_access_control:set_max_heap_size_unauthenticated(rabbit),
     ProxyProtocolEnabled = application:get_env(rabbit, proxy_protocol, false),
-    {ok, Sock} = rabbit_networking:handshake(Ref, ProxyProtocolEnabled, dynamic_buffer),
+    Buffer = rabbit_networking:dynamic_buffer(amqp),
+    {ok, Sock} = rabbit_networking:handshake(Ref, ProxyProtocolEnabled, Buffer),
     Deb = sys:debug_options([]),
-    start_connection(Parent, HelperSups, Ref, Deb, Sock).
+    start_connection(Parent, HelperSups, Ref, Deb, Sock, Buffer).
 
 -spec system_continue(_,_,{[binary()], non_neg_integer(), #v1{}}) -> any().
 
@@ -286,10 +285,10 @@ socket_op(Sock, Fun) ->
                            exit(normal)
     end.
 
--spec start_connection(pid(), {pid(), pid()}, ranch:ref(), any(), rabbit_net:socket()) ->
-          no_return().
+-spec start_connection(pid(), {pid(), pid()}, ranch:ref(), any(), rabbit_net:socket(),
+                       rabbit_networking:dynamic_buffer()) -> no_return().
 
-start_connection(Parent, HelperSups, RanchRef, Deb, Sock) ->
+start_connection(Parent, HelperSups, RanchRef, Deb, Sock, Buffer) ->
     process_flag(trap_exit, true),
     RealSocket = rabbit_net:unwrap_socket(Sock),
     Name = case rabbit_net:connection_string(Sock, inbound) of
@@ -310,6 +309,7 @@ start_connection(Parent, HelperSups, RanchRef, Deb, Sock) ->
     State = #v1{parent              = Parent,
                 ranch_ref           = RanchRef,
                 sock                = RealSocket,
+                dynamic_buffer      = Buffer,
                 connection          = #connection{
                   name               = Name,
                   log_name           = Name,
@@ -557,35 +557,12 @@ mainloop(Deb, Buf, BufLen, State = #v1{sock = Sock,
             end
     end.
 
-maybe_resize_buffer(State=#v1{sock=Sock, dynamic_buffer_size=BufferSize0,
-        dynamic_buffer_moving_average=MovingAvg0}, Data) ->
-    LowDynamicBuffer = 128,
-    HighDynamicBuffer = 131072,
-    DataLen = byte_size(Data),
-    MovingAvg = (MovingAvg0 * 7 + DataLen) / 8,
-    if
-        BufferSize0 < HighDynamicBuffer andalso MovingAvg > BufferSize0 * 0.9 ->
-            BufferSize = min(BufferSize0 * 2, HighDynamicBuffer),
-            case rabbit_net:setopts(Sock, [{buffer, BufferSize}]) of
-                ok -> State#v1{
-                    dynamic_buffer_size=BufferSize,
-                    dynamic_buffer_moving_average=MovingAvg
-                };
-                Error ->
-                    stop(Error, State)
-            end;
-        BufferSize0 > LowDynamicBuffer andalso MovingAvg < BufferSize0 * 0.4 ->
-            BufferSize = max(BufferSize0 div 2, LowDynamicBuffer),
-            case rabbit_net:setopts(Sock, [{buffer, BufferSize}]) of
-                ok -> State#v1{
-                    dynamic_buffer_size=BufferSize,
-                    dynamic_buffer_moving_average=MovingAvg
-                };
-                Error ->
-                    stop(Error, State)
-            end;
-        true ->
-            State#v1{dynamic_buffer_moving_average=MovingAvg}
+maybe_resize_buffer(State = #v1{sock = Sock, dynamic_buffer = Buffer0}, Data) ->
+    case rabbit_networking:resize_dynamic_buffer(Sock, byte_size(Data), Buffer0) of
+        {ok, Buffer} ->
+            State#v1{dynamic_buffer = Buffer};
+        Error ->
+            stop(Error, State)
     end.
 
 -spec stop(_, #v1{}) -> no_return().
@@ -1744,6 +1721,7 @@ become_10(State) ->
 pack_for_1_0(Buf, BufLen, #v1{sock         = Sock,
                               ranch_ref    = RanchRef,
                               pending_recv = PendingRecv,
+                              dynamic_buffer = Buffer,
                               helper_sup = {_HelperSup091, HelperSup10},
                               proxy_socket = ProxySocket,
                               stats_timer = StatsTimer,
@@ -1756,7 +1734,7 @@ pack_for_1_0(Buf, BufLen, #v1{sock         = Sock,
                                               connected_at = ConnectedAt}}) ->
     {Sock, PendingRecv, HelperSup10, Buf, BufLen, ProxySocket,
      Name, Host, PeerHost, Port, PeerPort, ConnectedAt, StatsTimer,
-     RanchRef}.
+     RanchRef, Buffer}.
 
 respond_and_close(State, Channel, Reason, LogErr) ->
     log_hard_error(State, Channel, LogErr),
