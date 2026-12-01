@@ -1240,12 +1240,14 @@ phase_start_replica(StreamId, #{epoch := Epoch,
                     %% can it ever happen?
                     _ = osiris:stop_member(Node, Conf1),
                     send_action_failed(StreamId, starting, Args);
-                {error, {already_started, Pid}} ->
-                    %% TODO: we need to check that the current epoch is the same
-                    %% before we can be 100% sure it is started in the correct
-                    %% epoch, can this happen? who knows...
-                    send_self_command({member_started, StreamId,
-                                       Args#{pid => Pid}});
+                {error, {already_started, _Pid}} ->
+                    %% The running replica may be from an earlier epoch, so
+                    %% stop it and let the retry start it in this one.
+                    ?LOG_INFO("~ts: ~ts: replica already started on ~ts, "
+                              "restarting it in ~b",
+                              [rabbit_stream_coordinator, StreamId, Node, Epoch]),
+                    _ = osiris:stop_member(Node, Conf1),
+                    send_action_failed(StreamId, starting, Args);
                 {error, Reason} ->
                     ?LOG_WARNING("~ts: Error while starting replica for ~ts on node ~ts in ~b : ~W",
                                  [rabbit_stream_coordinator, maps:get(name, Conf1), Node, Epoch, Reason, 10]),
