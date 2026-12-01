@@ -156,6 +156,10 @@ heartbeater({Sock, TimeoutMillisec, StatName, Threshold, Handler} = Params,
               handle_get_sock_stats(SSResult, Sock, StatName, Recurse, Handler)
     end.
 
+handle_get_sock_stats(stop, _Sock, send_oct, _Recurse, Handler) ->
+    %% A blocked connection learns that its socket is dead only from a failed send.
+    _ = Handler(),
+    ok;
 handle_get_sock_stats(stop, _Sock, _StatName, _Recurse, _Handler) ->
     ok;
 handle_get_sock_stats({recurse, RecurseArg}, _Sock, _StatName, Recurse, _Handler) ->
