@@ -79,7 +79,7 @@ stream_handler_send_buffer_full(_Config) ->
         {[], S4} = M:info(1, {alarm, stream_buffer_full, on}, S3),
         send_buffer_limit_reached = M:sync(<<0:8_000_000>>, {Stream, 0}),
         receive {Stream, stream_buffer_sync} -> ok after 1000 -> ct:fail(no_sync) end,
-        {[], _} = M:info(1, {'EXIT', self(), normal}, S4),
+        {[{internal_error, buffer_full, _}], _} = M:info(1, {'EXIT', self(), normal}, S4),
         {[], _} = M:info(1, {alarm, connection_buffer_full, on}, S1),
         receive send_buffer_limit_reached -> ok after 1000 -> ct:fail(not_stopped) end,
         {[], S5} = M:info(1, {'EXIT', self(), normal}, S1),

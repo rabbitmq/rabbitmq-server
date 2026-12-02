@@ -53,6 +53,10 @@ info(_StreamID, {alarm, connection_buffer_full, on}, State = #state{relay = Pid}
     {[], State};
 info(_StreamID, {alarm, connection_buffer_full, on}, State) ->
     {[reset_command()], State};
+%% Erlang delivers the relay's messages before its exit signal, so the stream can be reset.
+info(_StreamID, {'EXIT', Pid, _}, State = #state{relay = Pid, timer = TRef}) when is_reference(TRef) ->
+    _ = erlang:cancel_timer(TRef),
+    {[reset_command()], State#state{relay = undefined, timer = undefined}};
 info(StreamID, Info = {'EXIT', Pid, _}, State = #state{relay = Pid}) ->
     do_info(StreamID, Info, State#state{relay = undefined});
 info(StreamID, Info, State) ->
