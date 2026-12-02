@@ -57,7 +57,17 @@ all_tests() ->
      sole_conn_gen_server_supervised
     ].
 
+init_per_group(cluster_size_3_node_removal = Group, Config) ->
+    case rabbit_ct_helpers:is_mixed_versions() of
+        true ->
+            {skip, "reset_local_store/0 is not available on older nodes"};
+        false ->
+            init_per_group1(Group, Config)
+    end;
 init_per_group(Group, Config) ->
+    init_per_group1(Group, Config).
+
+init_per_group1(Group, Config) ->
     {ok, _} = application:ensure_all_started(amqp10_client),
     rabbit_ct_helpers:log_environment(),
     Nodes = case Group of

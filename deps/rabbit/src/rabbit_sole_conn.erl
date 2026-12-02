@@ -243,7 +243,7 @@ evict_node(Node) ->
             %% and clears Khepri memory caches.
             ?LOG_INFO("~ts: Target node ~w is reachable, executing Khepri reset",
                       [?MODULE, Node]),
-            try erpc:call(Node, ?MODULE, reset_local_store, [], ?RPC_TIMEOUT) of
+            try reset_remote_store(Node, StoreId) of
                 ok ->
                     ok;
                 {error, _} = Err ->
@@ -287,6 +287,14 @@ evict_node(Node) ->
                 {error, _} = Err ->
                     Err
             end
+    end.
+
+reset_remote_store(Node, StoreId) ->
+    try
+        erpc:call(Node, ?MODULE, reset_local_store, [], ?RPC_TIMEOUT)
+    catch
+        error:{exception, undef, [{?MODULE, reset_local_store, _, _} | _]} ->
+            erpc:call(Node, khepri_cluster, reset, [StoreId], ?RPC_TIMEOUT)
     end.
 
 %% `rabbitmqctl stop_app` stops Ra and Khepri on the node, and Khepri can only
