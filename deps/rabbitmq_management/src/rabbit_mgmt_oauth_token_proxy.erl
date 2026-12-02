@@ -422,7 +422,7 @@ http_post(URL, Body, HttpOpts) ->
             HttpOpts).
 
 request(Method, Request, HttpOpts) ->
-    case httpc:request(Method, Request, HttpOpts, [{body_format, binary}]) of
+    case rabbit_httpc:request(Method, Request, HttpOpts, [{body_format, binary}]) of
         {ok, {{_, Status, _}, Headers, Body}} -> {ok, Status, Headers, Body};
         {error, _} = Error -> Error
     end.

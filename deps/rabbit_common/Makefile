@@ -46,7 +46,7 @@ DEP_EARLY_PLUGINS = $(PROJECT)/mk/rabbitmq-early-plugin.mk
 DEP_PLUGINS = $(PROJECT)/mk/rabbitmq-build.mk \
 	      $(PROJECT)/mk/rabbitmq-hexpm.mk
 
-PLT_APPS += crypto ssl
+PLT_APPS += crypto ssl inets
 
 include ../../rabbitmq-components.mk
 include ../../erlang.mk

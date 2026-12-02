@@ -30,7 +30,7 @@ list_certs(Config) ->
 list_certs(_, #http_state{url = Url,
                           http_options = HttpOptions,
                           headers = Headers} = State) ->
-    case (httpc:request(get, {Url, Headers}, HttpOptions, [{body_format, binary}], ?PROFILE)) of
+    case rabbit_httpc:request(get, {Url, Headers}, HttpOptions, [{body_format, binary}], ?PROFILE) of
         {ok, {{_, 200, _}, RespHeaders, Body}} ->
             ?LOG_DEBUG("Trust store HTTP[S] provider responded with 200 OK"),
             Certs = decode_cert_list(Body),
@@ -49,11 +49,11 @@ load_cert(_, Attributes, Config) ->
                 http_options = HttpOptions,
                 headers = Headers} = init_state(Config),
     Url = join_url(BaseUrl, CertPath),
-    Res = httpc:request(get,
-                        {Url, Headers},
-                        HttpOptions,
-                        [{body_format, binary}, {full_result, false}],
-                        ?PROFILE),
+    Res = rabbit_httpc:request(get,
+                               {Url, Headers},
+                               HttpOptions,
+                               [{body_format, binary}, {full_result, false}],
+                               ?PROFILE),
     case Res of
         {ok, {200, Body}} ->
             [{'Certificate', Cert, not_encrypted}] = public_key:pem_decode(Body),
