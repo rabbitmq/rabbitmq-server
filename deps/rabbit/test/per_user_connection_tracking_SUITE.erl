@@ -26,11 +26,14 @@ groups() ->
     ClusterSize1Tests = [
         single_node_list_of_user,
         single_node_user_deletion_forces_connection_closure,
-        single_node_clear_permissions_forces_connection_closure
+        single_node_clear_permissions_forces_connection_closure,
+        single_node_changed_permissions_force_connection_closure,
+        single_node_imported_permissions_force_connection_closure
     ],
     ClusterSize2Tests = [
         cluster_user_deletion_forces_connection_closure,
-        cluster_clear_permissions_forces_connection_closure
+        cluster_clear_permissions_forces_connection_closure,
+        cluster_changed_permissions_force_connection_closure
     ],
     [
      {tests, [], [
@@ -211,12 +214,54 @@ cluster_user_deletion_forces_connection_closure(Config) ->
     ?awaitMatch(0, count_connections_in(Config, Username1), ?AWAIT_TIMEOUT).
 
 single_node_clear_permissions_forces_connection_closure(Config) ->
-    clear_permissions_forces_connection_closure(Config, ?FUNCTION_NAME, 0).
+    permission_change_forces_connection_closure(
+      Config, ?FUNCTION_NAME, 0, fun clear_permissions/4).
 
 cluster_clear_permissions_forces_connection_closure(Config) ->
-    clear_permissions_forces_connection_closure(Config, ?FUNCTION_NAME, 1).
+    permission_change_forces_connection_closure(
+      Config, ?FUNCTION_NAME, 1, fun clear_permissions/4).
 
-clear_permissions_forces_connection_closure(Config, Testcase, Node) ->
+single_node_changed_permissions_force_connection_closure(Config) ->
+    permission_change_forces_connection_closure(
+      Config, ?FUNCTION_NAME, 0, fun change_permissions/4).
+
+cluster_changed_permissions_force_connection_closure(Config) ->
+    case rabbit_ct_helpers:is_mixed_versions() of
+        false ->
+            permission_change_forces_connection_closure(
+              Config, ?FUNCTION_NAME, 1, fun change_permissions/4);
+        true ->
+            {skip, "Should not run in mixed version environments"}
+    end.
+
+single_node_imported_permissions_force_connection_closure(Config) ->
+    permission_change_forces_connection_closure(
+      Config, ?FUNCTION_NAME, 0, fun import_permissions/4).
+
+clear_permissions(Config, _Username1, Username2, Vhost1) ->
+    ok = rabbit_ct_broker_helpers:clear_permissions(Config, 0, Username2, Vhost1).
+
+change_permissions(Config, Username1, Username2, Vhost1) ->
+    Set = fun(U, Perm) ->
+                  ok = rabbit_ct_broker_helpers:rpc(
+                         Config, 0, rabbit_auth_backend_internal,
+                         set_permissions_with_a_narrowing_check,
+                         [U, Vhost1, Perm, Perm, Perm, <<"acting-user">>])
+          end,
+    Set(Username1, <<".*">>),
+    Set(Username2, <<"^amq\\.">>).
+
+import_permissions(Config, Username1, Username2, Vhost1) ->
+    Permission = fun(U, Perm) ->
+                         #{<<"user">> => U, <<"vhost">> => Vhost1, <<"configure">> => Perm,
+                           <<"write">> => Perm, <<"read">> => Perm}
+                 end,
+    ok = rabbit_ct_broker_helpers:rpc(
+           Config, 0, rabbit_definitions, import_parsed,
+           [#{<<"permissions">> => [Permission(Username1, <<".*">>),
+                                    Permission(Username2, <<"^amq\\.">>)]}]).
+
+permission_change_forces_connection_closure(Config, Testcase, Node, ChangeFun) ->
     Username1 = list_to_binary(atom_to_list(Testcase) ++ "-1"),
     Username2 = list_to_binary(atom_to_list(Testcase) ++ "-2"),
     Vhost1 = proplists:get_value(rmq_vhost, Config),
@@ -234,7 +279,7 @@ clear_permissions_forces_connection_closure(Config, Testcase, Node) ->
     ?awaitMatch(1, count_connections_in(Config, Username2, Vhost1), ?AWAIT_TIMEOUT),
     ?awaitMatch(1, count_connections_in(Config, Username2, Vhost2), ?AWAIT_TIMEOUT),
 
-    ok = rabbit_ct_broker_helpers:clear_permissions(Config, 0, Username2, Vhost1),
+    ChangeFun(Config, Username1, Username2, Vhost1),
     ?awaitMatch(0, count_connections_in(Config, Username2, Vhost1), ?AWAIT_TIMEOUT),
     ?assertEqual(1, count_connections_in(Config, Username1, Vhost1)),
     ?assertEqual(1, count_connections_in(Config, Username2, Vhost2)),
