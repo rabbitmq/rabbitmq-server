@@ -148,6 +148,8 @@ end}.
     [{datatype, bytesize}]}.
 {mapping, "web_stomp.cowboy_opts.max_connection_buffer_size", "rabbitmq_web_stomp.cowboy_opts.max_connection_buffer_size",
     [{datatype, bytesize}]}.
+{mapping, "web_stomp.cowboy_opts.enable_connect_protocol", "rabbitmq_web_stomp.cowboy_opts.enable_connect_protocol",
+    [{datatype, boolean}]}.
 {mapping, "web_stomp.stream_buffer_full_timeout", "rabbitmq_web_stomp.stream_buffer_full_timeout",
     [{datatype, {integer, non_negative}}]}.
 

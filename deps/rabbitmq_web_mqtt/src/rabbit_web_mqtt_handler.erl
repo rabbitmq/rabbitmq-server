@@ -188,12 +188,9 @@ websocket_handle({ping, _}, State) ->
     count_ping(State);
 websocket_handle(ping, State) ->
     count_ping(State);
-%% Silently ignore ping and pong frames as Cowboy will automatically reply to ping frames.
-websocket_handle({Ping, _}, State)
-  when Ping =:= ping orelse Ping =:= pong ->
+websocket_handle({pong, _}, State) ->
     {[], State, hibernate};
-websocket_handle(Ping, State)
-  when Ping =:= ping orelse Ping =:= pong ->
+websocket_handle(pong, State) ->
     {[], State, hibernate};
 %% Log and close connection when receiving any other unexpected frames.
 websocket_handle(Frame, State) ->
