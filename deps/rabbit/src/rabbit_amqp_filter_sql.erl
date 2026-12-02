@@ -333,8 +333,8 @@ tokenize(String, SQL) ->
         {ok, Tokens, _EndLocation} ->
             {ok, Tokens};
         {error, {_Line, _Mod, ErrDescriptor}, _Location} ->
-            ?LOG_WARNING("failed to scan SQL expression '~ts': ~tp",
-                         [SQL, ErrDescriptor]),
+            ?LOG_WARNING("failed to scan SQL expression '~ts': ~tP",
+                         [SQL, ErrDescriptor, ?FORMAT_DEPTH_LIMIT]),
             error
     end.
 
@@ -366,8 +366,8 @@ transform_ast(Ast0, SQL) ->
             {ok, Ast}
     catch {invalid_pattern, Reason} ->
               ?LOG_WARNING(
-                 "failed to parse LIKE pattern for SQL expression ~tp: ~tp",
-                 [SQL, Reason]),
+                 "failed to parse LIKE pattern for SQL expression ~tP: ~tP",
+                 [SQL, ?FORMAT_DEPTH_LIMIT, Reason, ?FORMAT_DEPTH_LIMIT]),
               error
     end.
 

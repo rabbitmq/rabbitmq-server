@@ -154,26 +154,16 @@ format_msg1({Format, Args}, _, _) ->
     {Format1, Args1} = limit_depth(Format, Args),
     io_lib:format(Format1, Args1, [{chars_limit, ?FORMAT_CHARS_LIMIT}]).
 
-%% `chars_limit` does not account for indentation added by `~p`, so
-%% `~p` and `~w` are rewritten to their depth-limited forms.
+%% `chars_limit` ignores `~p` indentation, so `~p` and `~w` get depth limits.
 limit_depth(Format, Args) ->
-    try
-        Specs = io_lib:scan_format(Format, Args),
-        {Specs1, Changed} = lists:mapfoldl(fun limit_spec/2, false, Specs),
-        case Changed of
-            true  -> io_lib:unscan_format(Specs1);
-            false -> {Format, Args}
-        end
-    catch
-        _:_ ->
-            {Format, Args}
-    end.
+    Specs = lists:map(fun limit_spec/1, io_lib:scan_format(Format, Args)),
+    io_lib:unscan_format(Specs).
 
-limit_spec(#{control_char := C, args := [Term]} = Spec, _)
+limit_spec(#{control_char := C, args := [Term]} = Spec)
   when C =:= $p; C =:= $w ->
-    {Spec#{control_char := C - 32, args := [Term, ?FORMAT_DEPTH_LIMIT]}, true};
-limit_spec(Spec, Changed) ->
-    {Spec, Changed}.
+    Spec#{control_char := C - 32, args := [Term, ?FORMAT_DEPTH_LIMIT]};
+limit_spec(Spec) ->
+    Spec.
 
 format_report(
   #{label := {application_controller, _}} = Report, Meta, Config) ->
