@@ -32,7 +32,7 @@ get_access_token(OAuthProvider, Request) ->
     HTTPOptions = get_ssl_options_if_any(OAuthProvider) ++
         get_timeout_of_default(Request#access_token_request.timeout),
     Options = [],
-    Response = httpc:request(post, {URL, Header, Type, Body}, HTTPOptions, Options),
+    Response = rabbit_httpc:request(post, {URL, Header, Type, Body}, HTTPOptions, Options),
     parse_access_token_response(Response).
 
 -spec refresh_access_token(oauth_provider(), refresh_token_request()) ->
@@ -46,7 +46,7 @@ refresh_access_token(OAuthProvider, Request) ->
     HTTPOptions = get_ssl_options_if_any(OAuthProvider) ++
         get_timeout_of_default(Request#refresh_token_request.timeout),
     Options = [],
-    Response = httpc:request(post, {URL, Header, Type, Body}, HTTPOptions, Options),
+    Response = rabbit_httpc:request(post, {URL, Header, Type, Body}, HTTPOptions, Options),
     parse_access_token_response(Response).
 
 append_paths(Path1, Path2) ->
@@ -100,8 +100,24 @@ get_openid_configuration(DiscoverEndpoint, TLSOptions) ->
     ?LOG_DEBUG("get_openid_configuration from ~p (~p)", [DiscoverEndpoint,
         format_ssl_options(TLSOptions)]),
     Options = [],
+<<<<<<< HEAD
     Response = httpc:request(get, {DiscoverEndpoint, []}, TLSOptions, Options),
     parse_openid_configuration_response(Response).
+=======
+    Response = rabbit_httpc:request(get, {DiscoverEndpoint, []}, TLSOptions, Options),
+    case parse_openid_configuration_response(Response) of
+        {ok, OpenIdConfig} ->
+            case validate_openid_configuration(OpenIdConfig, DiscoveryOpts, DiscoverEndpoint) of
+                {ok, _} = Ok ->
+                    Ok;
+                {error, Reason} = Error ->
+                    log_openid_configuration_error(Reason),
+                    Error
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+>>>>>>> 2337be8 (Introduce `rabbit_httpc` for HTTP clients that follow redirects)
 
 -spec merge_openid_configuration(openid_configuration(), oauth_provider()) ->
     oauth_provider().
