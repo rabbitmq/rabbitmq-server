@@ -27,7 +27,8 @@ groups() ->
         single_node_list_of_user,
         single_node_user_deletion_forces_connection_closure,
         single_node_clear_permissions_forces_connection_closure,
-        single_node_changed_permissions_force_connection_closure
+        single_node_changed_permissions_force_connection_closure,
+        single_node_imported_permissions_force_connection_closure
     ],
     ClusterSize2Tests = [
         cluster_user_deletion_forces_connection_closure,
@@ -228,6 +229,10 @@ cluster_changed_permissions_force_connection_closure(Config) ->
     permission_change_forces_connection_closure(
       Config, ?FUNCTION_NAME, 1, fun change_permissions/4).
 
+single_node_imported_permissions_force_connection_closure(Config) ->
+    permission_change_forces_connection_closure(
+      Config, ?FUNCTION_NAME, 0, fun import_permissions/4).
+
 clear_permissions(Config, _Username1, Username2, Vhost1) ->
     ok = rabbit_ct_broker_helpers:clear_permissions(Config, 0, Username2, Vhost1).
 
@@ -240,6 +245,16 @@ change_permissions(Config, Username1, Username2, Vhost1) ->
           end,
     Set(Username1, <<".*">>),
     Set(Username2, <<"^amq\\.">>).
+
+import_permissions(Config, Username1, Username2, Vhost1) ->
+    Permission = fun(U, Perm) ->
+                         #{<<"user">> => U, <<"vhost">> => Vhost1, <<"configure">> => Perm,
+                           <<"write">> => Perm, <<"read">> => Perm}
+                 end,
+    ok = rabbit_ct_broker_helpers:rpc(
+           Config, 0, rabbit_definitions, import_parsed,
+           [#{<<"permissions">> => [Permission(Username1, <<".*">>),
+                                    Permission(Username2, <<"^amq\\.">>)]}]).
 
 permission_change_forces_connection_closure(Config, Testcase, Node, ChangeFun) ->
     Username1 = list_to_binary(atom_to_list(Testcase) ++ "-1"),

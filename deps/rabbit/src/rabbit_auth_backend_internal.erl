@@ -580,11 +580,13 @@ set_permissions(Username, VirtualHost, ConfigurePerm, WritePerm, ReadPerm, Actin
 
 set_permissions_with_a_narrowing_check(Username, VirtualHost, ConfigurePerm, WritePerm,
                                        ReadPerm, ActingUser) ->
-    close_connections_on_change(
-      Username, VirtualHost,
-      fun() -> rabbit_db_user:get_user_permissions(Username, VirtualHost) end,
-      fun() -> set_permissions(Username, VirtualHost, ConfigurePerm, WritePerm, ReadPerm,
-                               ActingUser) end).
+    GetFun = fun() -> rabbit_db_user:get_user_permissions(Username, VirtualHost) end,
+    SetFun = fun() -> set_permissions(Username, VirtualHost, ConfigurePerm, WritePerm, ReadPerm,
+                                      ActingUser) end,
+    case GetFun() of
+        undefined -> SetFun();
+        _ -> close_connections_on_change(Username, VirtualHost, GetFun, SetFun)
+    end.
 
 -spec clear_permissions
         (rabbit_types:username(), rabbit_types:vhost(), rabbit_types:username()) -> 'ok'.
@@ -726,7 +728,7 @@ set_topic_permissions(Username, VirtualHost, Exchange, WritePerm, ReadPerm, Acti
     end .
 
 -spec set_topic_permissions_with_a_narrowing_check
-        (rabbit_types:username(), rabbit_types:vhost(), rabbit_types:exchange_name(),
+        (rabbit_types:username(), rabbit_types:vhost(), binary(),
          regexp(), regexp(), rabbit_types:username()) ->
             'ok'.
 
