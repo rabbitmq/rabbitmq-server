@@ -113,7 +113,7 @@ init_per_suite(Config) ->
             {redirected_openid_configuration, build_http_mock_behaviour(
                 build_http_get_request("/moved" ++ ?DEFAULT_OPENID_CONFIGURATION_PATH),
                 build_http_200_json_response(
-                    build_http_get_openid_configuration_payload("")))} ]},
+                    build_http_get_openid_configuration_payload()))} ]},
         {denies_openid_configuration_redirect_to_http, [
             {get_openid_configuration, redirect_expectation(<<"GET">>,
                 list_to_binary(?DEFAULT_OPENID_CONFIGURATION_PATH), 302,
@@ -537,7 +537,7 @@ get_openid_configuration_through_https_redirect(Config) ->
     OAuthProvider = ?config(oauth_provider, Config),
     {ok, ActualOpenId} = oauth2_client:get_openid_configuration(
         build_openid_discovery_endpoint(build_issuer("https")),
-        [{ssl, OAuthProvider#oauth_provider.ssl_options}], []),
+        [{ssl, OAuthProvider#oauth_provider.ssl_options}]),
     assertOpenIdConfiguration(
         map_oauth_provider_to_openid_configuration(OAuthProvider), ActualOpenId).
 
@@ -546,7 +546,7 @@ denies_openid_configuration_redirect_to_http(Config) ->
     ?assertMatch({error, {redirect_to_insecure_uri, "http:" ++ _}},
         oauth2_client:get_openid_configuration(
             build_openid_discovery_endpoint(build_issuer("https")),
-            [{ssl, OAuthProvider#oauth_provider.ssl_options}], [])).
+            [{ssl, OAuthProvider#oauth_provider.ssl_options}])).
 
 connection_error(Config) ->
     #{request := #{parameters := Parameters}} = lookup_expectation(token_endpoint, Config),

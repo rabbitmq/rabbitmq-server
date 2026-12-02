@@ -100,24 +100,8 @@ get_openid_configuration(DiscoverEndpoint, TLSOptions) ->
     ?LOG_DEBUG("get_openid_configuration from ~p (~p)", [DiscoverEndpoint,
         format_ssl_options(TLSOptions)]),
     Options = [],
-<<<<<<< HEAD
-    Response = httpc:request(get, {DiscoverEndpoint, []}, TLSOptions, Options),
-    parse_openid_configuration_response(Response).
-=======
     Response = rabbit_httpc:request(get, {DiscoverEndpoint, []}, TLSOptions, Options),
-    case parse_openid_configuration_response(Response) of
-        {ok, OpenIdConfig} ->
-            case validate_openid_configuration(OpenIdConfig, DiscoveryOpts, DiscoverEndpoint) of
-                {ok, _} = Ok ->
-                    Ok;
-                {error, Reason} = Error ->
-                    log_openid_configuration_error(Reason),
-                    Error
-            end;
-        {error, _} = Error ->
-            Error
-    end.
->>>>>>> 2337be8 (Introduce `rabbit_httpc` for HTTP clients that follow redirects)
+    parse_openid_configuration_response(Response).
 
 -spec merge_openid_configuration(openid_configuration(), oauth_provider()) ->
     oauth_provider().
