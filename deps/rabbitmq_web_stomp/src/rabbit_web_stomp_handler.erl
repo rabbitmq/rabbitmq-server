@@ -156,7 +156,9 @@ websocket_init(State) ->
     LoginTimeout = application:get_env(rabbitmq_stomp, login_timeout, 10_000),
     erlang:send_after(LoginTimeout, self(), login_timeout),
     Alarms = rabbit_alarm:register(self(), {?MODULE, conserve_resources, []}),
-    {ok, rabbit_event:init_stats_timer(control_throttle(
+    %% A non-`normal` exit reason makes `cowboy_stream_h` reset the HTTP/2 stream,
+    %% which discards replies the client has not read yet.
+    {[{shutdown_reason, unauthenticated}], rabbit_event:init_stats_timer(control_throttle(
            State#state{proc_state     = ProcessorState,
                        parser_config  = ParserConfig,
                        blocked_by     = sets:from_list(Alarms, [{version, 2}]),
@@ -375,7 +377,7 @@ websocket_info(emit_stats, State) ->
     {ok, emit_stats(State)};
 
 websocket_info(increase_max_frame_size, State) ->
-    {[{set_options, #{max_frame_size => authenticated_frame_size() + 4096}}], State};
+    {[{set_options, #{max_frame_size => authenticated_frame_size() + 4096}}, {shutdown_reason, normal}], State};
 
 websocket_info(login_timeout, State = #state{proc_state = ProcState}) ->
     case rabbit_stomp_processor:info(user, ProcState) of
