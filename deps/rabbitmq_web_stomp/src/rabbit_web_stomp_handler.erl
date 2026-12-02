@@ -40,8 +40,8 @@
     proc_state,
     state,
     blocked_by = sets:new([{version, 2}]) :: sets:set(rabbit_alarm:resource_alarm_source()),
-    send_buffer_full = false :: boolean(),
     replies_before_login = 0 :: non_neg_integer(),
+    pings = {undefined, 0} :: {integer() | undefined, non_neg_integer()},
     socket,
     peername,
     auth_hd,
@@ -54,6 +54,7 @@
 
 -define(APP, rabbitmq_web_stomp).
 -define(MAX_REPLIES_BEFORE_LOGIN, 100).
+-define(MAX_PINGS_PER_SECOND, 10).
 
 %% cowboy_sub_protcol
 upgrade(Req, Env, Handler, HandlerState) ->
@@ -240,9 +241,9 @@ websocket_handle({text, Data}, State) ->
 websocket_handle({binary, Data}, State) ->
     handle_data(Data, State);
 websocket_handle(ping, State) ->
-    reply_before_login(State);
+    count_ping(State);
 websocket_handle({ping, _}, State) ->
-    reply_before_login(State);
+    count_ping(State);
 websocket_handle(_Frame, State) ->
     {ok, State}.
 
@@ -261,13 +262,9 @@ websocket_info({conserve_resources, Source, Conserve},
                         sets:del_element(Source, BlockedBy0)
                 end,
     handle_credits(State#state{blocked_by = BlockedBy});
-websocket_info({send_buffer_full, Full}, State = #state{state = CS, heartbeat = Heartbeat}) ->
-    case Full of
-        true -> rabbit_heartbeat:pause_monitor(Heartbeat);
-        false when CS =/= blocked -> rabbit_heartbeat:resume_monitor(Heartbeat);
-        false -> ok
-    end,
-    handle_credits(State#state{send_buffer_full = Full});
+%% A non-`normal` exit reason makes `cowboy_stream_h` reset the HTTP/2 stream.
+websocket_info(send_buffer_limit_reached, State) ->
+    {[{shutdown_reason, send_buffer_full}, close], State};
 websocket_info({bump_credit, Msg}, State) ->
     credit_flow:handle_bump_msg(Msg),
     handle_credits(State);
@@ -318,8 +315,7 @@ websocket_info({start_heartbeats, {SendTimeout, ReceiveTimeout}},
                State = #state{socket         = Sock,
                               heartbeat_sup  = SupPid,
                               heartbeat_mode = heartbeat,
-                              state          = ConnState,
-                              send_buffer_full = Full}) ->
+                              state          = ConnState}) ->
     Self = self(),
     SendFun = fun () -> Self ! {send, <<$\n>>}, ok end,
     ReceiveFun = fun() -> Self ! client_timeout end,
@@ -340,9 +336,9 @@ websocket_info({start_heartbeats, {SendTimeout, ReceiveTimeout}},
             rabbit_heartbeat:start(SupPid, Sock, SendTimeout,
                                    SendFun, ReceiveTimeout, ReceiveFun)
     end,
-    case ConnState =:= blocked orelse Full of
-        true -> rabbit_heartbeat:pause_monitor(Heartbeat);
-        false -> ok
+    case ConnState of
+        blocked -> rabbit_heartbeat:pause_monitor(Heartbeat);
+        _ -> ok
     end,
     {ok, State#state{heartbeat = Heartbeat}};
 websocket_info(client_timeout, State) ->
@@ -566,6 +562,16 @@ reply_before_login(State = #state{proc_state = ProcState, replies_before_login =
             {ok, State}
     end.
 
+count_ping(State = #state{pings = {Second, N}}) ->
+    case erlang:monotonic_time(second) of
+        Second when N >= ?MAX_PINGS_PER_SECOND ->
+            stop(State, 1002, "Too many pings");
+        Second ->
+            {ok, State#state{pings = {Second, N + 1}}};
+        Now ->
+            {ok, State#state{pings = {Now, 1}}}
+    end.
+
 stop(State, CloseCode, Error0) ->
     maybe_emit_stats(State),
     Error1 = rabbit_data_coercion:to_binary(Error0),
@@ -574,14 +580,15 @@ stop(State, CloseCode, Error0) ->
 %%----------------------------------------------------------------------------
 
 handle_credits(State0) ->
-    State = #state{state = CS, send_buffer_full = Full} = control_throttle(State0),
-    Active = {active, CS =/= blocked andalso not Full},
-    case {State0#state.state, CS} of
+    State = control_throttle(State0),
+    case {State0#state.state, State#state.state} of
         {blocked, running} ->
             {[{set_options, #{idle_timeout => State#state.idle_timeout}},
-              Active], State};
+              {active, true}], State};
+        {_, running} ->
+            {[{active, true}], State};
         _ ->
-            {[Active], State}
+            {ok, State}
     end.
 
 control_throttle(State = #state{state = CS, blocked_by = BlockedBy}) ->
@@ -596,7 +603,7 @@ control_throttle(State = #state{state = CS, blocked_by = BlockedBy}) ->
 blocking(State) ->
     State#state{state = blocking}.
 
-running(State = #state{state = blocked, heartbeat = Heartbeat, send_buffer_full = false}) ->
+running(State = #state{state = blocked, heartbeat = Heartbeat}) ->
     rabbit_heartbeat:resume_monitor(Heartbeat),
     State#state{state = running};
 running(State) ->

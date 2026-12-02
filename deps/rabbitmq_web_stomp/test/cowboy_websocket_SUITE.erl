@@ -30,9 +30,8 @@ groups() ->
             wss_http2,
             wss_http2_send_buffer_soft_limit,
             wss_http2_send_buffer_hard_limit,
-            pings_before_login,
-            frames_before_login,
-            wss_http2_stopping_stream
+            ping_rate_limit,
+            frames_before_login
       ]},
       %% rabbitmq/rabbitmq-web-stomp#110
       {default_login_enabled, [],
@@ -344,8 +343,8 @@ wss_http2_send_buffer_limit(Config, Limit, Grace) ->
     [ok = rabbit_ct_broker_helpers:rpc(Config, 0, ranch, set_protocol_options,
                                        [Ref, O#{Limit => 1000}])
      || {Ref, O} <- Opts],
-    {ok, 30_000 = Timeout} = rabbit_ct_broker_helpers:rpc(Config, 0, application, get_env, [rabbitmq_web_stomp, send_buffer_full_timeout]),
-    ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env, [rabbitmq_web_stomp, send_buffer_full_timeout, Grace]),
+    {ok, 30_000 = Timeout} = rabbit_ct_broker_helpers:rpc(Config, 0, application, get_env, [rabbitmq_web_stomp, stream_buffer_full_timeout]),
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env, [rabbitmq_web_stomp, stream_buffer_full_timeout, Grace]),
     try
         {ok, ConnPid} = gun:open("localhost", Port, #{
             transport => tls,
@@ -360,12 +359,15 @@ wss_http2_send_buffer_limit(Config, Limit, Grace) ->
             = gun:await(ConnPid, undefined),
         StreamRef = gun:ws_upgrade(ConnPid, "/ws", []),
         {upgrade, [<<"websocket">>], _} = gun:await(ConnPid, StreamRef),
-        gun:ws_send(ConnPid, StreamRef, [{text, stomp:marshal("CONNECT", [{"login","guest"}, {"passcode", "guest"}])} | lists:duplicate(9_000, ping)]),
+        Publish = {text, stomp:marshal("SEND", [{"destination", "/topic/t"}], binary:copy(<<"x">>, 100))},
+        gun:ws_send(ConnPid, StreamRef, [{text, stomp:marshal("CONNECT", [{"login","guest"}, {"passcode", "guest"}])},
+                                         {text, stomp:marshal("SUBSCRIBE", [{"destination", "/topic/t"}, {"id", "1"}])}]),
+        T0 = erlang:monotonic_time(millisecond),
+        {error, {stream_error, {stream_error, internal_error, _}}} = publish_until_reset(ConnPid, StreamRef, Publish, 30),
         case Limit of
-            max_stream_buffer_size -> {error, timeout} = gun:await(ConnPid, StreamRef, 1000);
+            max_stream_buffer_size -> ?assert(erlang:monotonic_time(millisecond) - T0 >= Grace);
             max_connection_buffer_size -> ok
         end,
-        {error, {stream_error, {stream_error, internal_error, _}}} = gun:await(ConnPid, StreamRef, 5000),
         StreamRef2 = gun:ws_upgrade(ConnPid, "/ws", []),
         {upgrade, [<<"websocket">>], _} = gun:await(ConnPid, StreamRef2),
         ConnProcs = [Proc || Ref <- Refs,
@@ -380,22 +382,32 @@ wss_http2_send_buffer_limit(Config, Limit, Grace) ->
          end || Proc <- ConnProcs],
         ok = gun:close(ConnPid)
     after
-        ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env, [rabbitmq_web_stomp, send_buffer_full_timeout, Timeout]),
+        ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env, [rabbitmq_web_stomp, stream_buffer_full_timeout, Timeout]),
         [ok = rabbit_ct_broker_helpers:rpc(Config, 0, ranch, set_protocol_options, [Ref, O]) || {Ref, O} <- Opts]
     end.
 
-pings_before_login(Config) ->
+ping_rate_limit(Config) ->
     Connect = {text, stomp:marshal("CONNECT", [{"login","guest"}, {"passcode", "guest"}])},
     {ConnPid1, StreamRef1} = open_wss_http2(Config),
-    gun:ws_send(ConnPid1, StreamRef1, lists:duplicate(100, ping) ++ [Connect]),
-    {ws, {text, P}} = gun:await(ConnPid1, StreamRef1),
-    {<<"CONNECTED">>, _, <<>>} = stomp:unmarshal(P),
+    gun:ws_send(ConnPid1, StreamRef1, lists:duplicate(10, ping) ++ [Connect]),
+    {ws, {text, P1}} = gun:await(ConnPid1, StreamRef1),
+    {<<"CONNECTED">>, _, <<>>} = stomp:unmarshal(P1),
     ok = gun:close(ConnPid1),
 
     {ConnPid2, StreamRef2} = open_wss_http2(Config),
-    gun:ws_send(ConnPid2, StreamRef2, lists:duplicate(101, ping)),
+    gun:ws_send(ConnPid2, StreamRef2, Connect),
+    {ws, {text, P2}} = gun:await(ConnPid2, StreamRef2),
+    {<<"CONNECTED">>, _, <<>>} = stomp:unmarshal(P2),
+    gun:ws_send(ConnPid2, StreamRef2, lists:duplicate(30, ping)),
     {ws, {close, 1002, _}} = gun:await(ConnPid2, StreamRef2),
     ok = gun:close(ConnPid2).
+
+publish_until_reset(ConnPid, StreamRef, Publish, N) when N > 0 ->
+    gun:ws_send(ConnPid, StreamRef, lists:duplicate(20, Publish)),
+    case gun:await(ConnPid, StreamRef, 1000) of
+        {error, timeout} -> publish_until_reset(ConnPid, StreamRef, Publish, N - 1);
+        Other -> Other
+    end.
 
 frames_before_login(Config) ->
     {ConnPid, StreamRef} = open_wss_http2(Config),
@@ -429,29 +441,3 @@ open_wss_http2(Config) ->
     StreamRef = gun:ws_upgrade(ConnPid, "/ws", []),
     {upgrade, [<<"websocket">>], _} = gun:await(ConnPid, StreamRef),
     {ConnPid, StreamRef}.
-
-wss_http2_stopping_stream(Config) ->
-    {ok, _} = application:ensure_all_started(gun),
-    {ok, Timeout} = rabbit_ct_broker_helpers:rpc(Config, 0, application, get_env, [rabbitmq_web_stomp, send_buffer_full_timeout]),
-    ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env, [rabbitmq_web_stomp, send_buffer_full_timeout, 1000]),
-    try
-        Port = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_web_stomp_tls),
-        {ok, ConnPid} = gun:open("localhost", Port, #{
-            transport => tls,
-            tls_opts => [{verify, verify_none}],
-            protocols => [http2],
-            http2_opts => #{notify_settings_changed => true,
-                            initial_stream_window_size => 0},
-            ws_opts => #{protocols => [{<<"v12.stomp">>, gun_ws_h}]}
-        }),
-        {ok, http2} = gun:await_up(ConnPid),
-        {notify, settings_changed, #{enable_connect_protocol := true}}
-            = gun:await(ConnPid, undefined),
-        StreamRef = gun:ws_upgrade(ConnPid, "/ws", []),
-        {upgrade, [<<"websocket">>], _} = gun:await(ConnPid, StreamRef),
-        gun:ws_send(ConnPid, StreamRef, lists:duplicate(200, ping)),
-        {error, {stream_error, {stream_error, internal_error, _}}} = gun:await(ConnPid, StreamRef, 5000),
-        ok = gun:close(ConnPid)
-    after
-        ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env, [rabbitmq_web_stomp, send_buffer_full_timeout, Timeout])
-    end.

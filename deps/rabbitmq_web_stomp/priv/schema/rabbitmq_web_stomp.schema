@@ -148,7 +148,7 @@ end}.
     [{datatype, bytesize}]}.
 {mapping, "web_stomp.cowboy_opts.max_connection_buffer_size", "rabbitmq_web_stomp.cowboy_opts.max_connection_buffer_size",
     [{datatype, bytesize}]}.
-{mapping, "web_stomp.send_buffer_full_timeout", "rabbitmq_web_stomp.send_buffer_full_timeout",
+{mapping, "web_stomp.stream_buffer_full_timeout", "rabbitmq_web_stomp.stream_buffer_full_timeout",
     [{datatype, {integer, non_negative}}]}.
 
 %% backwards compatibility

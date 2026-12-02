@@ -280,9 +280,9 @@
   [{rabbitmq_web_stomp,[{cowboy_opts,[{max_connection_buffer_size, 2000000}]}]}],
   [rabbitmq_web_stomp]},
 
- {send_buffer_full_timeout,
-  "web_stomp.send_buffer_full_timeout = 10000",
-  [{rabbitmq_web_stomp,[{send_buffer_full_timeout, 10000}]}],
+ {stream_buffer_full_timeout,
+  "web_stomp.stream_buffer_full_timeout = 10000",
+  [{rabbitmq_web_stomp,[{stream_buffer_full_timeout, 10000}]}],
   [rabbitmq_web_stomp]},
 
  {cowboy_timeout,

@@ -16,8 +16,8 @@
 
 
 -record(state, {next,
-                relay :: pid() | {resetting, pid()} | exited | undefined,
-                timer :: {reference(), reference()} | undefined}).
+                relay :: pid() | undefined,
+                timer :: reference() | undefined}).
 
 init(StreamID, Req, Opts) ->
     {Commands, Next} = cowboy_stream:init(StreamID, Req, Opts),
@@ -30,29 +30,23 @@ data(StreamID, IsFin, Data, State = #state{next = Next0}) ->
 info(StreamID, {switch_protocol, Headers, _, InitialState}, State) ->
     do_info(StreamID, {switch_protocol, inject_response_headers(Headers), rabbit_web_mqtt_handler, InitialState},
             State#state{relay = relay_pid(InitialState)});
-info(StreamID, {alarm, stream_buffer_full, on},
-     State = #state{relay = Pid, timer = undefined}) when is_pid(Pid) ->
-    Pid ! {send_buffer_full, true},
-    {[], start_timer(StreamID, State)};
-info(_StreamID, {alarm, stream_buffer_full, off},
-     State = #state{relay = Pid, timer = {_, _}}) when is_pid(Pid) ->
-    Pid ! {send_buffer_full, false},
-    {[], cancel_timer(State)};
-info(_StreamID, {alarm, connection_buffer_full, on}, State = #state{relay = Relay})
-  when is_pid(Relay); Relay =:= exited ->
-    reset(State);
-info(_StreamID, {alarm, _, _}, State = #state{relay = Relay}) when Relay =/= undefined ->
+info(_StreamID, {alarm, stream_buffer_full, on}, State = #state{relay = Pid, timer = undefined}) when is_pid(Pid) ->
+    Timeout = application:get_env(rabbitmq_web_mqtt, stream_buffer_full_timeout, 30_000),
+    {[], State#state{timer = erlang:send_after(Timeout, Pid, send_buffer_limit_reached)}};
+info(_StreamID, {alarm, stream_buffer_full, off}, State = #state{timer = TRef}) when is_reference(TRef) ->
+    _ = erlang:cancel_timer(TRef),
+    {[], State#state{timer = undefined}};
+info(_StreamID, {alarm, connection_buffer_full, on}, State = #state{relay = Pid}) when is_pid(Pid) ->
+    Pid ! send_buffer_limit_reached,
     {[], State};
-info(_StreamID, {send_buffer_full_timeout, Ref}, State = #state{timer = {_, Ref}}) ->
-    reset(State#state{timer = undefined});
-info(_StreamID, {send_buffer_full_timeout, _}, State) ->
-    {[], State};
-info(_StreamID, {'EXIT', Pid, _}, State = #state{relay = {resetting, Pid}}) ->
+info(_StreamID, {alarm, connection_buffer_full, on}, State) ->
     {[reset_command()], State};
-info(StreamID, Info = {'EXIT', Pid, _}, State = #state{relay = Pid, timer = undefined}) ->
-    do_info(StreamID, Info, start_timer(StreamID, State#state{relay = exited}));
+%% Erlang delivers the relay's messages before its exit signal, so the stream can be reset.
+info(_StreamID, {'EXIT', Pid, _}, State = #state{relay = Pid, timer = TRef}) when is_reference(TRef) ->
+    _ = erlang:cancel_timer(TRef),
+    {[reset_command()], State#state{relay = undefined, timer = undefined}};
 info(StreamID, Info = {'EXIT', Pid, _}, State = #state{relay = Pid}) ->
-    do_info(StreamID, Info, State#state{relay = exited});
+    do_info(StreamID, Info, State#state{relay = undefined});
 info(StreamID, Info, State) ->
     do_info(StreamID, Info, State).
 
@@ -60,34 +54,14 @@ do_info(StreamID, Info, State = #state{next = Next0}) ->
     {Commands, Next} = cowboy_stream:info(StreamID, Info, Next0),
     {Commands, State#state{next = Next}}.
 
-terminate(StreamID, Reason, State) ->
-    #state{next = Next} = cancel_timer(State),
+terminate(StreamID, Reason, #state{next = Next}) ->
     cowboy_stream:terminate(StreamID, Reason, Next).
 
 early_error(StreamID, Reason, PartialReq, Resp, Opts) ->
     cowboy_stream:early_error(StreamID, Reason, PartialReq, Resp, Opts).
 
-%% Wait for the relay process to exit to avoid a `cowboy_http2` exception.
-reset(State = #state{relay = Pid}) when is_pid(Pid) ->
-    exit(Pid, shutdown),
-    {[], cancel_timer(State#state{relay = {resetting, Pid}})};
-reset(State = #state{relay = exited}) ->
-    {[reset_command()], cancel_timer(State)}.
-
 reset_command() ->
     {internal_error, buffer_full, 'Send buffer size limit reached.'}.
-
-start_timer(StreamID, State) ->
-    Timeout = application:get_env(rabbitmq_web_mqtt, send_buffer_full_timeout, 30_000),
-    Ref = make_ref(),
-    TRef = erlang:send_after(Timeout, self(), {{self(), StreamID}, {send_buffer_full_timeout, Ref}}),
-    State#state{timer = {TRef, Ref}}.
-
-cancel_timer(State = #state{timer = undefined}) ->
-    State;
-cancel_timer(State = #state{timer = {TRef, _}}) ->
-    _ = erlang:cancel_timer(TRef),
-    State#state{timer = undefined}.
 
 relay_pid(#{data_delivery := relay, data_delivery_pid := Pid}) -> Pid;
 relay_pid(_) -> undefined.
