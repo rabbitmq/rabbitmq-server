@@ -19,7 +19,9 @@
          change_password/3, clear_password/2,
          hash_password/2, change_password_hash/2, change_password_hash/3,
          set_tags/3, set_permissions/6, clear_permissions/3, set_permissions_globally/5,
+         set_permissions_with_a_narrowing_check/6,
          set_topic_permissions/6, clear_topic_permissions/3, clear_topic_permissions/4,
+         set_topic_permissions_with_a_narrowing_check/6,
          clear_all_permissions_for_vhost/2,
          add_user_sans_validation/3, put_user/2, put_user/3,
          update_user/5,
@@ -571,6 +573,19 @@ set_permissions(Username, VirtualHost, ConfigurePerm, WritePerm, ReadPerm, Actin
             erlang:raise(Class, Error, Stacktrace)
     end.
 
+-spec set_permissions_with_a_narrowing_check
+        (rabbit_types:username(), rabbit_types:vhost(), regexp(), regexp(),
+         regexp(), rabbit_types:username()) ->
+            'ok'.
+
+set_permissions_with_a_narrowing_check(Username, VirtualHost, ConfigurePerm, WritePerm,
+                                       ReadPerm, ActingUser) ->
+    close_connections_on_change(
+      Username, VirtualHost,
+      fun() -> rabbit_db_user:get_user_permissions(Username, VirtualHost) end,
+      fun() -> set_permissions(Username, VirtualHost, ConfigurePerm, WritePerm, ReadPerm,
+                               ActingUser) end).
+
 -spec clear_permissions
         (rabbit_types:username(), rabbit_types:vhost(), rabbit_types:username()) -> 'ok'.
 
@@ -708,6 +723,32 @@ set_topic_permissions(Username, VirtualHost, Exchange, WritePerm, ReadPerm, Acti
                                [Exchange, Username, VirtualHost, Error]),
             erlang:raise(Class, Error, Stacktrace)
     end .
+
+set_topic_permissions_with_a_narrowing_check(Username, VirtualHost, Exchange, WritePerm,
+                                             ReadPerm, ActingUser) ->
+    close_connections_on_change(
+      Username, VirtualHost,
+      fun() -> rabbit_db_user:get_topic_permissions(Username, VirtualHost, Exchange) end,
+      fun() -> set_topic_permissions(Username, VirtualHost, Exchange, WritePerm, ReadPerm,
+                                     ActingUser) end).
+
+close_connections_on_change(Username, VirtualHost, GetFun, SetFun) ->
+    Previous = GetFun(),
+    Ret = SetFun(),
+    case GetFun() of
+        Previous -> ok;
+        _ -> close_connections_after_permission_change(Username, VirtualHost)
+    end,
+    Ret.
+
+close_connections_after_permission_change(Username, VirtualHost) ->
+    ?LOG_INFO("Closing all connections for user '~ts' in virtual host '~ts' because "
+              "the user's permissions in that virtual host were changed",
+              [Username, VirtualHost]),
+    rabbit_connection_tracking:close_connections_of_user_in_vhost(
+      Username, VirtualHost,
+      rabbit_misc:format("permissions of user '~ts' in vhost '~ts' were changed",
+                         [Username, VirtualHost])).
 
 clear_topic_permissions(Username, VirtualHost, ActingUser) ->
     ?LOG_DEBUG("Asked to clear topic permissions for user '~ts' in virtual host '~ts'",
