@@ -31,6 +31,7 @@ groups() ->
             wss_http2_send_buffer_soft_limit,
             wss_http2_send_buffer_hard_limit,
             wss_http2_backlog,
+            wss_http2_closed_before_login,
             ping_rate_limit,
             frames_before_login
       ]},
@@ -406,6 +407,12 @@ wss_http2_backlog(Config) ->
     [{ws, {text, <<"MESSAGE", _/binary>>}} = gun:await(ConnPid2, StreamRef2, 10_000) || _ <- lists:seq(1, 800)],
     ok = gun:close(ConnPid2).
 
+wss_http2_closed_before_login(Config) ->
+    {ConnPid, StreamRef} = open_wss_http2(Config, #{initial_stream_window_size => 0}),
+    gun:ws_send(ConnPid, StreamRef, lists:duplicate(5, {ping, <<0:1000>>}) ++ [close]),
+    {error, {stream_error, {stream_error, internal_error, _}}} = gun:await(ConnPid, StreamRef, 5000),
+    ok = gun:close(ConnPid).
+
 ping_rate_limit(Config) ->
     Connect = {text, stomp:marshal("CONNECT", [{"login","guest"}, {"passcode", "guest"}])},
     {ConnPid1, StreamRef1} = open_wss_http2(Config),
@@ -446,13 +453,16 @@ count_errors_until_close(ConnPid, StreamRef, N) ->
     end.
 
 open_wss_http2(Config) ->
+    open_wss_http2(Config, #{}).
+
+open_wss_http2(Config, Http2Opts) ->
     {ok, _} = application:ensure_all_started(gun),
     Port = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_web_stomp_tls),
     {ok, ConnPid} = gun:open("localhost", Port, #{
         transport => tls,
         tls_opts => [{verify, verify_none}],
         protocols => [http2],
-        http2_opts => #{notify_settings_changed => true},
+        http2_opts => Http2Opts#{notify_settings_changed => true},
         ws_opts => #{protocols => [{<<"v12.stomp">>, gun_ws_h}]}
     }),
     {ok, http2} = gun:await_up(ConnPid),

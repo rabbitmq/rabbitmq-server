@@ -165,7 +165,9 @@ websocket_init(State0 = #state{socket = Sock}) ->
             State = State0#state{conn_name = ConnName,
                                  blocked_by = sets:from_list(Alarms, [{version, 2}])},
             process_flag(trap_exit, true),
-            {[], State, hibernate};
+            %% A non-`normal` exit reason makes `cowboy_stream_h` reset the HTTP/2 stream,
+            %% which discards replies the client has not read yet.
+            {[{shutdown_reason, unauthenticated}], State, hibernate};
         {error, Reason} ->
             {[{shutdown_reason, Reason}], State0}
     end.
@@ -328,7 +330,7 @@ websocket_info(login_timeout, State) ->
 websocket_info(increase_max_frame_size, State) ->
     MaxFrameSize = persistent_term:get(
         ?PERSISTENT_TERM_MAX_PACKET_SIZE_AUTHENTICATED) + 4096,
-    {[{set_options, #{max_frame_size => MaxFrameSize}}], State, hibernate};
+    {[{set_options, #{max_frame_size => MaxFrameSize}}, {shutdown_reason, normal}], State, hibernate};
 websocket_info(Msg, State) ->
     ?LOG_WARNING("Web MQTT: unexpected message ~tp", [Msg]),
     {[], State, hibernate}.

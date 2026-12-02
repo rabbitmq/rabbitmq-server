@@ -28,6 +28,7 @@ groups() ->
        ,wss_http2_send_buffer_soft_limit
        ,wss_http2_send_buffer_hard_limit
        ,wss_http2_backlog
+       ,wss_http2_closed_before_login
        ,stream_handler_send_buffer_full
        ,ping_rate_limit
       ]}
@@ -276,6 +277,12 @@ stream_handler_send_buffer_full(_Config) ->
         ok = application:unset_env(rabbitmq_web_mqtt, stream_buffer_full_timeout)
     end.
 
+wss_http2_closed_before_login(Config) ->
+    {ConnPid, StreamRef} = open_wss_http2(Config, #{initial_stream_window_size => 0}),
+    gun:ws_send(ConnPid, StreamRef, lists:duplicate(5, {ping, <<0:1000>>}) ++ [close]),
+    {error, {stream_error, {stream_error, internal_error, _}}} = gun:await(ConnPid, StreamRef, 5000),
+    ok = gun:close(ConnPid).
+
 ping_rate_limit(Config) ->
     Connect = {binary, rabbit_ws_test_util:mqtt_3_1_1_connect_packet()},
     {ConnPid1, StreamRef1} = open_wss_http2(Config),
@@ -306,13 +313,16 @@ num_mqtt_connections(Config, Node) ->
     length(rabbit_ct_broker_helpers:rpc(Config, Node, rabbit_mqtt, local_connection_pids, [])).
 
 open_wss_http2(Config) ->
+    open_wss_http2(Config, #{}).
+
+open_wss_http2(Config, Http2Opts) ->
     {ok, _} = application:ensure_all_started(gun),
     Port = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_web_mqtt_tls),
     {ok, ConnPid} = gun:open("localhost", Port, #{
         transport => tls,
         tls_opts => [{verify, verify_none}],
         protocols => [http2],
-        http2_opts => #{notify_settings_changed => true},
+        http2_opts => Http2Opts#{notify_settings_changed => true},
         ws_opts => #{protocols => [{<<"mqtt">>, gun_ws_h}]}
     }),
     {ok, http2} = gun:await_up(ConnPid),
