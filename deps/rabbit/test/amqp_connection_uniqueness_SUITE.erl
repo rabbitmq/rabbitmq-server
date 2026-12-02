@@ -573,8 +573,8 @@ forget_cluster_node_after_stop_app(Config) ->
     ok = rabbit_ct_broker_helpers:stop_broker(Config, Server3),
     ok = rabbit_ct_broker_helpers:forget_cluster_node(Config, Server1, Server3),
 
-    %% Ensure Server2 is the leader. Test that Server1 can still be
-    %% elected as leader before losing quorum in 2 members.
+    %% With the leader stopped, `Server1` has no quorum until eviction
+    %% restarts the store on `Server2`.
     _ = rabbit_ct_broker_helpers:rpc(Config, Server1, ra, transfer_leadership,
                                      [{Store, Server1}, {Store, Server2}]),
     ?awaitMatch({ok, _, {_, Server2}},
@@ -584,9 +584,10 @@ forget_cluster_node_after_stop_app(Config) ->
 
     ok = rabbit_ct_broker_helpers:stop_broker(Config, Server2),
     ok = rabbit_ct_broker_helpers:forget_cluster_node(Config, Server1, Server2),
-    ?assertMatch({ok, [{_, Server1}], _},
-                 rabbit_ct_broker_helpers:rpc(Config, Server1, ra, members,
-                                              [{Store, Server1}])),
+    ?awaitMatch({ok, [{_, Server1}], _},
+                rabbit_ct_broker_helpers:rpc(Config, Server1, ra, members,
+                                             [{Store, Server1}]),
+                30000),
 
     {ok, Connection2} = amqp10_client:open_connection(
                           OpnConf#{container_id => <<ContainerId/binary, "-2">>}),

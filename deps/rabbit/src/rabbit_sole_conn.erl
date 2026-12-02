@@ -302,8 +302,13 @@ reset_local_store() ->
         _ ->
             maybe
                 {ok, _} ?= khepri:start(?RA_SYSTEM, make_ra_server_config()),
-                ok ?= khepri_cluster:wait_for_leader(StoreId, default_timeout()),
-                khepri_cluster:reset(StoreId)
+                case khepri_cluster:wait_for_leader(StoreId, default_timeout()) of
+                    ok ->
+                        khepri_cluster:reset(StoreId);
+                    {error, _} = Err ->
+                        _ = khepri:stop(StoreId),
+                        Err
+                end
             end
     end.
 
