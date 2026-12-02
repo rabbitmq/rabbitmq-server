@@ -12,6 +12,15 @@
 
 -compile(export_all).
 
+-define(ENV_KEYS, [{rabbitmq_management, oauth_enabled},
+                   {rabbitmq_management, oauth_client_id},
+                   {rabbitmq_management, oauth_client_secret},
+                   {rabbitmq_management, oauth_resource_servers},
+                   {rabbitmq_auth_backend_oauth2, key_config},
+                   {rabbitmq_auth_backend_oauth2, issuer},
+                   {rabbitmq_auth_backend_oauth2, oauth_providers},
+                   {rabbitmq_auth_backend_oauth2, resource_servers}]).
+
 -define(CONNECTION, #{scheme => <<"http">>,
                       host => <<"backend">>,
                       port => 15672}).
@@ -33,8 +42,79 @@ all() ->
      unusable_forwarded_port_falls_back_to_the_connection,
      invalid_utf8_forwarded_values_fall_back_to_the_connection,
      out_of_range_port_in_the_forwarded_host_is_ignored,
-     forwarded_host_without_a_forwarded_proto_keeps_the_listener_port
+     forwarded_host_without_a_forwarded_proto_keeps_the_listener_port,
+     resource_server_is_reached_with_the_tls_options_of_its_own_provider,
+     each_resource_server_uses_the_tls_options_of_its_own_provider,
+     resource_server_without_a_provider_id_uses_the_default_provider,
+     resource_server_with_an_undefined_provider_is_not_served
     ].
+
+init_per_testcase(_, Config) ->
+    Saved = [{App, Key, application:get_env(App, Key)}
+             || {App, Key} <- ?ENV_KEYS],
+    application:set_env(rabbitmq_management, oauth_enabled, true),
+    application:set_env(rabbitmq_management, oauth_client_id, "rabbitmq"),
+    application:set_env(rabbitmq_management, oauth_client_secret, "s3cret"),
+    application:set_env(rabbitmq_auth_backend_oauth2, key_config,
+                        [{peer_verification, verify_none}]),
+    application:set_env(rabbitmq_auth_backend_oauth2, issuer,
+                        "https://default.example"),
+    application:set_env(rabbitmq_auth_backend_oauth2, oauth_providers,
+        #{<<"a">> => [{issuer, "https://a.example"},
+                      {https, [{verify, verify_peer},
+                               {cacertfile, "/a/ca.pem"}]}],
+          <<"b">> => [{issuer, "https://b.example"},
+                      {https, [{verify, verify_peer},
+                               {cacertfile, "/b/ca.pem"}]}]}),
+    [{saved_env, Saved} | Config].
+
+end_per_testcase(_, Config) ->
+    [case Value of
+         {ok, V} -> application:set_env(App, Key, V);
+         undefined -> application:unset_env(App, Key)
+     end || {App, Key, Value} <- ?config(saved_env, Config)],
+    ok.
+
+set_resource_servers(Servers) ->
+    application:set_env(rabbitmq_management, oauth_resource_servers,
+                        maps:map(fun(_, _) -> [] end, Servers)),
+    application:set_env(rabbitmq_auth_backend_oauth2, resource_servers, Servers).
+
+ssl_options({ok, _Secret, _URL, HttpOpts, _DiscoveryOpts}) ->
+    proplists:get_value(ssl, HttpOpts).
+
+resource_server_is_reached_with_the_tls_options_of_its_own_provider(_Config) ->
+    set_resource_servers(#{<<"rs">> => [{oauth_provider_id, <<"a">>}]}),
+    Result = rabbit_mgmt_oauth_token_proxy:resolve(<<"rs">>),
+    ?assertMatch({ok, <<"s3cret">>,
+                  <<"https://a.example/.well-known/openid-configuration">>,
+                  _, _}, Result),
+    SslOptions = ssl_options(Result),
+    ?assertEqual(verify_peer, proplists:get_value(verify, SslOptions)),
+    ?assertEqual("/a/ca.pem", proplists:get_value(cacertfile, SslOptions)).
+
+each_resource_server_uses_the_tls_options_of_its_own_provider(_Config) ->
+    set_resource_servers(#{<<"rs-a">> => [{oauth_provider_id, <<"a">>}],
+                           <<"rs-b">> => [{oauth_provider_id, <<"b">>}]}),
+    ResultA = rabbit_mgmt_oauth_token_proxy:resolve(<<"rs-a">>),
+    ResultB = rabbit_mgmt_oauth_token_proxy:resolve(<<"rs-b">>),
+    ?assertEqual("/a/ca.pem",
+                 proplists:get_value(cacertfile, ssl_options(ResultA))),
+    ?assertEqual("/b/ca.pem",
+                 proplists:get_value(cacertfile, ssl_options(ResultB))),
+    ?assertMatch({ok, _, <<"https://b.example/", _/binary>>, _, _}, ResultB).
+
+resource_server_without_a_provider_id_uses_the_default_provider(_Config) ->
+    set_resource_servers(#{<<"rs">> => []}),
+    Result = rabbit_mgmt_oauth_token_proxy:resolve(<<"rs">>),
+    ?assertMatch({ok, _,
+                  <<"https://default.example/.well-known/openid-configuration">>,
+                  _, _}, Result),
+    ?assertEqual(verify_none, proplists:get_value(verify, ssl_options(Result))).
+
+resource_server_with_an_undefined_provider_is_not_served(_Config) ->
+    set_resource_servers(#{<<"rs">> => [{oauth_provider_id, <<"missing">>}]}),
+    ?assertMatch({error, _}, rabbit_mgmt_oauth_token_proxy:resolve(<<"rs">>)).
 
 inject_client_secret_when_absent(_Config) ->
     Params = [{<<"grant_type">>, <<"authorization_code">>},
