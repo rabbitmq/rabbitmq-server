@@ -4,4 +4,4 @@
 -spec get(uri_string:uri_string(), list()) -> {ok, term()} | {error, term()}.
 get(JwksUrl, SslOptions) ->
     Options = [{timeout, 60000}, {ssl, SslOptions}],
-    httpc:request(get, {JwksUrl, []}, Options, []).
+    rabbit_httpc:request(get, {JwksUrl, []}, Options, []).

@@ -147,7 +147,7 @@ get(Scheme, Host, Port, Path, Args, Headers, HttpOpts) ->
   URL = build_uri(Scheme, Host, Port, Path, Args),
   ?LOG_DEBUG("GET ~ts", [URL], #{domain => ?RMQLOG_DOMAIN_PEER_DISC}),
   HttpOpts1 = ensure_timeout(HttpOpts),
-  Response = httpc:request(get, {URL, Headers}, HttpOpts1, []),
+  Response = rabbit_httpc:request(get, {URL, Headers}, HttpOpts1, []),
   ?LOG_DEBUG("Response: ~tp", [Response], #{domain => ?RMQLOG_DOMAIN_PEER_DISC}),
   parse_response(Response).
 
@@ -185,7 +185,7 @@ post(Scheme, Host, Port, Path, Args, Headers, HttpOpts, Body) ->
   URL = build_uri(Scheme, Host, Port, Path, Args),
   ?LOG_DEBUG("POST ~ts [~tp]", [URL, Body], #{domain => ?RMQLOG_DOMAIN_PEER_DISC}),
   HttpOpts1 = ensure_timeout(HttpOpts),
-  Response = httpc:request(post, {URL, Headers, ?CONTENT_JSON, Body}, HttpOpts1, []),
+  Response = rabbit_httpc:request(post, {URL, Headers, ?CONTENT_JSON, Body}, HttpOpts1, []),
   ?LOG_DEBUG("Response: [~tp]", [Response], #{domain => ?RMQLOG_DOMAIN_PEER_DISC}),
   parse_response(Response).
 
@@ -214,7 +214,7 @@ put(Scheme, Host, Port, Path, Args, Body) ->
   URL = build_uri(Scheme, Host, Port, Path, Args),
   ?LOG_DEBUG("PUT ~ts [~tp]", [URL, Body], #{domain => ?RMQLOG_DOMAIN_PEER_DISC}),
   HttpOpts = ensure_timeout(),
-  Response = httpc:request(put, {URL, [], ?CONTENT_URLENCODED, Body}, HttpOpts, []),
+  Response = rabbit_httpc:request(put, {URL, [], ?CONTENT_URLENCODED, Body}, HttpOpts, []),
   ?LOG_DEBUG("Response: [~tp]", [Response], #{domain => ?RMQLOG_DOMAIN_PEER_DISC}),
   parse_response(Response).
 
@@ -268,7 +268,7 @@ put(Scheme, Host, Port, Path, Args, Headers, HttpOpts, Body) ->
   URL = build_uri(Scheme, Host, Port, Path, Args),
   ?LOG_DEBUG("PUT ~ts [~tp] [~tp]", [URL, redact_headers(Headers), Body], #{domain => ?RMQLOG_DOMAIN_PEER_DISC}),
   HttpOpts1 = ensure_timeout(HttpOpts),
-  Response = httpc:request(put, {URL, Headers, ?CONTENT_URLENCODED, Body}, HttpOpts1, []),
+  Response = rabbit_httpc:request(put, {URL, Headers, ?CONTENT_URLENCODED, Body}, HttpOpts1, []),
   ?LOG_DEBUG("Response: [~tp]", [Response], #{domain => ?RMQLOG_DOMAIN_PEER_DISC}),
   parse_response(Response).
 
@@ -310,7 +310,7 @@ delete(Scheme, Host, Port, Path, Args, HttpOpts, Body) ->
   URL = build_uri(Scheme, Host, Port, Path, Args),
   ?LOG_DEBUG("DELETE ~ts [~tp]", [URL, Body], #{domain => ?RMQLOG_DOMAIN_PEER_DISC}),
   HttpOpts1 = ensure_timeout(HttpOpts),
-  Response = httpc:request(delete, {URL, [], ?CONTENT_URLENCODED, Body}, HttpOpts1, []),
+  Response = rabbit_httpc:request(delete, {URL, [], ?CONTENT_URLENCODED, Body}, HttpOpts1, []),
   ?LOG_DEBUG("Response: [~tp]", [Response], #{domain => ?RMQLOG_DOMAIN_PEER_DISC}),
   parse_response(Response).
 
