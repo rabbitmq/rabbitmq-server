@@ -84,7 +84,7 @@ load_with_hashing(Proplist, PreviousHash, Algo) ->
                         Other
                     end
             end;
-        {ok, {{_, Code, _}, _Headers, _Body}} when Code >= 400 ->
+        {ok, {{_, Code, _}, _Headers, _Body}} ->
             ?LOG_DEBUG("Requested definitions from remote URL '~ts', response code: ~b", [URL, Code]),
             {error, {could_not_read_defs, {URL, rabbit_misc:format("URL request failed with response code ~b", [Code])}}};
         {error, Reason} ->
@@ -104,7 +104,7 @@ load_from_url(URL, HTTPOptions0) ->
             ?LOG_DEBUG("Requested definitions from remote URL '~ts', response code: ~b", [URL, Code]),
             ?LOG_DEBUG("Requested definitions from remote URL '~ts', body: ~tp", [URL, Body]),
             import_raw(Body);
-        {ok, {{_, Code, _}, _Headers, _Body}} when Code >= 400 ->
+        {ok, {{_, Code, _}, _Headers, _Body}} ->
             ?LOG_DEBUG("Requested definitions from remote URL '~ts', response code: ~b", [URL, Code]),
             {error, {could_not_read_defs, {URL, rabbit_misc:format("URL request failed with response code ~b", [Code])}}};
         {error, Reason} ->
@@ -118,10 +118,9 @@ httpc_get(URL, HTTPOptions0) ->
         {body_format, binary}
     ],
     HTTPOptions = HTTPOptions0 ++ [
-        {connect_timeout, 120000},
-        {autoredirect, true}
+        {connect_timeout, 120000}
     ],
-    httpc:request(get, {URL, []}, lists:usort(HTTPOptions), Options).
+    rabbit_httpc:request(get, {URL, []}, lists:usort(HTTPOptions), Options).
 
 http_options(TLSOptions) ->
     HTTPOptions0 = [
@@ -129,8 +128,7 @@ http_options(TLSOptions) ->
     ],
 
     HTTPOptions0 ++ [
-        {connect_timeout, 120000},
-        {autoredirect, true}
+        {connect_timeout, 120000}
     ].
 
 tls_options_or_default(Proplist) ->
