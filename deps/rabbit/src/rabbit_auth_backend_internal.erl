@@ -639,7 +639,8 @@ clear_all_permissions_for_vhost(VirtualHost, ActingUser) ->
 
 set_permissions_globally(Username, ConfigurePerm, WritePerm, ReadPerm, ActingUser) ->
     VirtualHosts = rabbit_vhost:list_names(),
-    [set_permissions(Username, VH, ConfigurePerm, WritePerm, ReadPerm, ActingUser) || VH <- VirtualHosts],
+    [set_permissions_with_a_narrowing_check(Username, VH, ConfigurePerm, WritePerm, ReadPerm,
+                                            ActingUser) || VH <- VirtualHosts],
     ok.
 
 set_topic_permissions(Username, VirtualHost, Exchange, WritePerm, ReadPerm, ActingUser) ->
@@ -723,6 +724,11 @@ set_topic_permissions(Username, VirtualHost, Exchange, WritePerm, ReadPerm, Acti
                                [Exchange, Username, VirtualHost, Error]),
             erlang:raise(Class, Error, Stacktrace)
     end .
+
+-spec set_topic_permissions_with_a_narrowing_check
+        (rabbit_types:username(), rabbit_types:vhost(), rabbit_types:exchange_name(),
+         regexp(), regexp(), rabbit_types:username()) ->
+            'ok'.
 
 set_topic_permissions_with_a_narrowing_check(Username, VirtualHost, Exchange, WritePerm,
                                              ReadPerm, ActingUser) ->
