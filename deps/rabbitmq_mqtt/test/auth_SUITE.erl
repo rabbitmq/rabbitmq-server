@@ -110,6 +110,7 @@ sub_groups() ->
        session_resume_rejects_connect_when_any_subscription_loses_topic_access,
        clear_permissions_disconnects_subscriber,
        topic_permission_change_disconnects_subscriber,
+       first_topic_permission_disconnects_subscriber,
        will_queue_create_permission_queue_read,
        will_queue_create_permission_exchange_write,
        will_queue_publish_permission_exchange_write,
@@ -545,7 +546,9 @@ end_per_testcase(T, Config)
        T == session_resume_by_different_user_does_not_inherit_subscription;
        T == session_resume_rejects_connect_when_any_subscription_loses_topic_access;
        T == topic_read_permission_client_id_with_wildcard_word;
-       T == session_resume_rejects_connect_for_client_id_with_wildcard_word ->
+       T == session_resume_rejects_connect_for_client_id_with_wildcard_word;
+       T == topic_permission_change_disconnects_subscriber;
+       T == first_topic_permission_disconnects_subscriber ->
     %% Best-effort: a failed assertion above skips the test's own cleanup.
     catch set_topic_permissions(".*", ".*", Config),
     catch rabbit_ct_broker_helpers:rabbitmqctl(
@@ -1326,8 +1329,22 @@ topic_permission_change_disconnects_subscriber(Config) ->
     SetTopicPermissions(<<"^public\\.">>),
     receive {'EXIT', C, _} -> ok
     after 30_000 -> ct:fail(missing_exit)
-    end,
-    set_topic_permissions(".*", ".*", Config).
+    end.
+
+first_topic_permission_disconnects_subscriber(Config) ->
+    set_permissions(".*", ".*", ".*", Config),
+    ok = rpc(Config, 0, rabbit_auth_backend_internal, clear_topic_permissions,
+             [?config(mqtt_user, Config), ?config(mqtt_vhost, Config), <<"acting-user">>]),
+    C = open_mqtt_connection(Config),
+    {ok, _, [1]} = emqtt:subscribe(C, <<"orders/#">>, qos1),
+    process_flag(trap_exit, true),
+    ok = rpc(Config, 0, rabbit_auth_backend_internal,
+             set_topic_permissions_with_a_narrowing_check,
+             [?config(mqtt_user, Config), ?config(mqtt_vhost, Config),
+              <<"amq.topic">>, <<"^public\\.">>, <<"^public\\.">>, <<"acting-user">>]),
+    receive {'EXIT', C, _} -> ok
+    after 30_000 -> ct:fail(missing_exit)
+    end.
 
 topic_read_permission(Config) ->
     set_permissions(".*", ".*", ".*", Config),

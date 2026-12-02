@@ -869,15 +869,16 @@ invalid_queue_type_message(DQT) ->
       rabbit_misc:format("~ts is not a valid queue type", [DQT])).
 
 add_permission(Permission, ActingUser) ->
-    rabbit_auth_backend_internal:set_permissions(maps:get(user,      Permission, undefined),
-                                                 maps:get(vhost,     Permission, undefined),
-                                                 maps:get(configure, Permission, undefined),
-                                                 maps:get(write,     Permission, undefined),
-                                                 maps:get(read,      Permission, undefined),
-                                                 ActingUser).
+    rabbit_auth_backend_internal:set_permissions_with_a_narrowing_check(
+        maps:get(user,      Permission, undefined),
+        maps:get(vhost,     Permission, undefined),
+        maps:get(configure, Permission, undefined),
+        maps:get(write,     Permission, undefined),
+        maps:get(read,      Permission, undefined),
+      ActingUser).
 
 add_topic_permission(TopicPermission, ActingUser) ->
-    rabbit_auth_backend_internal:set_topic_permissions(
+    rabbit_auth_backend_internal:set_topic_permissions_with_a_narrowing_check(
         maps:get(user,      TopicPermission, undefined),
         maps:get(vhost,     TopicPermission, undefined),
         maps:get(exchange,  TopicPermission, undefined),
