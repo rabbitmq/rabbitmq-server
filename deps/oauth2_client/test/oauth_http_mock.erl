@@ -35,6 +35,13 @@ match_request(Req, #{method := Method} = ExpectedRequest) ->
     end.
 
 produce_expected_response(ExpectedResponse) ->
+    case proplists:get_value(location, ExpectedResponse) of
+        undefined -> produce_expected_body_response(ExpectedResponse);
+        Location -> {proplists:get_value(code, ExpectedResponse),
+                     #{<<"location">> => Location}, <<>>}
+    end.
+
+produce_expected_body_response(ExpectedResponse) ->
     case proplists:is_defined(content_type, ExpectedResponse) of
         true ->
             Payload = proplists:get_value(payload, ExpectedResponse),

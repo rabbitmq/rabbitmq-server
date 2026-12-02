@@ -35,7 +35,7 @@ get_access_token(OAuthProvider, Request) ->
     HTTPOptions = get_ssl_options_if_any(OAuthProvider) ++
         get_timeout_of_default(Request#access_token_request.timeout),
     Options = [],
-    Response = httpc:request(post, {URL, Header, Type, Body}, HTTPOptions, Options),
+    Response = rabbit_httpc:request(post, {URL, Header, Type, Body}, HTTPOptions, Options),
     parse_access_token_response(Response).
 
 -spec refresh_access_token(oauth_provider(), refresh_token_request()) ->
@@ -49,7 +49,7 @@ refresh_access_token(OAuthProvider, Request) ->
     HTTPOptions = get_ssl_options_if_any(OAuthProvider) ++
         get_timeout_of_default(Request#refresh_token_request.timeout),
     Options = [],
-    Response = httpc:request(post, {URL, Header, Type, Body}, HTTPOptions, Options),
+    Response = rabbit_httpc:request(post, {URL, Header, Type, Body}, HTTPOptions, Options),
     parse_access_token_response(Response).
 
 
@@ -88,7 +88,7 @@ get_openid_configuration(DiscoverEndpoint, TLSOptions, DiscoveryOpts) ->
     ?LOG_DEBUG("get_openid_configuration from ~p (~p)", [DiscoverEndpoint,
         format_ssl_options(TLSOptions)]),
     Options = [],
-    Response = httpc:request(get, {DiscoverEndpoint, []}, TLSOptions, Options),
+    Response = rabbit_httpc:request(get, {DiscoverEndpoint, []}, TLSOptions, Options),
     case parse_openid_configuration_response(Response) of
         {ok, OpenIdConfig} ->
             case validate_openid_configuration(OpenIdConfig, DiscoveryOpts, DiscoverEndpoint) of
