@@ -189,13 +189,8 @@ build(Id, Secret) ->
         undefined ->
             {error, no_provider_url};
         MetadataURL ->
-<<<<<<< HEAD
-            case tls_options(ProviderId) of
-                {ok, HttpOpts} ->
-=======
             case tls_options(rabbit_mgmt_wm_auth:oauth_provider_id(Id)) of
-                {ok, HttpOpts, DiscoveryOpts} ->
->>>>>>> 5439473 (OAuth 2 token proxy: use the TLS options of the resource server's provider)
+                {ok, HttpOpts} ->
                     {ok, rabbit_data_coercion:to_binary(Secret), MetadataURL,
                      HttpOpts};
                 {error, _} = Error ->

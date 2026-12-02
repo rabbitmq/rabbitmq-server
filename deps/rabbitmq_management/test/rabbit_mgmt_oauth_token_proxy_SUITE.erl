@@ -80,7 +80,7 @@ set_resource_servers(Servers) ->
                         maps:map(fun(_, _) -> [] end, Servers)),
     application:set_env(rabbitmq_auth_backend_oauth2, resource_servers, Servers).
 
-ssl_options({ok, _Secret, _URL, HttpOpts, _DiscoveryOpts}) ->
+ssl_options({ok, _Secret, _URL, HttpOpts}) ->
     proplists:get_value(ssl, HttpOpts).
 
 resource_server_is_reached_with_the_tls_options_of_its_own_provider(_Config) ->
@@ -88,7 +88,7 @@ resource_server_is_reached_with_the_tls_options_of_its_own_provider(_Config) ->
     Result = rabbit_mgmt_oauth_token_proxy:resolve(<<"rs">>),
     ?assertMatch({ok, <<"s3cret">>,
                   <<"https://a.example/.well-known/openid-configuration">>,
-                  _, _}, Result),
+                  _}, Result),
     SslOptions = ssl_options(Result),
     ?assertEqual(verify_peer, proplists:get_value(verify, SslOptions)),
     ?assertEqual("/a/ca.pem", proplists:get_value(cacertfile, SslOptions)).
@@ -102,14 +102,14 @@ each_resource_server_uses_the_tls_options_of_its_own_provider(_Config) ->
                  proplists:get_value(cacertfile, ssl_options(ResultA))),
     ?assertEqual("/b/ca.pem",
                  proplists:get_value(cacertfile, ssl_options(ResultB))),
-    ?assertMatch({ok, _, <<"https://b.example/", _/binary>>, _, _}, ResultB).
+    ?assertMatch({ok, _, <<"https://b.example/", _/binary>>, _}, ResultB).
 
 resource_server_without_a_provider_id_uses_the_default_provider(_Config) ->
     set_resource_servers(#{<<"rs">> => []}),
     Result = rabbit_mgmt_oauth_token_proxy:resolve(<<"rs">>),
     ?assertMatch({ok, _,
                   <<"https://default.example/.well-known/openid-configuration">>,
-                  _, _}, Result),
+                  _}, Result),
     ?assertEqual(verify_none, proplists:get_value(verify, ssl_options(Result))).
 
 resource_server_with_an_undefined_provider_is_not_served(_Config) ->
