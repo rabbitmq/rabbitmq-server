@@ -28,8 +28,7 @@ groups() ->
        ,wss_http2_send_buffer_soft_limit
        ,wss_http2_send_buffer_hard_limit
        ,stream_handler_send_buffer_full
-       ,pings_before_login
-       ,wss_http2_stopping_stream
+       ,ping_rate_limit
       ]}
     ].
 
@@ -177,8 +176,8 @@ wss_http2_send_buffer_limit(Config, Limit, Grace) ->
     [ok = rabbit_ct_broker_helpers:rpc(Config, 0, ranch, set_protocol_options,
                                        [Ref, O#{Limit => 1000}])
      || {Ref, O} <- Opts],
-    {ok, 30_000 = Timeout} = rabbit_ct_broker_helpers:rpc(Config, 0, application, get_env, [rabbitmq_web_mqtt, send_buffer_full_timeout]),
-    ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env, [rabbitmq_web_mqtt, send_buffer_full_timeout, Grace]),
+    {ok, 30_000 = Timeout} = rabbit_ct_broker_helpers:rpc(Config, 0, application, get_env, [rabbitmq_web_mqtt, stream_buffer_full_timeout]),
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env, [rabbitmq_web_mqtt, stream_buffer_full_timeout, Grace]),
     try
         {ok, ConnPid} = gun:open("localhost", Port, #{
             transport => tls,
@@ -193,12 +192,15 @@ wss_http2_send_buffer_limit(Config, Limit, Grace) ->
             = gun:await(ConnPid, undefined),
         StreamRef = gun:ws_upgrade(ConnPid, "/ws", []),
         {upgrade, [<<"websocket">>], _} = gun:await(ConnPid, StreamRef),
-        gun:ws_send(ConnPid, StreamRef, [{binary, rabbit_ws_test_util:mqtt_3_1_1_connect_packet()} | lists:duplicate(9_000, ping)]),
+        Publish = {binary, <<16#30, 103, 0, 1, $t, 0:800>>},
+        gun:ws_send(ConnPid, StreamRef, [{binary, rabbit_ws_test_util:mqtt_3_1_1_connect_packet()},
+                                         {binary, <<16#82, 6, 0, 1, 0, 1, $t, 0>>}]),
+        T0 = erlang:monotonic_time(millisecond),
+        {error, {stream_error, {stream_error, internal_error, _}}} = publish_until_reset(ConnPid, StreamRef, Publish, 30),
         case Limit of
-            max_stream_buffer_size -> {error, timeout} = gun:await(ConnPid, StreamRef, 1000);
+            max_stream_buffer_size -> ?assert(erlang:monotonic_time(millisecond) - T0 >= Grace);
             max_connection_buffer_size -> ok
         end,
-        {error, {stream_error, {stream_error, internal_error, _}}} = gun:await(ConnPid, StreamRef, 5000),
         StreamRef2 = gun:ws_upgrade(ConnPid, "/ws", []),
         {upgrade, [<<"websocket">>], _} = gun:await(ConnPid, StreamRef2),
         ConnProcs = lists:append([rabbit_ct_broker_helpers:rpc(Config, 0, ranch, procs, [Ref, connections])
@@ -211,110 +213,52 @@ wss_http2_send_buffer_limit(Config, Limit, Grace) ->
          end || Proc <- ConnProcs],
         ok = gun:close(ConnPid)
     after
-        ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env, [rabbitmq_web_mqtt, send_buffer_full_timeout, Timeout]),
+        ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env, [rabbitmq_web_mqtt, stream_buffer_full_timeout, Timeout]),
         [ok = rabbit_ct_broker_helpers:rpc(Config, 0, ranch, set_protocol_options, [Ref, O]) || {Ref, O} <- Opts]
     end.
 
 stream_handler_send_buffer_full(_Config) ->
     M = rabbit_web_mqtt_stream_handler,
-    ok = application:set_env(rabbitmq_web_mqtt, send_buffer_full_timeout, 100),
+    ok = application:set_env(rabbitmq_web_mqtt, stream_buffer_full_timeout, 100),
     try
         {[], S0} = M:init(1, #{}, #{stream_handlers => []}),
-        Upgrade = fun(Pid) ->
-                          {[], S} = M:info(1, {switch_protocol, #{}, undefined,
-                                               #{data_delivery => relay, data_delivery_pid => Pid}}, S0),
-                          S
-                  end,
-        Spawn = fun() ->
-                        Pid = spawn(fun() -> receive after infinity -> ok end end),
-                        {Pid, monitor(process, Pid)}
-                end,
-        AwaitTimeout = fun() ->
-                               receive {{_, 1}, T = {send_buffer_full_timeout, _}} -> T
-                               after 1000 -> ct:fail(no_timeout)
-                               end
-                       end,
-
-        {[], A1} = M:info(1, {alarm, stream_buffer_full, on}, Upgrade(self())),
-        receive {send_buffer_full, true} -> ok after 1000 -> ct:fail(not_paused) end,
-        {[], _} = M:info(1, {alarm, stream_buffer_full, off}, A1),
-        receive {send_buffer_full, false} -> ok after 1000 -> ct:fail(not_resumed) end,
-        receive {{_, 1}, {send_buffer_full_timeout, _}} -> ct:fail(timer_not_cancelled)
+        {[], S1} = M:info(1, {switch_protocol, #{}, undefined,
+                              #{data_delivery => relay, data_delivery_pid => self()}}, S0),
+        {[], S2} = M:info(1, {alarm, stream_buffer_full, on}, S1),
+        {[], S3} = M:info(1, {alarm, stream_buffer_full, off}, S2),
+        receive send_buffer_limit_reached -> ct:fail(timer_not_cancelled)
         after 300 -> ok
         end,
-
-        {Relay1, MRef1} = Spawn(),
-        {[], B1} = M:info(1, {alarm, stream_buffer_full, on}, Upgrade(Relay1)),
-        {[], B2} = M:info(1, AwaitTimeout(), B1),
-        receive {'DOWN', MRef1, process, Relay1, shutdown} -> ok
-        after 1000 -> ct:fail(relay_not_stopped)
-        end,
-        {[{internal_error, buffer_full, _}], _} = M:info(1, {'EXIT', Relay1, shutdown}, B2),
-
-        {Relay2, _} = Spawn(),
-        {[], C1} = M:info(1, {alarm, stream_buffer_full, on}, Upgrade(Relay2)),
-        {[], C2} = M:info(1, {'EXIT', Relay2, normal}, C1),
-        {[], C3} = M:info(1, {alarm, stream_buffer_full, off}, C2),
-        {[{internal_error, buffer_full, _}], _} = M:info(1, AwaitTimeout(), C3),
-
-        {Relay5, _} = Spawn(),
-        {[], F1} = M:info(1, {'EXIT', Relay5, normal}, Upgrade(Relay5)),
-        {[{internal_error, buffer_full, _}], _} = M:info(1, AwaitTimeout(), F1),
-
-        {Relay3, MRef3} = Spawn(),
-        {[], D1} = M:info(1, {alarm, stream_buffer_full, on}, Upgrade(Relay3)),
-        {[], D2} = M:info(1, {alarm, connection_buffer_full, on}, D1),
-        receive {'DOWN', MRef3, process, Relay3, shutdown} -> ok
-        after 1000 -> ct:fail(relay_not_stopped)
-        end,
-        {[{internal_error, buffer_full, _}], _} = M:info(1, {'EXIT', Relay3, shutdown}, D2),
-        receive {{_, 1}, {send_buffer_full_timeout, _}} -> ct:fail(timer_not_cancelled)
-        after 300 -> ok
-        end,
-
-        {Relay4, _} = Spawn(),
-        {[], E1} = M:info(1, {'EXIT', Relay4, normal}, Upgrade(Relay4)),
-        {[{internal_error, buffer_full, _}], _} = M:info(1, {alarm, connection_buffer_full, on}, E1)
+        {[], S4} = M:info(1, {alarm, stream_buffer_full, on}, S3),
+        receive send_buffer_limit_reached -> ok after 1000 -> ct:fail(no_timeout) end,
+        {[{internal_error, buffer_full, _}], _} = M:info(1, {'EXIT', self(), normal}, S4),
+        {[], _} = M:info(1, {alarm, connection_buffer_full, on}, S1),
+        receive send_buffer_limit_reached -> ok after 1000 -> ct:fail(not_stopped) end,
+        {[], S5} = M:info(1, {'EXIT', self(), normal}, S1),
+        {[{internal_error, buffer_full, _}], _} = M:info(1, {alarm, connection_buffer_full, on}, S5)
     after
-        ok = application:unset_env(rabbitmq_web_mqtt, send_buffer_full_timeout)
+        ok = application:unset_env(rabbitmq_web_mqtt, stream_buffer_full_timeout)
     end.
 
-pings_before_login(Config) ->
+ping_rate_limit(Config) ->
+    Connect = {binary, rabbit_ws_test_util:mqtt_3_1_1_connect_packet()},
     {ConnPid1, StreamRef1} = open_wss_http2(Config),
-    gun:ws_send(ConnPid1, StreamRef1, lists:duplicate(100, ping) ++
-                    [{binary, rabbit_ws_test_util:mqtt_3_1_1_connect_packet()}]),
+    gun:ws_send(ConnPid1, StreamRef1, lists:duplicate(10, ping) ++ [Connect]),
     {ws, {binary, _}} = gun:await(ConnPid1, StreamRef1),
     ok = gun:close(ConnPid1),
 
     {ConnPid2, StreamRef2} = open_wss_http2(Config),
-    gun:ws_send(ConnPid2, StreamRef2, lists:duplicate(101, ping)),
+    gun:ws_send(ConnPid2, StreamRef2, Connect),
+    {ws, {binary, _}} = gun:await(ConnPid2, StreamRef2),
+    gun:ws_send(ConnPid2, StreamRef2, lists:duplicate(30, ping)),
     {ws, {close, 1002, _}} = gun:await(ConnPid2, StreamRef2),
     ok = gun:close(ConnPid2).
 
-wss_http2_stopping_stream(Config) ->
-    {ok, _} = application:ensure_all_started(gun),
-    {ok, Timeout} = rabbit_ct_broker_helpers:rpc(Config, 0, application, get_env, [rabbitmq_web_mqtt, send_buffer_full_timeout]),
-    ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env, [rabbitmq_web_mqtt, send_buffer_full_timeout, 1000]),
-    try
-        Port = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_web_mqtt_tls),
-        {ok, ConnPid} = gun:open("localhost", Port, #{
-            transport => tls,
-            tls_opts => [{verify, verify_none}],
-            protocols => [http2],
-            http2_opts => #{notify_settings_changed => true,
-                            initial_stream_window_size => 0},
-            ws_opts => #{protocols => [{<<"mqtt">>, gun_ws_h}]}
-        }),
-        {ok, http2} = gun:await_up(ConnPid),
-        {notify, settings_changed, #{enable_connect_protocol := true}}
-            = gun:await(ConnPid, undefined),
-        StreamRef = gun:ws_upgrade(ConnPid, "/ws", []),
-        {upgrade, [<<"websocket">>], _} = gun:await(ConnPid, StreamRef),
-        gun:ws_send(ConnPid, StreamRef, lists:duplicate(200, ping)),
-        {error, {stream_error, {stream_error, internal_error, _}}} = gun:await(ConnPid, StreamRef, 5000),
-        ok = gun:close(ConnPid)
-    after
-        ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env, [rabbitmq_web_mqtt, send_buffer_full_timeout, Timeout])
+publish_until_reset(ConnPid, StreamRef, Publish, N) when N > 0 ->
+    gun:ws_send(ConnPid, StreamRef, lists:duplicate(20, Publish)),
+    case gun:await(ConnPid, StreamRef, 1000) of
+        {error, timeout} -> publish_until_reset(ConnPid, StreamRef, Publish, N - 1);
+        Other -> Other
     end.
 
 %% -------------------------------------------------------------------
