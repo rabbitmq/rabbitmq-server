@@ -240,7 +240,8 @@ do_http_req(Path0, Query) ->
         end,
     ?LOG_DEBUG("auth_backend_http: request timeout: ~tp, connection timeout: ~tp", [RequestTimeout, ConnectionTimeout]),
     HttpOpts = [{timeout, RequestTimeout},
-                {connect_timeout, ConnectionTimeout}] ++ ssl_options(),
+                {connect_timeout, ConnectionTimeout},
+                {autoredirect, false}] ++ ssl_options(),
     case httpc:request(Method, Request, HttpOpts, [{body_format, binary}]) of
         {ok, {{_HTTP, Code, _}, _Headers, BodyBin}} ->
             Body = unicode:characters_to_list(BodyBin),
