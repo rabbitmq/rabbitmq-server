@@ -55,7 +55,7 @@ accept_content(ReqData0, Context = #context{user = #user{username = Username}}) 
               [exchange, write, read], ReqData0, Context,
               fun(Perms, _, ReqData) ->
                       [Exchange, Write, Read] = rabbit_mgmt_format:copy_binaries(Perms),
-                      rabbit_auth_backend_internal:set_topic_permissions(
+                      rabbit_auth_backend_internal:set_topic_permissions_with_a_narrowing_check(
                         User, VHost, Exchange, Write, Read, Username),
                       {true, ReqData, Context}
               end)
