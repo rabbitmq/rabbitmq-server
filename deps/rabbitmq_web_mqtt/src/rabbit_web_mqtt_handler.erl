@@ -217,8 +217,8 @@ websocket_info({bump_credit, Msg}, State) ->
     handle_credits(State);
 websocket_info({stream_buffer_sync, StreamBuffer}, State) ->
     {[], State#state{stream_buffer = StreamBuffer}, hibernate};
-websocket_info({reply, Data}, State = #state{stream_buffer = StreamBuffer0}) ->
-    case rabbit_web_mqtt_stream_handler:sync(Data, StreamBuffer0) of
+websocket_info({reply, Data}, State = #state{stream_buffer = StreamBuffer0, connection_state = CS}) ->
+    case rabbit_web_mqtt_stream_handler:sync(Data, StreamBuffer0, CS =:= running) of
         {ok, StreamBuffer} -> {[{binary, Data}], State#state{stream_buffer = StreamBuffer}, hibernate};
         Msg -> websocket_info(Msg, State)
     end;
@@ -376,8 +376,10 @@ check_origin(Req) ->
 
 handle_data(Data, State0 = #state{}) ->
     case handle_data1(Data, State0) of
-        {ok, State1 = #state{connection_state = blocked}, hibernate} ->
-            {[{active, false}], State1, hibernate};
+        %% `rabbit_web_mqtt_stream_handler:sync/3` relies on Cowboy being active
+        %% exactly when the connection is running.
+        {ok, State1 = #state{connection_state = CS}, hibernate} ->
+            {[{active, CS =:= running}], State1, hibernate};
         Other ->
             Other
     end.
