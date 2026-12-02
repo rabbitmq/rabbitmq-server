@@ -9,7 +9,8 @@
 
 -export([init/2]).
 %% exported for testing
--export([inject_client_secret/2, rewrite_token_endpoint/2, external_authority/2]).
+-export([inject_client_secret/2, rewrite_token_endpoint/2, external_authority/2,
+         resolve/1]).
 
 -include_lib("oauth2_client/include/oauth2_client.hrl").
 -include_lib("kernel/include/logger.hrl").
@@ -187,28 +188,26 @@ resolve(Id) ->
         {ok, Props} ->
             build(Id,
                   secret([proplists:get_value(oauth_client_secret, Props),
-                          proplists:get_value(oauth_client_secret, ManagementProps)]),
-                  proplists:get_value(oauth_provider_id, Props));
+                          proplists:get_value(oauth_client_secret, ManagementProps)]));
         error ->
             case is_root_resource_server(Id) of
                 true ->
                     build(Id,
                           secret([proplists:get_value(oauth_client_secret,
-                                                      ManagementProps)]),
-                          undefined);
+                                                      ManagementProps)]));
                 false ->
                     {error, unknown_resource_server}
             end
     end.
 
-build(_Id, undefined, _ProviderId) ->
+build(_Id, undefined) ->
     {error, no_client_secret};
-build(Id, Secret, ProviderId) ->
+build(Id, Secret) ->
     case metadata_url(Id) of
         undefined ->
             {error, no_provider_url};
         MetadataURL ->
-            case tls_options(ProviderId) of
+            case tls_options(rabbit_mgmt_wm_auth:oauth_provider_id(Id)) of
                 {ok, HttpOpts, DiscoveryOpts} ->
                     {ok, rabbit_data_coercion:to_binary(Secret), MetadataURL,
                      HttpOpts, DiscoveryOpts};
