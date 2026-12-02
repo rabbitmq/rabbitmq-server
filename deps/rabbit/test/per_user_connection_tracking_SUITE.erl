@@ -226,8 +226,13 @@ single_node_changed_permissions_force_connection_closure(Config) ->
       Config, ?FUNCTION_NAME, 0, fun change_permissions/4).
 
 cluster_changed_permissions_force_connection_closure(Config) ->
-    permission_change_forces_connection_closure(
-      Config, ?FUNCTION_NAME, 1, fun change_permissions/4).
+    case rabbit_ct_helpers:is_mixed_versions() of
+        false ->
+            permission_change_forces_connection_closure(
+              Config, ?FUNCTION_NAME, 1, fun change_permissions/4);
+        true ->
+            {skip, "Should not run in mixed version environments"}
+    end.
 
 single_node_imported_permissions_force_connection_closure(Config) ->
     permission_change_forces_connection_closure(
