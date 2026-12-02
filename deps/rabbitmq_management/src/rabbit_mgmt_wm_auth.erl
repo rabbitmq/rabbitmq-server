@@ -7,9 +7,9 @@
 
 -module(rabbit_mgmt_wm_auth).
 
-%% authSettings/0 is also used by rabbit_mgmt_oauth_token_proxy to resolve the
-%% same provider the browser was served.
--export([authSettings/0]).
+%% Also used by `rabbit_mgmt_oauth_token_proxy` to resolve the same provider
+%% the browser was served.
+-export([authSettings/0, oauth_provider_id/1]).
 
 -include_lib("rabbitmq_management_agent/include/rabbit_mgmt_records.hrl").
 -include_lib("oauth2_client/include/oauth2_client.hrl").
@@ -92,6 +92,12 @@ extract_oauth2_and_mgt_resources(OAuth2BackendProps, ManagementProps) ->
         0 -> {};
         _ -> {MgtResources}
     end.
+
+oauth_provider_id(ResourceServerId) ->
+    OAuth2Resources = getAllDeclaredOauth2Resources(
+        application:get_all_env(rabbitmq_auth_backend_oauth2)),
+    proplists:get_value(oauth_provider_id,
+                        maps:get(ResourceServerId, OAuth2Resources, [])).
 
 getAllDeclaredOauth2Resources(OAuth2BackendProps) ->
     OAuth2Resources = proplists:get_value(resource_servers, OAuth2BackendProps,
