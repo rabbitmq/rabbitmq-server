@@ -330,7 +330,7 @@ evaluate0({'and', Queries}, Args, User, LDAP) when is_list(Queries) ->
                         % Treat any other non-true result as false
                         (_Q, _Result)      -> false
                     end, true, Queries),
-    ?L1("'and' result: ~ts", [R]),
+    ?L1("'and' result: ~tp", [R]),
     R;
 
 evaluate0({'or', Queries}, Args, User, LDAP) when is_list(Queries) ->
@@ -341,7 +341,7 @@ evaluate0({'or', Queries}, Args, User, LDAP) when is_list(Queries) ->
                                                 end;
                         (Q,  _Result)       -> evaluate(Q, Args, User, LDAP)
                     end, false, Queries),
-    ?L1("'or' result: ~ts", [R]),
+    ?L1("'or' result: ~tp", [R]),
     R;
 
 evaluate0({equals, StringQuery1, StringQuery2}, Args, User, LDAP) ->
