@@ -36,6 +36,7 @@ groups() ->
                           set_message_annotations,
                           to_amqp_records,
                           set_handle,
+                          set_txn_id,
                           body_bin_data,
                           body_bin_amqp_value,
                           body_bin_amqp_sequence
@@ -225,6 +226,12 @@ set_handle(_Config) ->
     Msg0 = amqp10_msg:new(<<"tag">>,  <<"hi">>),
     Msg1 = amqp10_msg:set_handle(42, Msg0),
     42 = amqp10_msg:handle(Msg1).
+
+set_txn_id(_Config) ->
+    Msg = amqp10_msg:set_txn_id(<<"txn">>, amqp10_msg:new(<<"tag">>, <<"hi">>, false)),
+    [#'v1_0.transfer'{state = #'v1_0.transactional_state'{txn_id = {binary, <<"txn">>},
+                                                          outcome = undefined}} | _] =
+        amqp10_msg:to_amqp_records(Msg).
 
 set_properties(_Config) ->
     Props = #{message_id => <<"msg-id">>,

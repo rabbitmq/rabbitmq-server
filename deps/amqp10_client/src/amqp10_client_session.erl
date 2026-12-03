@@ -71,7 +71,7 @@
 %% https://docs.oasis-open.org/amqp/anonterm/v1.0/anonterm-v1.0.html
 -type terminus_address() :: binary() | null.
 -type link_role() :: sender | receiver.
--type link_target() :: {pid, pid()} | terminus_address() | undefined.
+-type link_target() :: {pid, pid()} | terminus_address() | coordinator | undefined.
 %% "The locally chosen handle is referred to as the output handle." [2.6.2]
 -type output_handle() :: link_handle().
 %% "The remotely chosen handle is referred to as the input handle." [2.6.2]
@@ -85,7 +85,8 @@
                         durable => terminus_durability(),
                         distribution_mode => distribution_mode()}.
 
--type attach_role() :: {sender, target_def()} | {receiver, source_def(), pid()}.
+%% A sender link to `coordinator' is a control link for transactions [4.2].
+-type attach_role() :: {sender, target_def() | coordinator} | {receiver, source_def(), pid()}.
 
 % http://www.amqp.org/specification/1.0/filters
 -type filter() :: #{binary() => #filter{} | binary() | map() | list(binary())}.
@@ -102,7 +103,11 @@
                          handle => output_handle(),
                          footer_opt => footer_opt(),
                          raw_mode => boolean(),
-                         notify_when_state_properties_changed => boolean()
+                         notify_when_state_properties_changed => boolean(),
+                         %% Outcomes supported by our source of a sender link.
+                         outcomes => [binary()],
+                         %% Capabilities of the coordinator target of a control link.
+                         coordinator_capabilities => [binary()]
                         }.
 
 -type transfer_error() :: {error,
@@ -361,11 +366,18 @@ mapped(cast,
        #state{links = Links} = State0) ->
     case Links of
         #{OutputHandle := Link0 = #link{incoming_unsettled = Unsettled0}} ->
-            Unsettled = case serial_number:range_size(First, Last) of
-                            undefined ->
+            Unsettled = case {Settled0, DeliveryState} of
+                            {false, {transactional_state, _, _}} ->
+                                %% The peer settles the delivery once the
+                                %% transaction is discharged successfully.
                                 Unsettled0;
-                            RangeSize ->
-                                remove_range(First, Last, RangeSize, Unsettled0)
+                            _ ->
+                                case serial_number:range_size(First, Last) of
+                                    undefined ->
+                                        Unsettled0;
+                                    RangeSize ->
+                                        remove_range(First, Last, RangeSize, Unsettled0)
+                                end
                         end,
             Link = Link0#link{incoming_unsettled = Unsettled},
             State1 = State0#state{links = Links#{OutputHandle := Link}},
@@ -414,6 +426,7 @@ mapped(cast, #'v1_0.attach'{name = {utf8, Name},
               delivery_count = DC} ->
             LS = case Target of
                      #'v1_0.target'{} -> attached;
+                     #'v1_0.coordinator'{} -> attached;
                      _ -> attach_refused
                  end,
             MSS = case MaybeMaxMessageSize of
@@ -880,6 +893,9 @@ build_frames(Channel, Trf, Payload, MaxPayloadSize, Acc) ->
     Frame = amqp10_binary_generator:build_frame(Channel, [T, Bin]),
     build_frames(Channel, Trf, Rest, MaxPayloadSize, [Frame | Acc]).
 
+make_source(#{role := {sender, _},
+               outcomes := Outcomes}) ->
+    #'v1_0.source'{outcomes = {array, symbol, [{symbol, O} || O <- Outcomes]}};
 make_source(#{role := {sender, _}}) ->
     #'v1_0.source'{};
 make_source(#{role := {receiver, Source, _Pid}} = AttachArgs) ->
@@ -908,6 +924,12 @@ make_source(#{role := {receiver, Source, _Pid}} = AttachArgs) ->
 
 make_target(#{role := {receiver, _Source, _Pid}}) ->
     #'v1_0.target'{};
+make_target(#{role := {sender, coordinator}} = Args) ->
+    Capabilities = case maps:find(coordinator_capabilities, Args) of
+                       {ok, Caps} -> [{symbol, Cap} || Cap <- Caps];
+                       error -> [?V_1_0_TXN_CAPABILITY_LOCAL_TRANSACTIONS]
+                   end,
+    #'v1_0.coordinator'{capabilities = {array, symbol, Capabilities}};
 make_target(#{role := {sender, Target}}) ->
     Durable = translate_terminus_durability(maps:get(durable, Target, none)),
     Dynamic = maps:get(dynamic, Target, false),
@@ -1032,7 +1054,9 @@ send_attach(Send, #{name := Name, role := RoleTuple} = Args, {FromPid, _},
         {receiver, _, Pid} ->
             {{pid, Pid}, undefined, max_message_size(Args)};
         {sender, #{address := TargetAddr}} ->
-            {TargetAddr, uint(?INITIAL_DELIVERY_COUNT), undefined}
+            {TargetAddr, uint(?INITIAL_DELIVERY_COUNT), undefined};
+        {sender, coordinator} ->
+            {coordinator, uint(?INITIAL_DELIVERY_COUNT), undefined}
     end,
 
     {OutHandle, NextLinkHandle} = case Args of
@@ -1199,11 +1223,35 @@ translate_delivery_state(undefined) -> undefined;
 translate_delivery_state(#'v1_0.accepted'{}) -> accepted;
 translate_delivery_state(#'v1_0.rejected'{error = undefined}) -> rejected;
 translate_delivery_state(#'v1_0.rejected'{error = Error}) -> {rejected, Error};
-translate_delivery_state(#'v1_0.modified'{}) -> modified;
 translate_delivery_state(#'v1_0.released'{}) -> released;
 translate_delivery_state(#'v1_0.received'{}) -> received;
+translate_delivery_state(#'v1_0.declared'{txn_id = {binary, TxnId}}) ->
+    {declared, TxnId};
+%% The reply to xa-recover is a modified outcome whose annotations carry the
+%% xids, because client libraries cannot decode a new outcome.
+translate_delivery_state(#'v1_0.modified'{message_annotations = {map, Anns}} = Modified)
+  when is_list(Anns) ->
+    case lists:keyfind({symbol, <<"x-opt-rabbitmq-xids">>}, 1, Anns) of
+        {_, {list, Xids}} ->
+            {_, More} = lists:keyfind({symbol, <<"x-opt-rabbitmq-more">>}, 1, Anns),
+            {xa_recovered,
+             [{FormatId, Gtrid, Bqual} ||
+              {list, [{int, FormatId}, {binary, Gtrid}, {binary, Bqual}]} <- Xids],
+             More};
+        false ->
+            translate_modified(Modified)
+    end;
+translate_delivery_state(#'v1_0.modified'{} = Modified) ->
+    translate_modified(Modified);
+translate_delivery_state(#'v1_0.transactional_state'{txn_id = {binary, TxnId},
+                                                     outcome = Outcome}) ->
+    {transactional_state, TxnId, translate_delivery_state(Outcome)};
+translate_delivery_state({transactional_state, TxnId, Outcome}) ->
+    #'v1_0.transactional_state'{txn_id = {binary, TxnId},
+                                outcome = translate_delivery_state(Outcome)};
 translate_delivery_state(accepted) -> #'v1_0.accepted'{};
 translate_delivery_state(rejected) -> #'v1_0.rejected'{};
+translate_delivery_state({rejected, #'v1_0.error'{} = Error}) -> #'v1_0.rejected'{error = Error};
 translate_delivery_state(modified) -> #'v1_0.modified'{};
 translate_delivery_state({modified,
                           DeliveryFailed,
@@ -1215,6 +1263,9 @@ translate_delivery_state({modified,
                      message_annotations = MA};
 translate_delivery_state(released) -> #'v1_0.released'{};
 translate_delivery_state(received) -> #'v1_0.received'{}.
+
+translate_modified(#'v1_0.modified'{}) ->
+    modified.
 
 maybe_notify_link_credit(#link{role = sender,
                                link_credit = 0},

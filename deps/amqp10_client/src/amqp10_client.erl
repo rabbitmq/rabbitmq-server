@@ -30,6 +30,21 @@
          attach_receiver_link/7,
          attach_receiver_link/8,
          attach_link/2,
+         attach_coordinator_link/2,
+         attach_coordinator_link/3,
+         attach_coordinator_link_sync/2,
+         attach_coordinator_link_sync/3,
+         declare_txn/1,
+         declare_txn/2,
+         discharge_txn/3,
+         discharge_txn/4,
+         attach_coordinator_link_xa_sync/2,
+         xa_declare_txn/2,
+         xa_prepare/2,
+         xa_commit/2,
+         xa_rollback/2,
+         xa_forget/2,
+         xa_recover/2,
          detach_link/1,
          send_msg/2,
          accept_msg/2,
@@ -312,6 +327,211 @@ attach_receiver_link(Session, Name, Source, SettleMode, Durability, Filter, Prop
 -spec attach_link(pid(), attach_args()) -> {ok, link_ref()}.
 attach_link(Session, AttachArgs) ->
     amqp10_client_session:attach(Session, AttachArgs).
+
+%% @doc Attaches a control link to the transaction coordinator [4.2]
+%% whose source supports the accepted and rejected outcomes.
+%% This is asynchronous and will notify completion of the attach request to the
+%% caller using an amqp10_event of the following format:
+%% {amqp10_event, {link, LinkRef, attached | {detached, Why}}}
+-spec attach_coordinator_link(pid(), binary()) -> {ok, link_ref()}.
+attach_coordinator_link(Session, Name) ->
+    attach_coordinator_link(Session, Name, [<<"amqp:accepted:list">>,
+                                            <<"amqp:rejected:list">>]).
+
+%% @doc Attaches a control link to the transaction coordinator [4.2].
+%% Outcomes are the outcomes supported by the source of the control link.
+%% If they do not include the rejected outcome, the coordinator conveys errors
+%% by detaching the control link.
+-spec attach_coordinator_link(pid(), binary(), [binary()]) -> {ok, link_ref()}.
+attach_coordinator_link(Session, Name, Outcomes) ->
+    attach_link(Session, #{name => Name,
+                           role => {sender, coordinator},
+                           snd_settle_mode => unsettled,
+                           rcv_settle_mode => first,
+                           outcomes => Outcomes}).
+
+%% @doc Synchronously attaches a control link to the transaction coordinator.
+%% Awaits the attach and the first link credit.
+-spec attach_coordinator_link_sync(pid(), binary()) ->
+    {ok, link_ref()} | {error, term()} | link_timeout.
+attach_coordinator_link_sync(Session, Name) ->
+    {ok, Ref} = attach_coordinator_link(Session, Name),
+    await_coordinator_link(Ref).
+
+-spec attach_coordinator_link_sync(pid(), binary(), [binary()]) ->
+    {ok, link_ref()} | {error, term()} | link_timeout.
+attach_coordinator_link_sync(Session, Name, Outcomes) ->
+    {ok, Ref} = attach_coordinator_link(Session, Name, Outcomes),
+    await_coordinator_link(Ref).
+
+await_coordinator_link(Ref) ->
+    receive
+        {amqp10_event, {link, Ref, attached}} ->
+            receive
+                {amqp10_event, {link, Ref, {detached, Err}}} ->
+                    {error, Err};
+                {amqp10_event, {link, Ref, credited}} ->
+                    {ok, Ref}
+            after ?TIMEOUT ->
+                      link_timeout
+            end;
+        {amqp10_event, {link, Ref, {detached, Err}}} ->
+            {error, Err}
+    after ?TIMEOUT ->
+              link_timeout
+    end.
+
+%% @doc Declares a transaction on a control link [4.3].
+%% Blocks until the coordinator replies.
+-spec declare_txn(link_ref()) -> {ok, TxnId :: binary()} | {error, term()}.
+declare_txn(CoordinatorLink) ->
+    declare_txn(CoordinatorLink, ?TIMEOUT).
+
+%% @doc Declares a transaction on a control link [4.3].
+%% Blocks until the coordinator replies or the timeout expires. A reply
+%% that arrives later is delivered as an amqp10_disposition message.
+-spec declare_txn(link_ref(), timeout()) -> {ok, TxnId :: binary()} | {error, term()}.
+declare_txn(CoordinatorLink, Timeout) ->
+    case send_control_msg(CoordinatorLink, #'v1_0.declare'{}, Timeout) of
+        {ok, {declared, TxnId}} ->
+            {ok, TxnId};
+        {ok, DeliveryState} ->
+            {error, DeliveryState};
+        {error, _} = Err ->
+            Err
+    end.
+
+%% @doc Discharges a transaction on a control link [4.3].
+%% Fail = false commits the transaction, Fail = true rolls it back.
+%% Blocks until the coordinator replies.
+-spec discharge_txn(link_ref(), TxnId :: binary(), Fail :: boolean()) ->
+    ok | {error, term()}.
+discharge_txn(CoordinatorLink, TxnId, Fail) ->
+    discharge_txn(CoordinatorLink, TxnId, Fail, ?TIMEOUT).
+
+%% @doc Discharges a transaction on a control link [4.3].
+%% Fail = false commits the transaction, Fail = true rolls it back.
+%% Blocks until the coordinator replies or the timeout expires. A reply
+%% that arrives later is delivered as an amqp10_disposition message.
+-spec discharge_txn(link_ref(), TxnId :: binary(), Fail :: boolean(), timeout()) ->
+    ok | {error, term()}.
+discharge_txn(CoordinatorLink, TxnId, Fail, Timeout)
+  when is_binary(TxnId) andalso
+       is_boolean(Fail) ->
+    Discharge = #'v1_0.discharge'{txn_id = {binary, TxnId},
+                                  fail = Fail},
+    case send_control_msg(CoordinatorLink, Discharge, Timeout) of
+        {ok, accepted} ->
+            ok;
+        {ok, DeliveryState} ->
+            {error, DeliveryState};
+        {error, _} = Err ->
+            Err
+    end.
+
+%% @doc Synchronously attaches a control link that requests the RabbitMQ XA
+%% extension. The coordinator offers it if it supports XA.
+-spec attach_coordinator_link_xa_sync(pid(), binary()) ->
+    {ok, link_ref()} | {error, term()} | link_timeout.
+attach_coordinator_link_xa_sync(Session, Name) ->
+    {ok, Ref} = attach_link(
+                  Session,
+                  #{name => Name,
+                    role => {sender, coordinator},
+                    snd_settle_mode => unsettled,
+                    rcv_settle_mode => first,
+                    coordinator_capabilities => [<<"amqp:local-transactions">>,
+                                                 <<"rabbitmq:xa">>],
+                    outcomes => [<<"amqp:accepted:list">>,
+                                 <<"amqp:rejected:list">>,
+                                 <<"amqp:modified:list">>]}),
+    await_coordinator_link(Ref).
+
+%% An Xid is {FormatId, GlobalTransactionId, BranchQualifier}.
+xid_to_amqp({FormatId, Gtrid, Bqual}) ->
+    {described, {symbol, <<"rabbitmq:xid">>},
+     {list, [{int, FormatId}, {binary, Gtrid}, {binary, Bqual}]}}.
+
+xa_message(Name, Fields) ->
+    {described, {symbol, Name}, {list, Fields}}.
+
+%% @doc Declares an XA branch.
+-spec xa_declare_txn(link_ref(), {integer(), binary(), binary()}) ->
+    {ok, TxnId :: binary()} | {error, term()}.
+xa_declare_txn(CoordinatorLink, Xid) ->
+    Declare = {described, {ulong, 16#31}, {list, [xid_to_amqp(Xid)]}},
+    case send_control_msg(CoordinatorLink, Declare, ?TIMEOUT) of
+        {ok, {declared, TxnId}} -> {ok, TxnId};
+        {ok, DeliveryState} -> {error, DeliveryState};
+        {error, _} = Err -> Err
+    end.
+
+%% @doc Prepares an XA branch.
+-spec xa_prepare(link_ref(), TxnId :: binary()) -> ok | {error, term()}.
+xa_prepare(CoordinatorLink, TxnId) ->
+    Msg = xa_message(<<"rabbitmq:xa-prepare">>, [{binary, TxnId}]),
+    case send_control_msg(CoordinatorLink, Msg, ?TIMEOUT) of
+        {ok, accepted} -> ok;
+        {ok, DeliveryState} -> {error, DeliveryState};
+        {error, _} = Err -> Err
+    end.
+
+-spec xa_commit(link_ref(), {integer(), binary(), binary()}) -> ok | {error, term()}.
+xa_commit(CoordinatorLink, Xid) ->
+    xa_accepted(CoordinatorLink, <<"rabbitmq:xa-commit">>, Xid).
+
+-spec xa_rollback(link_ref(), {integer(), binary(), binary()}) -> ok | {error, term()}.
+xa_rollback(CoordinatorLink, Xid) ->
+    xa_accepted(CoordinatorLink, <<"rabbitmq:xa-rollback">>, Xid).
+
+-spec xa_forget(link_ref(), {integer(), binary(), binary()}) -> ok | {error, term()}.
+xa_forget(CoordinatorLink, Xid) ->
+    xa_accepted(CoordinatorLink, <<"rabbitmq:xa-forget">>, Xid).
+
+xa_accepted(CoordinatorLink, Name, Xid) ->
+    Msg = xa_message(Name, [xid_to_amqp(Xid)]),
+    case send_control_msg(CoordinatorLink, Msg, ?TIMEOUT) of
+        {ok, accepted} -> ok;
+        {ok, DeliveryState} -> {error, DeliveryState};
+        {error, _} = Err -> Err
+    end.
+
+%% @doc Returns one page of the prepared branches of the user.
+-spec xa_recover(link_ref(), undefined | {integer(), binary(), binary()}) ->
+    {ok, [{integer(), binary(), binary()}], More :: boolean()} | {error, term()}.
+xa_recover(CoordinatorLink, StartAfter) ->
+    Fields = case StartAfter of
+                 undefined -> [];
+                 _ -> [xid_to_amqp(StartAfter)]
+             end,
+    Msg = xa_message(<<"rabbitmq:xa-recover">>, Fields),
+    case send_control_msg(CoordinatorLink, Msg, ?TIMEOUT) of
+        {ok, {xa_recovered, Xids, More}} -> {ok, Xids, More};
+        {ok, DeliveryState} -> {error, DeliveryState};
+        {error, _} = Err -> Err
+    end.
+
+send_control_msg(CoordinatorLink, Body, Timeout) ->
+    Tag = integer_to_binary(erlang:unique_integer([positive])),
+    Content = case Body of
+                  {described, _, _} -> Body;
+                  _ -> amqp10_framing:encode(Body)
+              end,
+    Value = #'v1_0.amqp_value'{content = Content},
+    Msg = amqp10_msg:new(Tag, Value, false),
+    case send_msg(CoordinatorLink, Msg) of
+        ok ->
+            receive
+                {amqp10_disposition, {DeliveryState, Tag}} ->
+                    {ok, DeliveryState};
+                {amqp10_event, {link, CoordinatorLink, {detached, Err}}} ->
+                    {error, {detached, Err}}
+            after Timeout ->
+                      {error, timeout}
+            end;
+        {error, _} = Err ->
+            Err
+    end.
 
 %% @doc Detaches a link.
 %% This is asynchronous and will notify completion of the attach request to the
