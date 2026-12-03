@@ -29,6 +29,14 @@ all() ->
      query_evaluation_with_search_errors,
      dn_lookup_result_handling,
      passwordless_login_dn_lookup,
+     dn_lookup_fallback_search_failures,
+     dn_lookup_fallback_search_base,
+     prebind_lookup_failure_does_not_bind_as_user,
+     passwordless_login_lookup_failures_and_tags,
+     nested_group_search_with_several_parents,
+     query_operators_propagate_search_errors,
+     for_query_resolution,
+     authorisation_callbacks_deny_on_search_errors,
      topic_read_query_variables_with_wildcard_word,
      rfc4514_escape_value,
      rfc4514_fill_dn,
@@ -1039,6 +1047,326 @@ passwordless_login_dn_lookup(_Config) ->
                            rabbit_auth_backend_ldap:user_login_authentication(<<"dave">>, []))
       end,
       [{other_bind, anon}]).
+
+dn_lookup_fallback_search_failures(_Config) ->
+    Failures = [{error, noSuchObject},
+                {error, invalidDNSyntax},
+                {ok, {referral, ["ldap://other"]}}],
+    Dn = "uid=alice,ou=People,dc=example,dc=com",
+    with_dn_lookup_env(
+      fun() ->
+              [begin
+                   mock_dn_search(found([]), Failure),
+                   ?assertMatch({refused, _, _}, login_as(<<"alice">>)),
+                   ?assertEqual(0, meck:num_calls(eldap, simple_bind, '_')),
+                   ?assertEqual(2, length(search_args()))
+               end || Failure <- Failures]
+      end),
+    with_dn_lookup_env(
+      fun() ->
+              [begin
+                   mock_dn_search(found([]), Failure),
+                   ?assertMatch({refused, _, _}, login_as(<<"alice">>)),
+                   ?assertEqual(1, meck:num_calls(eldap, simple_bind, '_')),
+                   ?assert(meck:called(eldap, simple_bind, ['_', Dn, <<"password">>]))
+               end || Failure <- Failures]
+      end,
+      [{dn_lookup_bind, as_user}]),
+    with_dn_lookup_env(
+      fun() ->
+              mock_dn_search(found([Dn, "uid=alice2,ou=People,dc=example,dc=com"]),
+                             found([Dn])),
+              ?assertMatch({refused, _, _}, login_as(<<"alice">>)),
+              ?assertEqual(1, length(search_args()))
+      end,
+      [{dn_lookup_bind, as_user}, {user_bind_pattern, "${username}@example.com"}]).
+
+dn_lookup_fallback_search_base(_Config) ->
+    with_dn_lookup_env(
+      fun() ->
+              mock_dn_search(found([]), {error, noSuchObject}),
+              login_as(<<"alice">>),
+              [Lookup, Fallback] = search_args(),
+              ?assertEqual(undefined, proplists:get_value(scope, Lookup)),
+              ?assertEqual("uid=alice,ou=People,dc=example,dc=com",
+                           proplists:get_value(base, Fallback)),
+              ?assertEqual(eldap:baseObject(), proplists:get_value(scope, Fallback)),
+              login_as(<<"a,b">>),
+              [_, CommaFallback] = search_args(),
+              Base = proplists:get_value(base, CommaFallback),
+              ?assertEqual(rabbit_auth_backend_ldap:escaped_user_dn(<<"a,b">>), Base),
+              ?assertEqual("uid=a\\,b,ou=People,dc=example,dc=com", Base),
+              ?assertNotEqual(rabbit_auth_backend_ldap:fill_user_dn_pattern(<<"a,b">>),
+                              Base),
+              ?assertEqual(eldap:baseObject(), proplists:get_value(scope, CommaFallback))
+      end).
+
+prebind_lookup_failure_does_not_bind_as_user(_Config) ->
+    Service = "cn=svc,dc=example,dc=com",
+    UserBound = fun() ->
+                        meck:called(eldap, simple_bind, ['_', '_', <<"password">>])
+                end,
+    with_dn_lookup_env(
+      fun() ->
+              meck:expect(eldap, simple_bind,
+                          fun(_LDAP, DN, _PW) when DN =:= Service ->
+                                  {error, invalidCredentials};
+                             (_LDAP, _DN, _PW) ->
+                                  ok
+                          end),
+              ?assertMatch({refused, _, _}, login_as(<<"alice">>)),
+              ?assertNot(UserBound()),
+              ?assertEqual(0, meck:num_calls(eldap, search, '_'))
+      end,
+      [{dn_lookup_bind, {Service, <<"wrong">>}}]),
+    with_dn_lookup_env(
+      fun() ->
+              mock_dn_search({ok, {referral, ["ldap://other"]}}, found(["uid=alice"])),
+              ?assertEqual({error, ldap_evaluate_error}, login_as(<<"alice">>)),
+              ?assertNot(UserBound()),
+              ?assertEqual(1, length(search_args()))
+      end).
+
+passwordless_login_lookup_failures_and_tags(_Config) ->
+    Found = "cn=Dave Smith,ou=People,dc=example,dc=com",
+    Admins = "cn=admins,ou=groups,dc=example,dc=com",
+    Suspended = "cn=suspended,ou=groups,dc=example,dc=com",
+    Login = fun() ->
+                    meck:reset(eldap),
+                    rabbit_auth_backend_ldap:user_login_authentication(<<"dave">>, [])
+            end,
+    with_dn_lookup_env(
+      fun() ->
+              mock_dn_search(found([Found]), found([Found])),
+              {ok, #auth_user{impl = ImplFun}} = Login(),
+              ?assertEqual(Found, (ImplFun())#impl.user_dn),
+              [LookupArgs] = search_args(),
+              ?assertEqual(eldap:equalityMatch(
+                             "uid", rabbit_auth_backend_ldap:fill_user_dn_pattern(<<"dave">>)),
+                           proplists:get_value(filter, LookupArgs)),
+              mock_dn_search(found([Found, "cn=Dave Jones,ou=People,dc=example,dc=com"]),
+                             found([Found])),
+              ?assertMatch({refused, _, _}, Login()),
+              mock_dn_search({ok, {referral, ["ldap://other"]}}, found([Found])),
+              ?assertEqual({error, ldap_evaluate_error}, Login())
+      end,
+      [{other_bind, anon}]),
+    with_dn_lookup_env(
+      fun() ->
+              mock_dn_search(found([Found]), found([Found])),
+              {ok, _} = Login(),
+              [LookupArgs] = search_args(),
+              ?assertEqual(eldap:equalityMatch("uid", "dave"),
+                           proplists:get_value(filter, LookupArgs))
+      end,
+      [{other_bind, anon}, {user_dn_pattern, "${username}"}]),
+    with_dn_lookup_env(
+      fun() ->
+              meck:expect(eldap, search,
+                          fun(_LDAP, Args) ->
+                                  Base = proplists:get_value(base, Args),
+                                  case {proplists:get_value(scope, Args), filter_value(Args)} of
+                                      {undefined, _} -> found([Found]);
+                                      {_, Found}     -> found([Base]);
+                                      {_, _}         -> found([])
+                                  end
+                          end),
+              {ok, #auth_user{tags = Tags}} = Login(),
+              ?assertEqual([administrator], Tags)
+      end,
+      [{other_bind, anon},
+       {tag_queries, [{administrator, {in_group, Admins}},
+                      {restricted, {'not', {in_group, Suspended}}}]}]),
+    with_dn_lookup_env(
+      fun() ->
+              {ok, #auth_user{impl = ImplFun}} = Login(),
+              ?assertEqual("uid=dave,ou=People,dc=example,dc=com",
+                           (ImplFun())#impl.user_dn),
+              ?assertEqual(0, meck:num_calls(eldap, search, '_'))
+      end,
+      [{other_bind, anon}, {dn_lookup_attribute, none}]).
+
+nested_group_search_with_several_parents(_Config) ->
+    Target = "cn=target,ou=groups,dc=example,dc=com",
+    P1 = "cn=p1,ou=groups,dc=example,dc=com",
+    P2 = "cn=p2,ou=groups,dc=example,dc=com",
+    Referral = {ok, {referral, ["ldap://other"]}},
+    User = test_user("cn=alice"),
+    E = fun(Results, Q) ->
+                mock_by_filter(Results),
+                rabbit_auth_backend_ldap:evaluate(Q, [], User, self())
+        end,
+    Nested = {in_group_nested, Target},
+    Parents = found([P1, P2]),
+    with_dn_lookup_env(
+      fun() ->
+              ?assertEqual(true, E(#{"cn=alice" => Parents,
+                                     P1 => {error, timeLimitExceeded},
+                                     P2 => found([Target])}, Nested)),
+              ?assertEqual({error, timeLimitExceeded},
+                           E(#{"cn=alice" => Parents,
+                               P1 => {error, timeLimitExceeded},
+                               P2 => found([])}, Nested)),
+              ?assertEqual({error, timeLimitExceeded},
+                           E(#{"cn=alice" => Parents,
+                               P1 => found([]),
+                               P2 => {error, timeLimitExceeded}}, Nested)),
+              ?assertEqual(false, E(#{"cn=alice" => Parents,
+                                      P1 => found(["cn=alice"]),
+                                      P2 => found([])}, Nested)),
+              ?assertEqual(false, E(#{"cn=alice" => Parents,
+                                      P1 => found([P1]),
+                                      P2 => found([])}, Nested)),
+              ?assertEqual({error, {referrals_not_supported, ["ldap://other"]}},
+                           E(#{"cn=alice" => Referral}, Nested)),
+              ?assertEqual({error, {referrals_not_supported, ["ldap://other"]}},
+                           E(#{"cn=alice" => Referral}, {'not', Nested}))
+      end,
+      [{group_lookup_base, "ou=groups,dc=example,dc=com"}]).
+
+query_operators_propagate_search_errors(_Config) ->
+    G1 = "cn=g1,ou=groups,dc=example,dc=com",
+    G2 = "cn=g2,ou=groups,dc=example,dc=com",
+    User = test_user("cn=alice"),
+    E = fun(Q) -> rabbit_auth_backend_ldap:evaluate(Q, [], User, self()) end,
+    Admin = {error, adminLimitExceeded},
+    Time = {error, timeLimitExceeded},
+    Q1 = {in_group, G1},
+    Q2 = {in_group, G2},
+    with_dn_lookup_env(
+      fun() ->
+              mock_by_base(#{"cn=a" => found([]), "cn=b" => Time}),
+              AttrA = {attribute, "cn=a", "description"},
+              AttrB = {attribute, "cn=b", "description"},
+              ?assertEqual(Time, E({equals, AttrA, AttrB})),
+              ?assertEqual(Time, E({equals, AttrB, AttrA})),
+              mock_by_base(#{"cn=a" => {error, noSuchObject},
+                             "cn=b" => found([#eldap_entry{object_name = "cn=b",
+                                                           attributes = [{"cn", ["b"]}]}])}),
+              ?assertEqual({error, noSuchObject},
+                           E({'not', {equals, AttrA, {string, "x"}}})),
+              ?assertEqual(true, E({'not', {equals, AttrB, {string, "x"}}})),
+              mock_by_base(#{G1 => Admin, G2 => Time}),
+              ?assertEqual(Admin, E({'or', [Q1, Q2]})),
+              ?assertEqual(Time, E({'or', [Q2, Q1]})),
+              ?assertEqual(Admin, E({'or', [{constant, false}, Q1]})),
+              ?assertEqual(Admin, E({'and', [Q1, Q2]})),
+              ?assertEqual(Admin, E({'and', [Q1, {constant, false}]})),
+              ?assertEqual(Admin, E({'not', {'or', [Q1, {constant, false}]}}))
+      end).
+
+for_query_resolution(_Config) ->
+    Args = [{username, <<"a|.*">>}, {resource, queue}, {name, <<"anything">>}],
+    ExchangeArgs = lists:keyreplace(resource, 1, Args, {resource, exchange}),
+    NoArgs = [{username, <<"alice">>}],
+    NoClause = {for, [{resource, queue, {string, "x"}}]},
+    Incomplete = {error, {for_query_incomplete}},
+    E = fun(Q, A) -> rabbit_auth_backend_ldap:evaluate(Q, A, undefined, undefined) end,
+    with_dn_lookup_env(
+      fun() ->
+              [begin
+                   ?assertEqual(Incomplete, E(Q, ExchangeArgs)),
+                   ?assertEqual(Incomplete, E({'not', Q}, ExchangeArgs)),
+                   ?assertMatch({error, {args_do_not_contain, resource, _}}, E(Q, NoArgs)),
+                   ?assertMatch({error, {args_do_not_contain, resource, _}},
+                                E({'not', Q}, NoArgs))
+               end || Q <- [{equals, NoClause, {string, "x"}},
+                            {equals, {string, "x"}, NoClause},
+                            {match, NoClause, {string, "^x"}},
+                            {match, {string, "x"}, NoClause}]],
+              Nested = {for, [{resource, queue,
+                               {for, [{permission, read, {string, "^${username}-"}}]}}]},
+              Match = fun(Name) ->
+                              E({match, {string, "${name}"}, Nested},
+                                lists:keystore(name, 1, [{permission, read} | Args],
+                                               {name, Name}))
+                      end,
+              ?assertEqual(false, Match(<<"anything">>)),
+              ?assertEqual(true, Match(<<"a|.*-q">>)),
+              ?assertEqual(Incomplete,
+                           E({match, {string, "${name}"}, Nested},
+                             [{permission, write} | Args]))
+      end).
+
+authorisation_callbacks_deny_on_search_errors(_Config) ->
+    Group = "cn=group,ou=groups,dc=example,dc=com",
+    UserDN = "cn=alice,ou=People,dc=example,dc=com",
+    User = test_user(UserDN),
+    Resource = #resource{virtual_host = <<"/">>, kind = queue, name = <<"q">>},
+    Denied = {error, ldap_evaluate_error},
+    Overrides = [{other_bind, anon},
+                 {group_lookup_base, "ou=groups,dc=example,dc=com"},
+                 {vhost_access_query, {'not', {in_group_nested, Group}}},
+                 {resource_access_query,
+                  {'not', {equals, {attribute, "${user_dn}", "employeeType"},
+                           {string, "contractor"}}}}],
+    with_dn_lookup_env(
+      fun() ->
+              meck:expect(eldap, search,
+                          fun(_LDAP, _Args) -> {error, adminLimitExceeded} end),
+              ?assertEqual(Denied,
+                           rabbit_auth_backend_ldap:check_vhost_access(User, <<"/">>, #{})),
+              ?assertEqual(Denied,
+                           rabbit_auth_backend_ldap:check_resource_access(
+                             User, Resource, read, #{}))
+      end,
+      Overrides),
+    with_dn_lookup_env(
+      fun() ->
+              meck:expect(eldap, search,
+                          fun(_LDAP, Args) ->
+                                  case proplists:get_value(scope, Args) of
+                                      undefined -> found([UserDN]);
+                                      _         -> {error, adminLimitExceeded}
+                                  end
+                          end),
+              {ok, #auth_user{tags = Tags}} =
+                  rabbit_auth_backend_ldap:user_login_authentication(
+                    <<"alice">>, [{password, <<"password">>}]),
+              ?assertEqual([], Tags)
+      end,
+      [{other_bind, anon},
+       {group_lookup_base, "ou=groups,dc=example,dc=com"},
+       {tag_queries, [{administrator, {'not', {in_group_nested, Group}}}]}]).
+
+login_as(Username) ->
+    meck:reset(eldap),
+    rabbit_auth_backend_ldap:user_login_authentication(
+      Username, [{password, <<"password">>}]).
+
+test_user(UserDN) ->
+    #auth_user{username = <<"alice">>,
+               impl     = fun() -> #impl{user_dn = UserDN, password = <<"pw">>} end}.
+
+found(DNs) ->
+    {ok, {eldap_search_result, [#eldap_entry{object_name = DN} || DN <- DNs], [], []}}.
+
+mock_dn_search(Lookup, Base) ->
+    meck:expect(eldap, search,
+                fun(_LDAP, Args) ->
+                        case proplists:get_value(scope, Args) of
+                            undefined -> Lookup;
+                            _         -> Base
+                        end
+                end).
+
+mock_by_filter(Results) ->
+    meck:expect(eldap, search,
+                fun(_LDAP, Args) -> maps:get(filter_value(Args), Results) end).
+
+mock_by_base(Results) ->
+    meck:expect(eldap, search,
+                fun(_LDAP, Args) ->
+                        maps:get(proplists:get_value(base, Args), Results)
+                end).
+
+filter_value(Args) ->
+    {equalityMatch, {'AttributeValueAssertion', _, Value}} =
+        proplists:get_value(filter, Args),
+    Value.
+
+search_args() ->
+    [Args || {_Pid, {eldap, search, [_LDAP, Args]}, _Result} <- meck:history(eldap)].
 
 with_dn_lookup_env(Fun) ->
     with_dn_lookup_env(Fun, []).
