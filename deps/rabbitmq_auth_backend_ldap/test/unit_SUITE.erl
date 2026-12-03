@@ -716,7 +716,7 @@ connection_error_in_second_operand_is_retried_on_a_new_connection(_Config) ->
                           fun(LDAP, SearchArgs) ->
                                   case proplists:get_value(attributes, SearchArgs) of
                                       ["a"] ->
-                                          {ok, {eldap_search_result, [], [], []}};
+                                          {ok, {eldap_search_result, [Entry], [], []}};
                                       ["b"] ->
                                           Searches = case get(b_searches) of
                                                          undefined -> [];
@@ -991,7 +991,8 @@ query_evaluation_with_search_errors(_Config) ->
                               fun(_LDAP, _Args) ->
                                       {ok, {eldap_search_result, [], [], []}}
                               end),
-                  ?assertEqual(true, E({'not', Equals})),
+                  ?assertEqual({error, noSuchObject}, E(Equals)),
+                  ?assertEqual({error, noSuchObject}, E({'not', Equals})),
                   ?assertEqual(true, E({'not', Nested}))
           end)
     after
@@ -1258,7 +1259,7 @@ query_operators_propagate_search_errors(_Config) ->
     Q2 = {in_group, G2},
     with_dn_lookup_env(
       fun() ->
-              mock_by_base(#{"cn=a" => found([]), "cn=b" => Time}),
+              mock_by_base(#{"cn=a" => found(["cn=a"]), "cn=b" => Time}),
               AttrA = {attribute, "cn=a", "description"},
               AttrB = {attribute, "cn=b", "description"},
               ?assertEqual(Time, E({equals, AttrA, AttrB})),

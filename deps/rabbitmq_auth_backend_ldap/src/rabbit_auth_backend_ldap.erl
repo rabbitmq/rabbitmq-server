@@ -564,8 +564,8 @@ attribute(DN, AttributeName, LDAP) ->
             {error, {referrals_not_supported, Referrals}};
         {ok, {eldap_search_result, E = [#eldap_entry{}|_], _Referrals, _Controls}} ->
             get_attributes(AttributeName, E);
-        {ok, {eldap_search_result, _Entries, _Referrals, _Controls}} ->
-            {error, not_found};
+        {ok, {eldap_search_result, [], _Referrals, _Controls}} ->
+            {error, noSuchObject};
         {error, _} = E ->
             E
     end.
