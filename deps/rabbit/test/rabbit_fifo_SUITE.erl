@@ -13,6 +13,7 @@
 -include_lib("rabbit_common/include/rabbit_framing.hrl").
 -include_lib("rabbit/src/rabbit_fifo.hrl").
 -include_lib("rabbit/include/rabbit_queue_type.hrl").
+-include_lib("rabbit/include/mc.hrl").
 
 %%%===================================================================
 %%% Common Test callbacks
@@ -4736,7 +4737,7 @@ machine_version_test(Config) ->
                   consumers = #{3 := #consumer{cfg = #consumer_cfg{priority = 0}}},
                   service_queue = S,
                   messages = Msgs}, ok,
-     [_|_]} = apply(meta(Config, Idx), {machine_version, 7, 9}, S1),
+     [_|_]} = apply(meta(Config, Idx), {machine_version, 7, 10}, S1),
 
     ?assertEqual(1, rabbit_fifo_pq:len(Msgs)),
     ?assert(priority_queue:is_queue(S)),
@@ -4764,16 +4765,16 @@ machine_version_waiting_consumer_test(Config) ->
                                                  #consumer_cfg{priority = 0}}},
                   service_queue = S,
                   messages = Msgs}, ok, _} = apply(meta(Config, Idx),
-                                                    {machine_version, 7, 9}, S1),
+                                                    {machine_version, 7, 10}, S1),
     %% validate message conversion to lqueue
     ?assertEqual(0, rabbit_fifo_pq:len(Msgs)),
     ?assert(priority_queue:is_queue(S)),
     ?assertEqual(1, priority_queue:len(S)),
     ok.
 
-convert_v7_to_v9_test(Config) ->
+convert_v7_to_v10_test(Config) ->
     ConfigV7 = [{machine_version, 7} | Config],
-    ConfigV9 = [{machine_version, 9} | Config],
+    ConfigV10 = [{machine_version, 10} | Config],
 
     EPid = test_util:fake_pid(node()),
     Pid1 = test_util:fake_pid(node()),
@@ -4798,7 +4799,7 @@ convert_v7_to_v9_test(Config) ->
     {StateV7, _} = run_log(rabbit_fifo_v7, ConfigV7, Init, Entries,
                            fun (_) -> true end),
     {#rabbit_fifo{consumers = Consumers}, ok, _} =
-        apply(meta(ConfigV9, ?LINE), {machine_version, 7, 9}, StateV7),
+        apply(meta(ConfigV10, ?LINE), {machine_version, 7, 10}, StateV7),
 
     ?assertMatch(#consumer{status = {suspected_down, up}},
                  maps:get(Cid1, Consumers)),
@@ -4860,16 +4861,16 @@ convert_v8_to_v9_deferred_test(Config) ->
     ?assertMatch(#{num_delayed_messages := 1}, rabbit_fifo_v8:overview(StateV8)),
 
     %% Upgrade to v9. Before the fix, the deferred entry stayed a bare key.
-    {StateV9, ok, _} = rabbit_fifo:apply(meta(ConfigV9, 4),
-                                         {machine_version, 8, 9}, StateV8),
-    ?assertMatch(#{num_delayed_messages := 1}, rabbit_fifo:overview(StateV9)),
+    {StateV9, ok, _} = rabbit_fifo_v9:apply(meta(ConfigV9, 4),
+                                            {machine_version, 8, 9}, StateV8),
+    ?assertMatch(#{num_delayed_messages := 1}, rabbit_fifo_v9:overview(StateV9)),
 
     %% Claiming the v8-deferred token must not crash, and must find the
     %% message (this failed with a function_clause before the fix).
-    Cmd = rabbit_fifo:make_delayed({assign_deferred, CKey, [Token]}),
-    {StateV9b, ok, _} = rabbit_fifo:apply(meta(ConfigV9, 5), Cmd, StateV9),
+    Cmd = rabbit_fifo_v9:make_delayed({assign_deferred, CKey, [Token]}),
+    {StateV9b, ok, _} = rabbit_fifo_v9:apply(meta(ConfigV9, 5), Cmd, StateV9),
     ?assertMatch(#{num_delayed_messages := 0,
-                   num_checked_out := 1}, rabbit_fifo:overview(StateV9b)),
+                   num_checked_out := 1}, rabbit_fifo_v9:overview(StateV9b)),
     ok.
 
 queue_ttl_test(C) ->
@@ -4937,6 +4938,21 @@ queue_ttl_test(C) ->
     %% but now it should be deleted
     [{mod_call, rabbit_quorum_queue, spawn_deleter, [QName]}]
         = rabbit_fifo:tick(Now + 3000, E3),
+    ok.
+
+queue_ttl_with_pending_txn_test(Config) ->
+    QName = rabbit_misc:r(<<"/">>, queue, <<"test">>),
+    TxnId = <<"txn">>,
+    S0 = rabbit_fifo:init(#{name => ?FUNCTION_NAME,
+                            queue_resource => QName,
+                            created => 1000,
+                            expires => 1000}),
+    {S1, ok, _} = txn_enq(Config, 1, 1000, 1, m1, TxnId, S0),
+    {S2, ok, []} = txn_prepare(Config, 2, TxnId, S1),
+    ?assertNotMatch([{mod_call, rabbit_quorum_queue, spawn_deleter, _}],
+                    rabbit_fifo:tick(5000, S2)),
+    {S3, ok, _} = txn_discharge(Config, 3, 5000, TxnId, abort, S2),
+    [{mod_call, rabbit_quorum_queue, spawn_deleter, [QName]}] = rabbit_fifo:tick(5000, S3),
     ok.
 
 queue_ttl_with_single_active_consumer_test(Config) ->
@@ -6071,6 +6087,860 @@ update_ingress_seeds_baseline_on_first_observation_test(_Config) ->
 
 %% Ingress tracking tests end
 
+
+%% AMQP transactions
+
+txn_commit_test(Config) ->
+    TxnId = <<"txn">>,
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, ok, Effs1} = txn_enq(Config, 1, 1, m1, TxnId, S0),
+    %% Resolution of pending work depends on the monitor of the owner.
+    ?ASSERT_EFF({monitor, process, P}, P == self(), Effs1),
+    {S2, ok, _} = txn_enq(Config, 2, 2, m2, TxnId, S1),
+    ?assertMatch(#{num_messages := 0,
+                   num_ready_messages := 0,
+                   num_pending_txns := 1,
+                   num_pending_txn_posts := 2}, rabbit_fifo:overview(S2)),
+    {S3, ok, _} = txn_discharge(Config, 3, 100, TxnId, commit, S2),
+    ?assertMatch(#{num_messages := 2,
+                   num_ready_messages := 2,
+                   num_pending_txns := 0,
+                   num_pending_txn_posts := 0}, rabbit_fifo:overview(S3)),
+    {S4, 1} = deq_idx(Config, 4, 200, S3),
+    {_, 2} = deq_idx(Config, 5, 200, S4),
+    ok.
+
+txn_abort_test(Config) ->
+    TxnId = <<"txn">>,
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, ok, _} = txn_enq(Config, 1, 1, crypto:strong_rand_bytes(1000), TxnId, S0),
+    #{reclaimable_bytes_count := Reclaimable1} = rabbit_fifo:overview(S1),
+    {S2, ok, _} = txn_discharge(Config, 2, 0, TxnId, abort, S1),
+    ?assertMatch(#{num_messages := 0,
+                   num_pending_txns := 0,
+                   num_pending_txn_posts := 0}, rabbit_fifo:overview(S2)),
+    #{reclaimable_bytes_count := Reclaimable2} = rabbit_fifo:overview(S2),
+    ?assert(Reclaimable2 - Reclaimable1 > 1000),
+    %% A discharge for a transaction the queue holds nothing for is a no-op.
+    {S3, ok, []} = txn_discharge(Config, 3, 0, TxnId, commit, S2),
+    ?assertMatch(#{num_messages := 0}, rabbit_fifo:overview(S3)),
+    ok.
+
+%% Transactional and non-transactional enqueues of an owner share its
+%% enqueue sequence.
+txn_shares_enqueue_sequence_test(Config) ->
+    TxnId = <<"txn">>,
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, n1, S0),
+    {S2, ok, _} = txn_enq(Config, 2, 2, t1, TxnId, S1),
+    {S3, _} = enq(Config, 3, 3, n2, S2),
+    %% A resend of a transactional enqueue that was applied before.
+    {S4, ok, _} = txn_enq(Config, 4, 2, t1, TxnId, S3),
+    %% A gap in the sequence.
+    {S5, not_enqueued, _} = txn_enq(Config, 5, 5, t2, TxnId, S4),
+    ?assertMatch(#{num_messages := 2,
+                   num_pending_txn_posts := 1}, rabbit_fifo:overview(S5)),
+    {S6, ok, _} = txn_discharge(Config, 6, 0, TxnId, commit, S5),
+    %% Committed messages are appended to the ready messages.
+    {S7, 1} = deq_idx(Config, 7, 0, S6),
+    {S8, 3} = deq_idx(Config, 8, 0, S7),
+    {_, 2} = deq_idx(Config, 9, 0, S8),
+    ok.
+
+%% An owner holds at most one pending transaction.
+txn_conflict_test(Config) ->
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, ok, _} = txn_enq(Config, 1, 1, m1, <<"txn 1">>, S0),
+    {S2, {txn_rejected, txn_conflict}, _} = txn_enq(Config, 2, 2, m2, <<"txn 2">>, S1),
+    ?assertMatch(#{num_pending_txns := 1,
+                   num_pending_txn_posts := 1}, rabbit_fifo:overview(S2)),
+    ok.
+
+%% With reject-publish, pending enqueues count towards the limit,
+%% because a committed enqueue cannot be refused.
+txn_reject_publish_test(Config) ->
+    TxnId = <<"txn">>,
+    S0 = init(#{name => ?FUNCTION_NAME,
+                queue_resource => rabbit_misc:r("/", queue, ?FUNCTION_NAME_B),
+                max_length => 1,
+                overflow_strategy => reject_publish}),
+    {S1, ok, _} = txn_enq(Config, 1, 1, m1, TxnId, S0),
+    {S2, ok, _} = txn_enq(Config, 2, 2, m2, TxnId, S1),
+    {S3, {txn_rejected, maxlen}, _} = txn_enq(Config, 3, 3, m3, TxnId, S2),
+    %% The transaction cannot commit any more.
+    {S4, {txn_rejected, maxlen}, _} = txn_enq(Config, 4, 4, m4, TxnId, S3),
+    %% A resend of the rejected enqueue is rejected again.
+    {S5, {txn_rejected, maxlen}, _} = txn_enq(Config, 5, 3, m3, TxnId, S4),
+    ?assertMatch(#{num_pending_txn_posts := 2}, rabbit_fifo:overview(S5)),
+    {S6, ok, _} = txn_discharge(Config, 6, 0, TxnId, abort, S5),
+    ?assertMatch(#{num_messages := 0,
+                   num_pending_txns := 0}, rabbit_fifo:overview(S6)),
+    ok.
+
+%% With drop-head, pending enqueues do not drop ready messages
+%% before the commit.
+txn_drop_head_test(Config) ->
+    TxnId = <<"txn">>,
+    S0 = init(#{name => ?FUNCTION_NAME,
+                queue_resource => rabbit_misc:r("/", queue, ?FUNCTION_NAME_B),
+                max_length => 1,
+                overflow_strategy => drop_head}),
+    {S1, ok, _} = txn_enq(Config, 1, 1, m1, TxnId, S0),
+    {S2, ok, _} = txn_enq(Config, 2, 2, m2, TxnId, S1),
+    {S3, _} = enq(Config, 3, 3, n1, S2),
+    ?assertMatch(#{num_messages := 1}, rabbit_fifo:overview(S3)),
+    {S4, ok, _} = txn_discharge(Config, 4, 0, TxnId, commit, S3),
+    ?assertMatch(#{num_messages := 1}, rabbit_fifo:overview(S4)),
+    {_, 2} = deq_idx(Config, 5, 0, S4),
+    ok.
+
+%% Ra requires live_indexes/1 to be ordered by Raft index.
+txn_live_indexes_test(Config) ->
+    TxnId = <<"txn">>,
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, ok, _} = txn_enq(Config, 1, 1, m1, TxnId, S0),
+    {S2, _} = enq(Config, 2, 2, n1, S1),
+    %% The body of a pending enqueue must survive log compaction.
+    ?assertEqual({ra_seq, ra_seq:from_list([1, 2])}, rabbit_fifo:live_indexes(S2)),
+    ?assertMatch(#{smallest_raft_index := 1}, rabbit_fifo:overview(S2)),
+    {S3, _} = enq(Config, 3, 3, n2, S2),
+    {S4, ok, _} = txn_discharge(Config, 4, 0, TxnId, commit, S3),
+    %% The ready messages are at indexes 2, 3 and 1 in delivery order.
+    ?assertMatch(#rabbit_fifo{txns = #txns{unsorted_pq = true}}, S4),
+    ?assertEqual({ra_seq, ra_seq:from_list([1, 2, 3])}, rabbit_fifo:live_indexes(S4)),
+    %% The overview estimates the smallest index from the heads of the buckets.
+    ?assertMatch(#{smallest_raft_index := 2}, rabbit_fifo:overview(S4)),
+    {S5, 2} = deq_idx(Config, 5, 0, S4),
+    {S6, 3} = deq_idx(Config, 6, 0, S5),
+    ?assertEqual({ra_seq, ra_seq:from_list([1])}, rabbit_fifo:live_indexes(S6)),
+    {S7, 1} = deq_idx(Config, 7, 0, S6),
+    %% The flag is cleared once the priority queue is empty.
+    ?assertMatch(#rabbit_fifo{txns = #txns{unsorted_pq = false}}, S7),
+    ?assertEqual({ra_seq, []}, rabbit_fifo:live_indexes(S7)),
+    ok.
+
+%% The message becomes available at commit, so its TTL starts then.
+txn_ttl_starts_at_commit_test(Config) ->
+    TxnId = <<"txn">>,
+    S0 = init(#{name => ?FUNCTION_NAME,
+                queue_resource => rabbit_misc:r("/", queue, ?FUNCTION_NAME_B),
+                msg_ttl => 1000}),
+    {S1, ok, _} = txn_enq(Config, 1, 0, 1, m1, TxnId, S0),
+    {S2, ok, _} = txn_discharge(Config, 2, 5000, TxnId, commit, S1),
+    {_, 1} = deq_idx(Config, 3, 5500, S2),
+    {S3, _, _} = apply(meta(Config, 4, 6500),
+                       rabbit_fifo:make_checkout({<<"c">>, self()}, {dequeue, settled}, #{}),
+                       S2),
+    ?assertMatch(#{num_messages := 0}, rabbit_fifo:overview(S3)),
+    ok.
+
+%% A delivery time is evaluated with the time of the commit.
+txn_delivery_time_test(Config) ->
+    Msg = mc:set_annotation(?ANN_DELIVERY_TIME, 10_000, mk_mc(<<"m1">>)),
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, ok, _} = txn_enq(Config, 1, 1, Msg, <<"txn 1">>, S0),
+    {S2, ok, _} = txn_discharge(Config, 2, 5000, <<"txn 1">>, commit, S1),
+    ?assertMatch(#{num_delayed_messages := 1,
+                   num_ready_messages := 0}, rabbit_fifo:overview(S2)),
+    {S3, ok, _} = txn_enq(Config, 3, 2, Msg, <<"txn 2">>, S2),
+    {S4, ok, _} = txn_discharge(Config, 4, 20_000, <<"txn 2">>, commit, S3),
+    ?assertMatch(#{num_ready_messages := 1}, rabbit_fifo:overview(S4)),
+    ok.
+
+%% A purge does not drop pending enqueues, because they are not in the
+%% queue yet.
+txn_purge_test(Config) ->
+    TxnId = <<"txn">>,
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, ok, _} = txn_enq(Config, 1, 1, m1, TxnId, S0),
+    {S2, {purge, 0}, _} = apply(meta(Config, 2), rabbit_fifo:make_purge(), S1),
+    {S3, ok, _} = txn_discharge(Config, 3, 0, TxnId, commit, S2),
+    ?assertMatch(#{num_messages := 1}, rabbit_fifo:overview(S3)),
+    ok.
+
+%% A new leader monitors the owners of pending transactions.
+txn_state_enter_monitors_owner_test(Config) ->
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, ok, _} = txn_enq(Config, 1, 1, m1, <<"txn">>, S0),
+    {S2, _, _} = apply(meta(Config, 2), {down, self(), noproc}, S1),
+    ?assertMatch(#{num_enqueuers := 0,
+                   num_pending_txns := 1}, rabbit_fifo:overview(S2)),
+    Effects = rabbit_fifo:state_enter(leader, S2),
+    ?ASSERT_EFF({monitor, process, P}, P == self(), Effects),
+    ok.
+
+%% The log entry of a committed message is the transactional command.
+txn_read_committed_message_test(Config) ->
+    TxnId = <<"txn">>,
+    Cmd = rabbit_fifo:make_tx(TxnId, rabbit_fifo:make_enqueue(self(), 1, m1)),
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, ok, _} = apply(meta(Config, 1, 0, {notify, 1, self()}), Cmd, S0),
+    {S2, ok, _} = txn_discharge(Config, 2, 0, TxnId, commit, S1),
+    {_, _, Effs} = apply(meta(Config, 3),
+                         rabbit_fifo:make_checkout({<<"c">>, self()}, {dequeue, settled}, #{}),
+                         S2),
+    {value, {log, [1], Fun}} = lists:search(fun(E) -> element(1, E) == log end, Effs),
+    ?assertMatch([{reply, _, {wrap_reply, {dequeue, {_, {_, m1}}, 0}}}], Fun([Cmd])),
+    ok.
+
+convert_v9_to_v10_test(Config) ->
+    ConfigV9 = [{machine_version, 9} | Config],
+    ConfigV10 = [{machine_version, 10} | Config],
+    S0 = rabbit_fifo_v9:init(#{name => ?FUNCTION_NAME,
+                               queue_resource => rabbit_misc:r("/", queue, ?FUNCTION_NAME_B)}),
+    {S1, _, _} = rabbit_fifo_v9:apply(meta(ConfigV9, 1, 0, {notify, 1, self()}),
+                                      rabbit_fifo_v9:make_enqueue(self(), 1, m1), S0),
+    {S2, ok, _} = rabbit_fifo:apply(meta(ConfigV10, 2), {machine_version, 9, 10}, S1),
+    ?assertMatch(#rabbit_fifo{txns = #txns{}}, S2),
+    ?assertMatch(#{num_messages := 1,
+                   num_pending_txns := 0}, rabbit_fifo:overview(S2)),
+    {S3, ok, _} = txn_enq(ConfigV10, 3, 2, m2, <<"txn">>, S2),
+    {S4, ok, _} = txn_discharge(ConfigV10, 4, 0, <<"txn">>, commit, S3),
+    ?assertMatch(#{num_messages := 2}, rabbit_fifo:overview(S4)),
+    ok.
+
+txn_settle_commit_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, _} = enq(Config, 2, 2, m2, S1),
+    {S3, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 3, Cid, 2, S2),
+    {S4, ok, Effs4} = txn_settle(Config, 4, TxnId, rabbit_fifo:make_settle(CKey, [MsgId]), S3),
+    %% Resolution of pending work depends on the monitor of the owner.
+    ?ASSERT_EFF({monitor, process, P}, P == self(), Effs4),
+    %% The message stays checked out until the commit.
+    ?assertMatch(#{num_messages := 2,
+                   num_checked_out := 2,
+                   num_pending_txns := 1,
+                   num_pending_txn_retirements := 1}, rabbit_fifo:overview(S4)),
+    {S5, ok, _} = txn_discharge(Config, 5, 0, TxnId, commit, S4),
+    ?assertMatch(#{num_messages := 1,
+                   num_checked_out := 1,
+                   num_pending_txns := 0,
+                   num_pending_txn_retirements := 0}, rabbit_fifo:overview(S5)),
+    ?assertEqual([], rabbit_fifo:get_checked_out(CKey, MsgId, MsgId, S5)),
+    ok.
+
+%% On abort, the messages stay checked out.
+txn_settle_abort_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 2, Cid, 1, S1),
+    {S3, ok, _} = txn_settle(Config, 3, TxnId, rabbit_fifo:make_settle(CKey, [MsgId]), S2),
+    {S4, ok, _} = txn_discharge(Config, 4, 0, TxnId, abort, S3),
+    ?assertMatch(#{num_messages := 1,
+                   num_checked_out := 1,
+                   num_pending_txns := 0}, rabbit_fifo:overview(S4)),
+    %% The client settles the message again.
+    {S5, _} = settle(Config, CKey, 5, [MsgId], S4),
+    ?assertMatch(#{num_messages := 0}, rabbit_fifo:overview(S5)),
+    ok.
+
+%% A prepared transaction no longer belongs to its owner, which can start
+%% another transaction while the first one waits for its outcome.
+txn_prepare_test(Config) ->
+    Txn1 = <<"txn 1">>,
+    Txn2 = <<"txn 2">>,
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, ok, _} = txn_enq(Config, 1, 1, m1, Txn1, S0),
+    %% Without prepare the owner holds one pending transaction.
+    {_, {txn_rejected, txn_conflict}, _} = txn_enq(Config, 2, 2, m2, Txn2, S1),
+    {S2, ok, []} = txn_prepare(Config, 2, Txn1, S1),
+    %% Prepares are idempotent, and a transaction the queue holds nothing
+    %% for is a no-op.
+    {S2a, ok, []} = txn_prepare(Config, 3, Txn1, S2),
+    {S2b, ok, []} = txn_prepare(Config, 4, <<"unknown">>, S2a),
+    ?assertMatch(#{num_pending_txns := 1,
+                   num_pending_txn_posts := 1}, rabbit_fifo:overview(S2b)),
+    {S3, ok, _} = txn_enq(Config, 5, 2, m2, Txn2, S2b),
+    ?assertMatch(#{num_messages := 0,
+                   num_pending_txns := 2,
+                   num_pending_txn_posts := 2}, rabbit_fifo:overview(S3)),
+    ?assert(rabbit_fifo:query_txn_pending(Txn1, S3)),
+    {S4, ok, _} = txn_discharge(Config, 6, 0, Txn2, commit, S3),
+    {S5, ok, _} = txn_discharge(Config, 7, 0, Txn1, commit, S4),
+    ?assertMatch(#{num_messages := 2,
+                   num_pending_txns := 0,
+                   num_pending_txn_posts := 0}, rabbit_fifo:overview(S5)),
+    %% The enqueues are in the order of the commits.
+    {S6, 5} = deq_idx(Config, 8, 200, S5),
+    {_, 1} = deq_idx(Config, 9, 200, S6),
+    ok.
+
+txn_prepare_settle_resend_test(Config) ->
+    lists:foreach(fun(Outcome) -> txn_prepare_settle_resend(Config, Outcome) end,
+                  [commit, abort]).
+
+txn_prepare_settle_resend(Config, Outcome) ->
+    TxnId = <<"prepared">>,
+    NextTxnId = <<"next">>,
+    Cid = {<<"consumer">>, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, #{key := CKey, next_msg_id := MsgId}, _} = checkout(Config, 2, Cid, 1, S1),
+    Settlement = rabbit_fifo:make_settle(CKey, [MsgId]),
+    {S3, ok, _} = txn_settle(Config, 3, TxnId, Settlement, S2),
+    {S4, ok, _} = txn_enq(Config, 4, 2, m2, TxnId, S3),
+    {S5, ok, _} = txn_prepare(Config, 5, TxnId, S4),
+    {S6, ok, _} = txn_settle(Config, 6, TxnId, Settlement, S5),
+    {S7, ok, _} = txn_enq(Config, 7, 3, m3, NextTxnId, S6),
+    {S8, ok, _} = txn_settle(Config, 8, TxnId, Settlement, S7),
+    {S9, ok, _} = txn_enq(Config, 9, 2, m2, TxnId, S8),
+    ?assertMatch(#{num_pending_txns := 2,
+                   num_pending_txn_posts := 2,
+                   num_pending_txn_retirements := 1}, rabbit_fifo:overview(S9)),
+    ?assertMatch(#{prepared := true, enqueues := 1, settlements := 1},
+                 rabbit_fifo:query_txn_info(TxnId, S9)),
+    {S10, _, _} = apply(meta(Config, 10), rabbit_fifo:make_checkout(Cid, remove, #{}), S9),
+    {S11, ok, _} = txn_settle(Config, 11, TxnId, Settlement, S10),
+    {S12, ok, _} = txn_discharge(Config, 12, 0, TxnId, Outcome, S11),
+    ?assertNot(rabbit_fifo:query_txn_pending(TxnId, S12)),
+    ?assert(rabbit_fifo:query_txn_pending(NextTxnId, S12)),
+    {S13, ok, _} = txn_discharge(Config, 13, 0, NextTxnId, commit, S12),
+    ?assertMatch(#{num_messages := 2,
+                   num_pending_txns := 0,
+                   num_pending_txn_posts := 0,
+                   num_pending_txn_retirements := 0}, rabbit_fifo:overview(S13)),
+    ExpectedIdx = case Outcome of commit -> 4; abort -> 1 end,
+    {S14, ExpectedIdx} = deq_idx(Config, 14, 0, S13),
+    {_, 7} = deq_idx(Config, 15, 0, S14),
+    ok.
+
+txn_prepare_rejects_new_work_test(Config) ->
+    TxnId = <<"prepared">>,
+    Cid = {<<"consumer">>, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, #{key := CKey, next_msg_id := MsgId}, _} = checkout(Config, 2, Cid, 1, S1),
+    {S3, ok, _} = txn_enq(Config, 3, 2, m2, TxnId, S2),
+    {S4, ok, _} = txn_prepare(Config, 4, TxnId, S3),
+    {S5, {txn_rejected, txn_conflict}, _} =
+        txn_settle(Config, 5, TxnId, rabbit_fifo:make_settle(CKey, [MsgId]), S4),
+    {S6, {txn_rejected, txn_conflict}, _} = txn_enq(Config, 6, 3, m3, TxnId, S5),
+    ?assertMatch(#{prepared := true, enqueues := 1, settlements := 0},
+                 rabbit_fifo:query_txn_info(TxnId, S6)),
+    {S7, ok, _} = txn_discharge(Config, 7, 0, TxnId, commit, S6),
+    ?assertMatch(#{num_messages := 2,
+                   num_pending_txns := 0}, rabbit_fifo:overview(S7)),
+    ok.
+
+txn_prepare_enqueue_after_owner_down_test(Config) ->
+    TxnId = <<"prepared">>,
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, ok, _} = txn_enq(Config, 1, 1, m1, TxnId, S0),
+    {S2, ok, _} = txn_prepare(Config, 2, TxnId, S1),
+    {S3, _, _} = apply(meta(Config, 3), {down, self(), noproc}, S2),
+    {S4, {txn_rejected, txn_conflict}, _} = txn_enq(Config, 4, 1, m1, TxnId, S3),
+    ?assertMatch(#{prepared := true, enqueues := 1},
+                 rabbit_fifo:query_txn_info(TxnId, S4)),
+    {S5, ok, _} = txn_discharge(Config, 5, 0, TxnId, commit, S4),
+    ?assertMatch(#{num_messages := 1,
+                   num_pending_txns := 0,
+                   num_pending_txn_posts := 0}, rabbit_fifo:overview(S5)),
+    {_, 1} = deq_idx(Config, 6, 0, S5),
+    ok.
+
+%% A prepared transaction does not depend on its owner.
+txn_prepare_owner_down_test(Config) ->
+    TxnId = <<"txn">>,
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, ok, _} = txn_enq(Config, 1, 1, m1, TxnId, S0),
+    %% An open transaction is resolved when its owner is down.
+    {_, _, Effs1} = apply(meta(Config, 2), {down, self(), noproc}, S1),
+    ?ASSERT_EFF({aux, {resolve_txns, [Id]}}, Id == TxnId, Effs1),
+    {S2, ok, []} = txn_prepare(Config, 2, TxnId, S1),
+    {S3, _, Effs2} = apply(meta(Config, 3), {down, self(), noproc}, S2),
+    ?ASSERT_NO_EFF({aux, {resolve_txns, _}}, Effs2),
+    ?assertMatch(#{num_messages := 0,
+                   num_pending_txns := 1,
+                   num_pending_txn_posts := 1}, rabbit_fifo:overview(S3)),
+    %% The queue asks the log about it on a tick, whatever the age, but
+    %% not as often as about a transaction that is open.
+    Effs3 = rabbit_fifo:tick(1, S3),
+    ?assert(lists:member({aux, {resolve_txns, [], [TxnId]}}, Effs3)),
+    {S4, ok, _} = txn_discharge(Config, 4, 0, TxnId, commit, S3),
+    ?assertMatch(#{num_messages := 1,
+                   num_pending_txns := 0}, rabbit_fifo:overview(S4)),
+    ok.
+
+%% A resolver for open transactions does not hold back the prepared ones.
+txn_resolve_prepared_with_open_test(Config) ->
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, ok, _} = txn_enq(Config, 1, 1, m1, <<"prepared">>, S0),
+    {S2, ok, _} = txn_prepare(Config, 2, <<"prepared">>, S1),
+    {S3, ok, _} = txn_enq(Config, 3, 2, m2, <<"open">>, S2),
+    {S4, _, _} = apply(meta(Config, 4), {down, self(), noproc}, S3),
+    ?assertMatch([{aux, {resolve_txns, [<<"open">>], [<<"prepared">>]}}],
+                 [E || {aux, {resolve_txns, _, _}} = E <- rabbit_fifo:tick(1, S4)]),
+    _ = ra_machine_ets:start_link(),
+    %% The cache is the seventh element of the aux record.
+    Resolver = spawn(fun() -> receive stop -> ok end end),
+    Aux0 = setelement(7, init_aux(?FUNCTION_NAME), #{txn_resolver => Resolver}),
+    Cmd = {resolve_txns, [<<"open">>], [<<"prepared">>]},
+    {no_reply, Aux0, _} = handle_aux(leader, cast, Cmd, Aux0, #{}),
+    MRef = erlang:monitor(process, Resolver),
+    Resolver ! stop,
+    receive {'DOWN', MRef, process, Resolver, _} -> ok end,
+    {no_reply, Aux1, _} = handle_aux(leader, cast, Cmd, Aux0, #{}),
+    ?assertMatch(#{prepared_resolved_at := _}, element(7, Aux1)),
+    ok.
+
+%% The session has forgotten the deliveries of a prepared transaction, so an
+%% abort returns the messages instead of leaving them checked out.
+txn_prepare_settle_abort_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 2, Cid, 1, S1),
+    {S3, ok, _} = txn_settle(Config, 3, TxnId, rabbit_fifo:make_settle(CKey, [MsgId]), S2),
+    {S4, ok, []} = txn_prepare(Config, 4, TxnId, S3),
+    ?assertMatch(#{num_messages := 1,
+                   num_checked_out := 1,
+                   num_pending_txns := 1,
+                   num_pending_txn_retirements := 1}, rabbit_fifo:overview(S4)),
+    {S5, ok, _} = txn_discharge(Config, 5, 0, TxnId, abort, S4),
+    %% The consumer has credit, so the message is delivered again.
+    ?assertMatch(#{num_messages := 1,
+                   num_pending_txns := 0,
+                   num_pending_txn_retirements := 0}, rabbit_fifo:overview(S5)),
+    ?assertEqual([], rabbit_fifo:get_checked_out(CKey, MsgId, MsgId, S5)),
+    ?assertMatch([{_, {1, #{delivery_count := 1}}}],
+                 rabbit_fifo:get_checked_out(CKey, MsgId + 1, MsgId + 1, S5)),
+    ok.
+
+txn_prepare_orphan_abort_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 2, Cid, 1, S1),
+    {S3, ok, _} = txn_settle(Config, 3, TxnId, rabbit_fifo:make_settle(CKey, [MsgId]), S2),
+    {S4, ok, []} = txn_prepare(Config, 4, TxnId, S3),
+    {S5, _, _} = apply(meta(Config, 5), rabbit_fifo:make_checkout(Cid, remove, #{}), S4),
+    {S6, ok, _} = txn_discharge(Config, 6, 0, TxnId, abort, S5),
+    {S7, #{key := CKey2,
+           next_msg_id := MsgId2}, _} = checkout(Config, 7, {<<"c2">>, self()}, 1, S6),
+    ?assertMatch([{_, {1, #{delivery_count := 1}}}],
+                 rabbit_fifo:get_checked_out(CKey2, MsgId2, MsgId2, S7)),
+    ok.
+
+%% A prepared settlement is applied on commit.
+txn_prepare_settle_commit_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 2, Cid, 1, S1),
+    {S3, ok, _} = txn_settle(Config, 3, TxnId, rabbit_fifo:make_settle(CKey, [MsgId]), S2),
+    {S4, ok, []} = txn_prepare(Config, 4, TxnId, S3),
+    %% The message stays checked out, and is not returned implicitly when its
+    %% consumer is removed.
+    {S5, ok, _} = txn_discharge(Config, 5, 0, TxnId, commit, S4),
+    ?assertMatch(#{num_messages := 0,
+                   num_checked_out := 0,
+                   num_pending_txns := 0}, rabbit_fifo:overview(S5)),
+    ok.
+
+txn_return_commit_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 2, Cid, 1, S1),
+    {S3, ok, _} = txn_settle(Config, 3, TxnId, rabbit_fifo:make_return(CKey, [MsgId]), S2),
+    ?assertMatch([{MsgId, _}], rabbit_fifo:get_checked_out(CKey, MsgId, MsgId, S3)),
+    {S4, ok, Effs} = txn_discharge(Config, 4, 0, TxnId, commit, S3),
+    %% The returned message is delivered again.
+    ?ASSERT_EFF({log_ext, [1], _Fun, _}, Effs),
+    ?assertMatch([{_, {1, _}}], rabbit_fifo:get_checked_out(CKey, MsgId + 1, MsgId + 1, S4)),
+    ok.
+
+%% Dead lettering of a discarded message happens at commit.
+txn_discard_commit_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = init(#{name => ?FUNCTION_NAME,
+                queue_resource => rabbit_misc:r(<<"/">>, queue, ?FUNCTION_NAME_B),
+                dead_letter_handler => {at_most_once, {somemod, somefun, [somearg]}}}),
+    Mc = mk_mc(<<"m1">>),
+    Enq = rabbit_fifo:make_enqueue(self(), 1, Mc),
+    {S1, _} = enq(Config, 1, 1, Mc, S0),
+    {S2, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 2, Cid, 1, S1),
+    {S3, ok, Effs3} = txn_settle(Config, 3, TxnId, rabbit_fifo:make_discard(CKey, [MsgId]), S2),
+    ?ASSERT_NO_EFF({log, [1], _}, Effs3),
+    {S4, ok, Effs4} = txn_discharge(Config, 4, 0, TxnId, commit, S3),
+    {value, {log, [1], Fun}} = lists:search(fun(E) -> element(1, E) == log end, Effs4),
+    ?assertMatch([{mod_call, somemod, somefun, [somearg, rejected, [_]]}], Fun([Enq])),
+    ?assertMatch(#{num_messages := 0}, rabbit_fifo:overview(S4)),
+    ok.
+
+%% A settlement that could not be applied at commit is rejected, and the
+%% transaction rejects all further work.
+txn_settle_not_checked_out_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 2, Cid, 1, S1),
+    {S3, {txn_rejected, not_checked_out}, _} =
+        txn_settle(Config, 3, TxnId, rabbit_fifo:make_settle(CKey, [MsgId, MsgId + 1]), S2),
+    {S4, {txn_rejected, not_checked_out}, _} = txn_enq(Config, 4, 2, m2, TxnId, S3),
+    %% The consumer does not exist.
+    {_, {txn_rejected, not_checked_out}, _} =
+        txn_settle(Config, 5, <<"txn 2">>, rabbit_fifo:make_settle(CKey + 1, [MsgId]),
+                   test_init(?FUNCTION_NAME)),
+    {S5, ok, _} = txn_discharge(Config, 6, 0, TxnId, abort, S4),
+    ?assertMatch(#{num_messages := 1,
+                   num_checked_out := 1,
+                   num_pending_txns := 0}, rabbit_fifo:overview(S5)),
+    ok.
+
+%% A settlement resent after the consumer was removed, for example after a
+%% leader change, does not fail the transaction.
+txn_settle_resend_after_consumer_removed_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 2, Cid, 1, S1),
+    Settle = rabbit_fifo:make_settle(CKey, [MsgId]),
+    {S3, ok, _} = txn_settle(Config, 3, TxnId, Settle, S2),
+    {S4, _, _} = apply(meta(Config, 4), rabbit_fifo:make_checkout(Cid, remove, #{}), S3),
+    {S5, ok, _} = txn_settle(Config, 5, TxnId, Settle, S4),
+    {S6, ok, _} = txn_discharge(Config, 6, 0, TxnId, commit, S5),
+    ?assertMatch(#{num_messages := 0,
+                   num_pending_txns := 0}, rabbit_fifo:overview(S6)),
+    ok.
+
+txn_enqueue_resend_after_conflict_test(Config) ->
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, ok, _} = txn_enq(Config, 1, 1, m1, <<"txn 1">>, S0),
+    {S2, {txn_rejected, txn_conflict}, _} = txn_enq(Config, 2, 2, m2, <<"txn 2">>, S1),
+    {_, {txn_rejected, txn_conflict}, _} = txn_enq(Config, 3, 2, m2, <<"txn 2">>, S2),
+    ok.
+
+txn_without_owner_test(Config) ->
+    S0 = test_init(?FUNCTION_NAME),
+    Cmd = rabbit_fifo:make_tx(<<"txn">>, rabbit_fifo:make_enqueue(self(), 1, m1)),
+    ?assertEqual({S0, {txn_rejected, no_owner}, []}, apply(meta(Config, 1), Cmd, S0)),
+    ok.
+
+txn_settle_conflict_test(Config) ->
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 2, Cid, 1, S1),
+    {S3, ok, _} = txn_enq(Config, 3, 2, m2, <<"txn 1">>, S2),
+    {_, {txn_rejected, txn_conflict}, _} =
+        txn_settle(Config, 4, <<"txn 2">>, rabbit_fifo:make_settle(CKey, [MsgId]), S3),
+    ok.
+
+%% A settlement outside of the transaction, for example after the
+%% transaction has been decided to abort, is applied as usual.
+txn_settle_then_settle_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 2, Cid, 1, S1),
+    {S3, ok, _} = txn_settle(Config, 3, TxnId, rabbit_fifo:make_settle(CKey, [MsgId]), S2),
+    {S4, _} = return(Config, CKey, 4, MsgId, S3),
+    %% The message is delivered again with the next message ID.
+    ?assertMatch([{_, {1, _}}], rabbit_fifo:get_checked_out(CKey, MsgId + 1, MsgId + 1, S4)),
+    %% The pending settlement no longer applies.
+    {S5, ok, _} = txn_discharge(Config, 5, 0, TxnId, commit, S4),
+    ?assertMatch(#{num_messages := 1,
+                   num_checked_out := 1}, rabbit_fifo:overview(S5)),
+    ok.
+
+%% Posting and retirement in the same transaction.
+txn_enqueue_and_settle_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 2, Cid, 2, S1),
+    {S3, ok, _} = txn_settle(Config, 3, TxnId, rabbit_fifo:make_settle(CKey, [MsgId]), S2),
+    {S4, ok, _} = txn_enq(Config, 4, 2, m2, TxnId, S3),
+    ?assertMatch(#{num_messages := 1,
+                   num_pending_txn_retirements := 1,
+                   num_pending_txn_posts := 1}, rabbit_fifo:overview(S4)),
+    {S5, ok, Effs} = txn_discharge(Config, 5, 0, TxnId, commit, S4),
+    ?ASSERT_EFF({log_ext, [4], _Fun, _}, Effs),
+    ?assertMatch(#{num_messages := 1,
+                   num_checked_out := 1}, rabbit_fifo:overview(S5)),
+    ok.
+
+txn_info_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    ?assertEqual(#{held => false}, rabbit_fifo:query_txn_info(TxnId, S0)),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 2, Cid, 2, S1),
+    {S3, ok, _} = txn_settle(Config, 3, TxnId, rabbit_fifo:make_settle(CKey, [MsgId]), S2),
+    {S4, ok, _} = txn_enq(Config, 4, 2, m2, TxnId, S3),
+    {S5, ok, _} = txn_enq(Config, 5, 3, m3, TxnId, S4),
+    ?assertMatch(#{held := true,
+                   enqueues := 2,
+                   enqueue_bytes := _,
+                   settlements := 1},
+                 rabbit_fifo:query_txn_info(TxnId, S5)),
+    {S6, ok, []} = txn_prepare(Config, 6, TxnId, S5),
+    ?assertMatch(#{held := true, enqueues := 2, settlements := 1},
+                 rabbit_fifo:query_txn_info(TxnId, S6)),
+    {S7, ok, _} = txn_discharge(Config, 7, 0, TxnId, commit, S6),
+    ?assertEqual(#{held => false}, rabbit_fifo:query_txn_info(TxnId, S7)),
+    ok.
+
+%% The queue asks the coordinator when the owner of a transaction goes down.
+txn_owner_down_test(Config) ->
+    TxnId = <<"txn">>,
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, ok, _} = txn_enq(Config, 1, 1, m1, TxnId, S0),
+    {S2, _, Effs} = apply(meta(Config, 2), {down, self(), noproc}, S1),
+    ?ASSERT_EFF({aux, {resolve_txns, [Id]}}, Id == TxnId, Effs),
+    %% The pending work is kept until the transaction is resolved.
+    ?assertMatch(#{num_enqueuers := 0,
+                   num_pending_txns := 1}, rabbit_fifo:overview(S2)),
+    %% A new leader and the tick ask again.
+    ?ASSERT_EFF({aux, {resolve_txns, [Id]}}, Id == TxnId, rabbit_fifo:state_enter(leader, S2)),
+    ?ASSERT_EFF({aux, {resolve_txns, [Id], []}}, Id == TxnId, rabbit_fifo:tick(1, S2)),
+    %% The resolver applies the outcome.
+    {S3, ok, _} = txn_discharge(Config, 3, 0, TxnId, abort, S2),
+    ?assertMatch(#{num_pending_txns := 0}, rabbit_fifo:overview(S3)),
+    ?assertEqual([], resolve_effects(rabbit_fifo:tick(1, S3))),
+    ok.
+
+%% On noconnection, the owner might have committed before it got
+%% disconnected, or it might still be alive.
+txn_owner_noconnection_test(Config) ->
+    TxnId = <<"txn">>,
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, ok, _} = txn_enq(Config, 1, 1, m1, TxnId, S0),
+    {S2, _, Effs2} = apply(meta(Config, 2), {down, self(), noconnection}, S1),
+    ?ASSERT_EFF({aux, {resolve_txns, [Id]}}, Id == TxnId, Effs2),
+    {S3, _, Effs3} = apply(meta(Config, 3), {nodeup, node()}, S2),
+    %% A real down follows if the owner has exited.
+    ?ASSERT_EFF({monitor, process, P}, P == self(), Effs3),
+    ?assertEqual([], resolve_effects(rabbit_fifo:tick(1, S3))),
+    ok.
+
+%% The coordinator might abort a transaction while its owner is alive.
+txn_timeout_resolves_test(Config) ->
+    TxnId = <<"txn">>,
+    Timeout = rabbit_txn_coordinator:timeout(),
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, ok, _} = txn_enq(Config, 1, 1000, 1, m1, TxnId, S0),
+    ?assertEqual([], resolve_effects(rabbit_fifo:tick(1000 + Timeout - 1, S1))),
+    ?ASSERT_EFF({aux, {resolve_txns, [Id], []}}, Id == TxnId,
+                rabbit_fifo:tick(1000 + Timeout, S1)),
+    ok.
+
+txn_pending_query_test(Config) ->
+    TxnId = <<"txn">>,
+    S0 = test_init(?FUNCTION_NAME),
+    ?assertNot(rabbit_fifo:query_txn_pending(TxnId, S0)),
+    {S1, ok, _} = txn_enq(Config, 1, 1, m1, TxnId, S0),
+    ?assert(rabbit_fifo:query_txn_pending(TxnId, S1)),
+    {S2, ok, _} = txn_discharge(Config, 2, 0, TxnId, commit, S1),
+    ?assertNot(rabbit_fifo:query_txn_pending(TxnId, S2)),
+    ok.
+
+%% Messages with a pending settlement are not returned when their consumer
+%% goes down. They move into the transaction, which applies the settlement
+%% on commit.
+txn_consumer_down_commit_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, _} = enq(Config, 2, 2, m2, S1),
+    {S3, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 3, Cid, 2, S2),
+    {S4, ok, _} = txn_settle(Config, 4, TxnId, rabbit_fifo:make_settle(CKey, [MsgId]), S3),
+    {S5, _, _} = apply(meta(Config, 5), {down, self(), noproc}, S4),
+    ?assertMatch(#{num_consumers := 0,
+                   num_checked_out := 0,
+                   num_ready_messages := 1,
+                   num_messages := 2,
+                   num_pending_txn_retirements := 1}, rabbit_fifo:overview(S5)),
+    %% The body of the message with the pending settlement must survive
+    %% log compaction.
+    ?assertEqual({ra_seq, ra_seq:from_list([1, 2])}, rabbit_fifo:live_indexes(S5)),
+    {S6, ok, _} = txn_discharge(Config, 6, 0, TxnId, commit, S5),
+    ?assertMatch(#{num_messages := 1,
+                   num_ready_messages := 1,
+                   num_pending_txns := 0}, rabbit_fifo:overview(S6)),
+    {_, 2, _} = deq_header(Config, 7, S6),
+    ok.
+
+%% On abort, the queue returns the message as the removal of the consumer
+%% would have.
+txn_consumer_down_abort_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 2, Cid, 1, S1),
+    {S3, ok, _} = txn_settle(Config, 3, TxnId, rabbit_fifo:make_settle(CKey, [MsgId]), S2),
+    {S4, _, _} = apply(meta(Config, 4), {down, self(), noproc}, S3),
+    ?assertMatch(#{num_ready_messages := 0}, rabbit_fifo:overview(S4)),
+    {S5, ok, _} = txn_discharge(Config, 5, 0, TxnId, abort, S4),
+    ?assertMatch(#{num_messages := 1,
+                   num_ready_messages := 1,
+                   num_pending_txns := 0}, rabbit_fifo:overview(S5)),
+    {_, 1, Header} = deq_header(Config, 6, S5),
+    ?assertMatch(#{delivery_count := 1}, Header),
+    ok.
+
+%% The same applies when the consumer is removed, for example when its
+%% link is detached.
+txn_consumer_removed_discard_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = init(#{name => ?FUNCTION_NAME,
+                queue_resource => rabbit_misc:r(<<"/">>, queue, ?FUNCTION_NAME_B),
+                dead_letter_handler => {at_most_once, {somemod, somefun, [somearg]}}}),
+    Mc = mk_mc(<<"m1">>),
+    Enq = rabbit_fifo:make_enqueue(self(), 1, Mc),
+    {S1, _} = enq(Config, 1, 1, Mc, S0),
+    {S2, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 2, Cid, 1, S1),
+    {S3, ok, _} = txn_settle(Config, 3, TxnId, rabbit_fifo:make_discard(CKey, [MsgId]), S2),
+    {S4, _, _} = apply(meta(Config, 4), rabbit_fifo:make_checkout(Cid, remove, #{}), S3),
+    ?assertMatch(#{num_consumers := 0,
+                   num_ready_messages := 0,
+                   num_pending_txn_retirements := 1}, rabbit_fifo:overview(S4)),
+    {S5, ok, Effs} = txn_discharge(Config, 5, 0, TxnId, commit, S4),
+    {value, {log, [1], Fun}} = lists:search(fun(E) -> element(1, E) == log end, Effs),
+    ?assertMatch([{mod_call, somemod, somefun, [somearg, rejected, [_]]}], Fun([Enq])),
+    ?assertMatch(#{num_messages := 0}, rabbit_fifo:overview(S5)),
+    ok.
+
+%% Messages with a pending settlement do not time out.
+txn_consumer_timeout_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, _} = enq(Config, 2, 2, m2, S1),
+    {S3, _, _} = apply(meta(Config, 3, 0),
+                       rabbit_fifo:make_checkout(Cid, {auto, {simple_prefetch, 2}},
+                                                 #{timeout => 1000}),
+                       S2),
+    CKey = 3,
+    {S4, ok, _} = txn_settle(Config, 4, TxnId, rabbit_fifo:make_settle(CKey, [0]), S3),
+    {S5, _, _} = apply(meta(Config, 5, 1001), {timeout, evaluate_consumer_timeout}, S4),
+    ?assertMatch([{0, _}], rabbit_fifo:get_checked_out(CKey, 0, 1, S5)),
+    ?assertMatch(#rabbit_fifo{next_consumer_timeout = infinity}, S5),
+    %% After an abort, the message can time out again.
+    {S6, ok, Effs} = txn_discharge(Config, 6, 1002, TxnId, abort, S5),
+    ?ASSERT_EFF({timer, evaluate_consumer_timeout, 1000, {abs, true}}, Effs),
+    ?assertMatch(#rabbit_fifo{next_consumer_timeout = 1000}, S6),
+    ok.
+
+%% A suspected down consumer keeps its messages with a pending settlement
+%% after the disconnected timeout.
+txn_consumer_disconnected_timeout_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, _} = enq(Config, 2, 2, m2, S1),
+    {S3, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 3, Cid, 2, S2),
+    {S4, ok, _} = txn_settle(Config, 4, TxnId, rabbit_fifo:make_settle(CKey, [MsgId]), S3),
+    {S5, _, _} = apply(meta(Config, 5), {down, self(), noconnection}, S4),
+    {S6, _, _} = apply(meta(Config, 6), {timeout, {consumer_disconnected_timeout, CKey}}, S5),
+    ?assertMatch([{MsgId, _}], rabbit_fifo:get_checked_out(CKey, MsgId, MsgId + 1, S6)),
+    ?assertMatch(#{num_ready_messages := 1}, rabbit_fifo:overview(S6)),
+    {S7, ok, _} = txn_discharge(Config, 7, 0, TxnId, commit, S6),
+    ?assertMatch(#{num_messages := 1,
+                   num_checked_out := 0}, rabbit_fifo:overview(S7)),
+    ok.
+
+%% After an abort, the disconnected timeout returns the messages that had a
+%% pending settlement.
+txn_consumer_disconnected_timeout_abort_test(Config) ->
+    TxnId = <<"txn">>,
+    Cid = {?FUNCTION_NAME_B, self()},
+    S0 = test_init(?FUNCTION_NAME),
+    {S1, _} = enq(Config, 1, 1, m1, S0),
+    {S2, _} = enq(Config, 2, 2, m2, S1),
+    {S3, #{key := CKey,
+           next_msg_id := MsgId}, _} = checkout(Config, 3, Cid, 2, S2),
+    {S4, ok, _} = txn_settle(Config, 4, TxnId, rabbit_fifo:make_settle(CKey, [MsgId]), S3),
+    {S5, _, _} = apply(meta(Config, 5), {down, self(), noconnection}, S4),
+    {S6, _, _} = apply(meta(Config, 6), {timeout, {consumer_disconnected_timeout, CKey}}, S5),
+    {S7, ok, Effs} = txn_discharge(Config, 7, 0, TxnId, abort, S6),
+    ?ASSERT_EFF({timer, {consumer_disconnected_timeout, K}, 60_000}, K == CKey, Effs),
+    ?assertMatch([{MsgId, _}], rabbit_fifo:get_checked_out(CKey, MsgId, MsgId, S7)),
+    {S8, _, _} = apply(meta(Config, 8), {timeout, {consumer_disconnected_timeout, CKey}}, S7),
+    ?assertMatch(#{num_messages := 2,
+                   num_ready_messages := 2,
+                   num_checked_out := 0}, rabbit_fifo:overview(S8)),
+    ok.
+
+resolve_effects(Effects) ->
+    [E || {aux, {resolve_txns, _, _}} = E <- Effects].
+
+%% Dequeues the next message and returns its Raft index and header.
+deq_header(Config, Idx, State0) ->
+    {State, _, Effs} = apply(meta(Config, Idx),
+                             rabbit_fifo:make_checkout({<<"d">>, self()},
+                                                       {dequeue, unsettled}, #{}),
+                             State0),
+    {value, {log, [RaftIdx], Fun}} = lists:search(fun(E) -> element(1, E) == log end, Effs),
+    [{reply, _, {wrap_reply, {dequeue, {_, {Header, _}}, _}}}] =
+        Fun([rabbit_fifo:make_enqueue(self(), 1, msg)]),
+    {State, RaftIdx, Header}.
+
+txn_settle(Config, Idx, TxnId, Settlement, State) ->
+    apply(meta(Config, Idx, 0, {notify, Idx, self()}),
+          rabbit_fifo:make_tx(TxnId, Settlement),
+          State).
+
+txn_enq(Config, Idx, Seq, Msg, TxnId, State) ->
+    txn_enq(Config, Idx, 0, Seq, Msg, TxnId, State).
+
+txn_enq(Config, Idx, Ts, Seq, Msg, TxnId, State) ->
+    apply(meta(Config, Idx, Ts, {notify, Seq, self()}),
+          rabbit_fifo:make_tx(TxnId, rabbit_fifo:make_enqueue(self(), Seq, Msg)),
+          State).
+
+txn_prepare(Config, Idx, TxnId, State) ->
+    apply(meta(Config, Idx), rabbit_fifo:make_tx_prepare(TxnId), State).
+
+txn_discharge(Config, Idx, Ts, TxnId, Outcome, State) ->
+    apply(meta(Config, Idx, Ts), rabbit_fifo:make_tx_discharge(TxnId, Outcome), State).
+
+%% Dequeues the next message and returns its Raft index.
+deq_idx(Config, Idx, Ts, State0) ->
+    {State, _, Effs} = apply(meta(Config, Idx, Ts),
+                             rabbit_fifo:make_checkout({<<"c">>, self()},
+                                                       {dequeue, settled}, #{}),
+                             State0),
+    {value, {log, [RaftIdx], _}} = lists:search(fun(E) -> element(1, E) == log end, Effs),
+    {State, RaftIdx}.
 
 %% Utility
 

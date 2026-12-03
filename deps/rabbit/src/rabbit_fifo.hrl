@@ -276,6 +276,65 @@
          msg_bytes = 0 :: non_neg_integer(),
          msg_bytes_checkout = 0 :: non_neg_integer()}).
 
+%% A transactional enqueue whose transaction has not been discharged yet.
+%% Everything else the message needs when it becomes ready at commit is
+%% taken from the message when the enqueue is applied.
+-type txn_enqueue() :: {ra:index(),
+                        Size :: non_neg_integer(),
+                        Ttl :: option(milliseconds()),
+                        DeliveryCount :: option(non_neg_integer()),
+                        Priority :: 0..31,
+                        DeliveryTime :: option(milliseconds())}.
+
+%% A message with a pending settlement whose consumer was removed.
+-type txn_orphan() :: {Settlement :: rabbit_queue_type:txn_settle_op(),
+                       %% How the removal would have returned the message.
+                       DeliveryFailed :: boolean(),
+                       msg()}.
+
+%% The work that one owner (AMQP session) does in one transaction.
+-record(pending_txn,
+        {txn_id :: rabbit_txn_log:txn_id(),
+         started_at :: milliseconds(),
+         %% A down for the owner makes us ask the coordinator
+         %% for the outcome of the transaction.
+         %% `prepared' is set for an XA branch that the session has prepared.
+         %% It is not tied to an owner any more.
+         owner_status = up :: up | suspected_down | down | prepared,
+         %% A rejected transaction rejects all further work. The session makes
+         %% it roll back.
+         rejected :: option(atom()),
+         %% Newest first.
+         enqueues = [] :: [txn_enqueue()],
+         num_enqueues = 0 :: non_neg_integer(),
+         enqueue_bytes = 0 :: non_neg_integer(),
+         %% Settlements of checked out messages, applied at commit as if
+         %% they had just arrived. Newest first.
+         settlements = [] :: [rabbit_fifo:protocol()],
+         orphans = [] :: [txn_orphan()],
+         %% The consumer keys and message IDs of the settlements as sent, so
+         %% that we recognise a resent settlement after its consumer is gone.
+         settled = #{} :: #{{consumer_key() | consumer_id(), msg_id()} => ok}
+        }).
+
+-record(txns,
+        {
+         %% An owner holds at most one pending transaction.
+         by_owner = #{} :: #{pid() | {prepared, rabbit_txn_log:txn_id()} => #pending_txn{}},
+         owners = #{} :: #{rabbit_txn_log:txn_id() =>
+                           pid() | {prepared, rabbit_txn_log:txn_id()}},
+         %% Totals over all pending transactions.
+         num_enqueues = 0 :: non_neg_integer(),
+         enqueue_bytes = 0 :: non_neg_integer(),
+         %% Checked out messages with a pending settlement, and their
+         %% transaction. They are not returned implicitly.
+         settling = #{} :: #{consumer_key() => #{msg_id() => rabbit_txn_log:txn_id()}},
+         %% Set when a commit added messages to the priority queue buckets.
+         %% Their Raft indexes are then out of order. Cleared once the buckets
+         %% are empty.
+         unsorted_pq = false :: boolean()
+        }).
+
 -record(rabbit_fifo,
         {cfg :: #cfg{},
          % unassigned messages
@@ -321,7 +380,9 @@
          %% ever cleared for a key once a scan or release directly confirms
          %% that key holds no claim, so a stale entry can outlive its claim
          %% briefly but a real claim is never missing from it.
-         claimed_consumers = #{} :: #{consumer_key() => true}
+         claimed_consumers = #{} :: #{consumer_key() => true},
+         %% The pending work of AMQP 1.0 transactions.
+         txns = #txns{} :: #txns{}
         }).
 
 -type config() :: #{name := atom(),
