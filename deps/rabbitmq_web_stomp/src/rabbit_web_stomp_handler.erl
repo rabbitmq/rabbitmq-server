@@ -204,14 +204,8 @@ init_processor_state(#state{socket=Sock, auth_hd=AuthHd}) ->
 
     AdapterInfo = amqp_connection:socket_adapter_info(Sock, {'Web STOMP', 0}),
     RealSocket = rabbit_net:unwrap_socket(Sock),
-<<<<<<< HEAD
     %% Resolve the peer from the proxy-aware socket.
     {ok, {PeerAddr, _PeerPort, _Host, _Port}} = rabbit_net:socket_ends(Sock, inbound),
-=======
-    {ok, {PeerHost, PeerPort, Host, Port} = Ends} = rabbit_net:socket_ends(Sock, inbound),
-    ConnName = rabbit_data_coercion:to_binary(rabbit_net:ends_to_string(Ends)),
-    logger:update_process_metadata(#{connection => ConnName}),
->>>>>>> 2f4c0d9 (Reverse DNS lookup: perform 4 times fewer queries)
     LoginNameFromCertificate = rabbit_stomp_reader:ssl_login_name(RealSocket, StompConfig2),
     ProcessorState = rabbit_stomp_processor:initial_state(
         StompConfig2,
