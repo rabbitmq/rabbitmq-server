@@ -16,7 +16,8 @@ all() ->
      format_msg_with_large_args,
      format_msg_limits_depth_of_p_and_w,
      format_msg_keeps_other_directives,
-     format_msg_with_unlimited_depth_modifiers].
+     format_msg_with_unlimited_depth_modifiers,
+     json_format_non_utf8_binary].
 
 crash_report_formatting(_Config) ->
     Big = binary:copy(<<"a">>, 16 bsl 20),
@@ -87,3 +88,10 @@ format_msg_in_process(Msg, Meta) ->
         {'DOWN', MRef, process, Pid, Reason} ->
             ct:fail({format_msg_failed, Reason})
     end.
+
+json_format_non_utf8_binary(_Config) ->
+    Event = #{level => info,
+              msg => {"~tp", [x]},
+              meta => #{time => 0, container_id => <<255, 254, 253>>}},
+    Out = rabbit_logger_json_fmt:format(Event, #{}),
+    ?assertNotEqual(nomatch, string:find(Out, "container_id")).

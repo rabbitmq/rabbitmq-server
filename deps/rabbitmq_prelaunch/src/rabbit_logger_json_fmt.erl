@@ -7,6 +7,8 @@
 
 -module(rabbit_logger_json_fmt).
 
+-include_lib("rabbit_common/include/rabbit.hrl").
+
 -export([format/2]).
 
 format(
@@ -90,6 +92,14 @@ convert_to_types_accepted_by_json_encoder(Term) when is_port(Term) ->
 convert_to_types_accepted_by_json_encoder(Term) when is_reference(Term) ->
     String = erlang:ref_to_list(Term),
     unicode:characters_to_binary(String);
+convert_to_types_accepted_by_json_encoder(Term) when is_binary(Term) ->
+    case unicode:characters_to_binary(Term) of
+        Utf8 when is_binary(Utf8) ->
+            Utf8;
+        _ ->
+            unicode:characters_to_binary(
+              io_lib:format("~0tP", [Term, ?FORMAT_DEPTH_LIMIT]))
+    end;
 convert_to_types_accepted_by_json_encoder(Term) ->
     Term.
 
