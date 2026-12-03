@@ -109,6 +109,8 @@ sub_groups() ->
        session_resume_by_different_user_does_not_inherit_subscription,
        session_resume_rejects_connect_when_any_subscription_loses_topic_access,
        clear_permissions_disconnects_subscriber,
+       topic_permission_change_disconnects_subscriber,
+       first_topic_permission_disconnects_subscriber,
        will_queue_create_permission_queue_read,
        will_queue_create_permission_exchange_write,
        will_queue_publish_permission_exchange_write,
@@ -544,7 +546,9 @@ end_per_testcase(T, Config)
        T == session_resume_by_different_user_does_not_inherit_subscription;
        T == session_resume_rejects_connect_when_any_subscription_loses_topic_access;
        T == topic_read_permission_client_id_with_wildcard_word;
-       T == session_resume_rejects_connect_for_client_id_with_wildcard_word ->
+       T == session_resume_rejects_connect_for_client_id_with_wildcard_word;
+       T == topic_permission_change_disconnects_subscriber;
+       T == first_topic_permission_disconnects_subscriber ->
     %% Best-effort: a failed assertion above skips the test's own cleanup.
     catch set_topic_permissions(".*", ".*", Config),
     catch rabbit_ct_broker_helpers:rabbitmqctl(
@@ -1299,6 +1303,45 @@ clear_permissions_disconnects_subscriber(Config) ->
     process_flag(trap_exit, true),
     ok = rabbit_ct_broker_helpers:clear_permissions(
            Config, ?config(mqtt_user, Config), ?config(mqtt_vhost, Config)),
+    receive {'EXIT', C, _} -> ok
+    after 30_000 -> ct:fail(missing_exit)
+    end.
+
+topic_permission_change_disconnects_subscriber(Config) ->
+    set_permissions(".*", ".*", ".*", Config),
+    set_topic_permissions("^orders\\.", "^orders\\.", Config),
+    Topic = <<"orders/new">>,
+    C = open_mqtt_connection(Config),
+    {ok, _, [1]} = emqtt:subscribe(C, <<"orders/#">>, qos1),
+    SetTopicPermissions =
+        fun(Pattern) ->
+                ok = rpc(Config, 0, rabbit_auth_backend_internal,
+                         set_topic_permissions_with_a_narrowing_check,
+                         [?config(mqtt_user, Config), ?config(mqtt_vhost, Config),
+                          <<"amq.topic">>, Pattern, Pattern, <<"acting-user">>])
+        end,
+
+    SetTopicPermissions(<<"^orders\\.">>),
+    {ok, _} = emqtt:publish(C, Topic, <<"m1">>, qos1),
+    ok = expect_publishes(C, Topic, [<<"m1">>]),
+
+    process_flag(trap_exit, true),
+    SetTopicPermissions(<<"^public\\.">>),
+    receive {'EXIT', C, _} -> ok
+    after 30_000 -> ct:fail(missing_exit)
+    end.
+
+first_topic_permission_disconnects_subscriber(Config) ->
+    set_permissions(".*", ".*", ".*", Config),
+    ok = rpc(Config, 0, rabbit_auth_backend_internal, clear_topic_permissions,
+             [?config(mqtt_user, Config), ?config(mqtt_vhost, Config), <<"acting-user">>]),
+    C = open_mqtt_connection(Config),
+    {ok, _, [1]} = emqtt:subscribe(C, <<"orders/#">>, qos1),
+    process_flag(trap_exit, true),
+    ok = rpc(Config, 0, rabbit_auth_backend_internal,
+             set_topic_permissions_with_a_narrowing_check,
+             [?config(mqtt_user, Config), ?config(mqtt_vhost, Config),
+              <<"amq.topic">>, <<"^public\\.">>, <<"^public\\.">>, <<"acting-user">>]),
     receive {'EXIT', C, _} -> ok
     after 30_000 -> ct:fail(missing_exit)
     end.
