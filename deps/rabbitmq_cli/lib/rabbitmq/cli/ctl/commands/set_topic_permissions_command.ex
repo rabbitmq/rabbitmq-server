@@ -26,12 +26,26 @@ defmodule RabbitMQ.CLI.Ctl.Commands.SetTopicPermissionsCommand do
   use RabbitMQ.CLI.Core.RequiresRabbitAppRunning
 
   def run([user, exchange, write_pattern, read_pattern], %{node: node_name, vhost: vhost}) do
-    :rabbit_misc.rpc_call(
-      node_name,
-      :rabbit_auth_backend_internal,
-      :set_topic_permissions,
-      [user, vhost, exchange, write_pattern, read_pattern, Helpers.cli_acting_user()]
-    )
+    args = [user, vhost, exchange, write_pattern, read_pattern, Helpers.cli_acting_user()]
+
+    case :rabbit_misc.rpc_call(
+           node_name,
+           :rabbit_auth_backend_internal,
+           :set_topic_permissions_with_a_narrowing_check,
+           args
+         ) do
+      {:badrpc, {:EXIT, {:undef, _}}} ->
+        # Fallback for mixed version clusters with older nodes
+        :rabbit_misc.rpc_call(
+          node_name,
+          :rabbit_auth_backend_internal,
+          :set_topic_permissions,
+          args
+        )
+
+      other ->
+        other
+    end
   end
 
   def output({:error, {:no_such_user, username}}, %{node: node_name, formatter: "json"}) do

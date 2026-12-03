@@ -55,7 +55,7 @@ accept_content(ReqData0, Context = #context{user = #user{username = Username}}) 
               [configure, write, read], ReqData0, Context,
               fun(Perms, _, ReqData) ->
                       [Conf, Write, Read] = rabbit_mgmt_format:copy_binaries(Perms),
-                      rabbit_auth_backend_internal:set_permissions(
+                      rabbit_auth_backend_internal:set_permissions_with_a_narrowing_check(
                         User, VHost, Conf, Write, Read, Username),
                       {true, ReqData, Context}
               end)
