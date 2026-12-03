@@ -224,9 +224,8 @@ init_processor_state(#state{socket=Sock, auth_hd=AuthHd}) ->
     end,
 
     RealSocket = rabbit_net:unwrap_socket(Sock),
-    {ok, ConnStr} = rabbit_net:connection_string(Sock, inbound),
-    ConnName = rabbit_data_coercion:to_binary(ConnStr),
-    {ok, {PeerHost, PeerPort, Host, Port}} = rabbit_net:socket_ends(Sock, inbound),
+    {ok, {PeerHost, PeerPort, Host, Port} = Ends} = rabbit_net:socket_ends(Sock, inbound),
+    ConnName = rabbit_data_coercion:to_binary(rabbit_net:ends_to_string(Ends)),
     logger:update_process_metadata(#{connection => ConnName}),
     LoginNameFromCertificate = rabbit_stomp_reader:ssl_login_name(RealSocket, StompConfig2),
     ProcessorState = rabbit_stomp_processor:initial_state(
