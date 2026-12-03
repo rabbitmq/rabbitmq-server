@@ -88,6 +88,7 @@
 %%---------------------------------------------------------------------------
 
 -define(SSL_CLOSE_TIMEOUT, 5000).
+-define(RDNS_TIMEOUT, 5000).
 
 -define(IS_SSL(Sock), is_tuple(Sock)
     andalso (element(1, Sock) =:= sslsocket)).
@@ -330,9 +331,12 @@ tcp_host({0,0,0,0,0,0,0,0}) ->
     hostname();
 
 tcp_host(IPAddress) ->
-    case inet:gethostbyaddr(IPAddress) of
+    %% The native resolver ignores the timeout of `inet:gethostbyaddr/2`.
+    try erpc:call(node(), inet, gethostbyaddr, [IPAddress], ?RDNS_TIMEOUT) of
         {ok, #hostent{h_name = Name}} -> Name;
         {error, _Reason} -> rabbit_misc:ntoa(IPAddress)
+    catch
+        _:_ -> rabbit_misc:ntoa(IPAddress)
     end.
 
 hostname() ->
