@@ -17,6 +17,8 @@
 -define(UPDATE_RATES_INTERVAL, 5000).
 -define(RECORD_DELETE_TIMEOUT, 5000).
 -define(CONSUMER_BIAS_RATIO,   2.0). %% i.e. consume 100% faster
+-define(TXN_TICK_INTERVAL,     1000).
+-define(TXN_FILE_VERSION,      1).
 
 -export([info_keys/0]).
 
@@ -27,6 +29,38 @@
          handle_info/2, handle_pre_hibernate/1, prioritise_call/4,
          prioritise_cast/3, prioritise_info/3, format_state/1, format_message_queue/2]).
 -export([is_policy_applicable/2]).
+
+%% A settlement that a session sent in a transaction.
+-record(retired, {
+                  kind :: complete | requeue | discard,
+                  delivery_failed :: boolean(),
+                  ctag :: rabbit_types:ctag(),
+                  ack_tags :: [term()],
+                  %% The consumer was cancelled or the session is down, so the
+                  %% session does not track the deliveries any more
+                  orphan = false :: boolean()
+                 }).
+
+%% Transactional work that is held in memory until the transaction is
+%% discharged, see handle_cast({txn_deliver, ...}, ...).
+-record(txn, {
+              %% The session that does the work. A prepared branch that was
+              %% read from disk has none.
+              owner :: undefined | pid(),
+              monitor :: undefined | reference(),
+              %% The owner went down, so the outcome comes from the coordinator
+              down = false :: boolean(),
+              started :: integer(),
+              %% Messages posted in the transaction, most recent first
+              posts = [] :: [#delivery{}],
+              %% Deliveries retired in the transaction, most recent first
+              retired = [] :: [#retired{}],
+              prepared = false :: boolean(),
+              %% The messages of the retired deliveries of a prepared branch,
+              %% taken out of the backing queue, in the order of retirement
+              detached = [] :: [{complete | requeue | discard,
+                                 DeliveryFailed :: boolean(), mc:state()}]
+             }).
 
 %% Queue's state
 -record(q, {
@@ -89,7 +123,16 @@
             %% running | flow | idle
             status,
             %% boolean()
-            single_active_consumer_on
+            single_active_consumer_on,
+            %% Only used by queues that hold transactional work, see txn_supported/1
+            txns = #{} :: #{rabbit_txn_log:txn_id() => #txn{}},
+            txn_num_posts = 0 :: non_neg_integer(),
+            txn_num_retirements = 0 :: non_neg_integer(),
+            txn_timer_ref,
+            %% {pid(), reference()} of the process that resolves transactions
+            txn_resolver,
+            %% When the queue last asked about its prepared branches
+            txn_prepared_asked_at
            }).
 
 %%----------------------------------------------------------------------------
@@ -222,20 +265,27 @@ init_it2(Recover, From, State = #q{q                   = Q,
                (Res == created orelse Res == existing) ->
             case matches(Recover, Q, Q1) of
                 true ->
-                    BQ = backing_queue_module(),
-                    BQS = bq_init(BQ, Q, TermsOrNew),
-                    _ = send_reply(From, {new, Q}),
-                    recovery_barrier(Barrier),
-                    State1 = process_args_policy(
-                               State#q{backing_queue       = BQ,
-                                       backing_queue_state = BQS}),
-                    State2 = recover_expiry_timer(TermsOrNew, State1),
-                    notify_decorators(startup, State),
-                    rabbit_event:notify(queue_created,
-                                        queue_created_infos(State1)),
-                    rabbit_event:if_enabled(State1, #q.stats_timer,
-                                            fun() -> emit_stats(State1) end),
-                    noreply(State2);
+                    case txn_read(Recover, State) of
+                        {ok, Prepared} ->
+                            BQ = backing_queue_module(),
+                            BQS = bq_init(BQ, Q, TermsOrNew),
+                            _ = send_reply(From, {new, Q}),
+                            recovery_barrier(Barrier),
+                            State1 = txn_recover(
+                                       Prepared,
+                                       process_args_policy(
+                                         State#q{backing_queue       = BQ,
+                                                 backing_queue_state = BQS})),
+                            State2 = recover_expiry_timer(TermsOrNew, State1),
+                            notify_decorators(startup, State),
+                            rabbit_event:notify(queue_created,
+                                                queue_created_infos(State1)),
+                            rabbit_event:if_enabled(State1, #q.stats_timer,
+                                                    fun() -> emit_stats(State1) end),
+                            noreply(State2);
+                        {error, Reason} ->
+                            stop_for_init(From, txn_recovery_failed(Reason, State))
+                    end;
                 false ->
                     stop_for_init(From, {stop, normal, {existing, Q1}, State})
             end;
@@ -338,7 +388,7 @@ terminate(shutdown = R, State = #q{backing_queue = BQ, q = Q0}) ->
     fun (BQS) ->
         _ = update_state(stopped, Q0),
         BQ:terminate({R, #{idle_since => idle_since_on_shutdown(State)}}, BQS)
-    end, State);
+    end, txn_sync(State));
 terminate({shutdown, missing_owner = Reason}, {{reply_to, From}, #q{q = Q} = State}) ->
     %% if the owner was missing then there will be no queue, so don't emit stats
     State1 = terminate_shutdown(terminate_delete(false, Reason, none, State), State),
@@ -346,7 +396,7 @@ terminate({shutdown, missing_owner = Reason}, {{reply_to, From}, #q{q = Q} = Sta
     State1;
 terminate({shutdown, _} = R, State = #q{backing_queue = BQ}) ->
     rabbit_core_metrics:queue_deleted(qname(State)),
-    terminate_shutdown(fun (BQS) -> BQ:terminate(R, BQS) end, State);
+    terminate_shutdown(fun (BQS) -> BQ:terminate(R, BQS) end, txn_sync(State));
 terminate(normal, State = #q{status = {terminated_by, auto_delete}}) ->
     %% auto_delete case
     %% To increase performance we want to avoid a metadata store sync call
@@ -381,6 +431,7 @@ terminate_delete(EmitStats, Reason0, ReplyTo,
                  end,
         Len = BQ:len(BQS),
         BQS1 = BQ:delete_and_terminate(Reason, BQS),
+        _ = txn_delete_file(State),
         if EmitStats -> rabbit_event:if_enabled(State, #q.stats_timer,
                                                 fun() -> emit_stats(State) end);
            true      -> ok
@@ -1058,7 +1109,10 @@ handle_ch_down(DownPid, State = #q{consumers                 = Consumers,
                     {stop, State2};
                 false ->
                     State3 = ensure_expiry_timer(State2),
-                    State4 = requeue_and_run(ChAckTags, [], State3),
+                    %% The coordinator decides what happens to the deliveries
+                    %% that the session retired in a transaction.
+                    State4 = requeue_and_run(
+                               txn_unretired_tags(DownPid, ChAckTags, State3), [], State3),
                     {ok, State4}
             end
     end.
@@ -1194,6 +1248,478 @@ dead_letter_msgs(Fun, Reason, X, State = #q{dlx_routing_key     = RK,
     {_Guids, BQS2} = BQ:ack(Acks1, BQS1),
     {Res, State#q{backing_queue_state = BQS2}}.
 
+%% Transactions
+%%
+%% A queue that is exclusive or auto-delete does not outlive its owner or
+%% its consumers, and is not expected to survive a node restart with its
+%% contents, so it can hold transactional work in memory. Any other classic
+%% queue handles transactional posts like plain ones and rejects
+%% transactional settlements.
+txn_supported(#q{q = Q}) ->
+    rabbit_classic_queue:holds_txn_work(Q).
+
+txn_post(TxnId, #delivery{sender = Sender,
+                          confirm = Confirm,
+                          msg_seq_no = MsgSeqNo} = Delivery, State0) ->
+    State = txn_update(TxnId, Sender,
+                       fun(#txn{posts = Posts} = Txn) ->
+                               Txn#txn{posts = [Delivery | Posts]}
+                       end, State0),
+    case Confirm of
+        true ->
+            ok = rabbit_classic_queue:confirm_to_sender(
+                   Sender, qname(State), [MsgSeqNo]);
+        false ->
+            ok
+    end,
+    State#q{txn_num_posts = State#q.txn_num_posts + 1}.
+
+txn_retire(TxnId, Correlation, Op, CTag, AckTags, ChPid, State0) ->
+    {Kind, DelFailed} = case Op of
+                            complete -> {complete, false};
+                            requeue -> {requeue, false};
+                            discard -> {discard, true};
+                            {modify, DF, false, _Anns} -> {requeue, DF};
+                            {modify, DF, true, _Anns} -> {discard, DF}
+                        end,
+    Retirement = #retired{kind = Kind,
+                          delivery_failed = DelFailed,
+                          ctag = CTag,
+                          ack_tags = AckTags},
+    State = txn_update(TxnId, ChPid,
+                       fun(#txn{retired = Retired} = Txn) ->
+                               Txn#txn{retired = [Retirement | Retired]}
+                       end, State0),
+    QName = qname(State),
+    ok = rabbit_classic_queue:send_txn_event(
+           ChPid, QName, {txn_settled, QName, [Correlation]}),
+    State#q{txn_num_retirements = State#q.txn_num_retirements + length(AckTags)}.
+
+txn_reject_settle(Reason, Correlation, ChPid, State) ->
+    QName = qname(State),
+    ok = rabbit_classic_queue:send_txn_event(
+           ChPid, QName, {txn_rejected, QName, Reason, [Correlation]}),
+    State.
+
+txn_update(TxnId, Owner, Fun, State = #q{txns = Txns}) ->
+    Txn = case Txns of
+              #{TxnId := Txn0} ->
+                  Txn0;
+              _ ->
+                  #txn{owner = Owner,
+                       monitor = erlang:monitor(process, Owner),
+                       started = erlang:monotonic_time(millisecond)}
+          end,
+    txn_ensure_timer(State#q{txns = Txns#{TxnId => Fun(Txn)}}).
+
+txn_num_retirements(#txn{retired = Retired, detached = Detached}) ->
+    length(Detached) + lists:sum([length(Tags) || #retired{ack_tags = Tags} <- Retired]).
+
+txn_discharge(TxnId, Outcome, State0 = #q{txns = Txns0}) ->
+    case maps:take(TxnId, Txns0) of
+        error ->
+            State0;
+        {#txn{monitor = MRef,
+              owner = Owner,
+              down = Down,
+              posts = Posts,
+              retired = Retired,
+              prepared = Prepared,
+              detached = Detached} = Txn, Txns} ->
+            _ = MRef =:= undefined orelse erlang:demonitor(MRef, [flush]),
+            State1 = txn_complete_detached(
+                       Outcome, Detached,
+                       State0#q{txns = Txns,
+                                txn_num_posts = State0#q.txn_num_posts - length(Posts),
+                                txn_num_retirements = State0#q.txn_num_retirements -
+                                                      txn_num_retirements(Txn)}),
+            State = case Outcome of
+                commit ->
+                    State2 = lists:foldl(
+                               fun(Delivery, S) ->
+                                       %% The sender has been told that the
+                                       %% queue holds the message.
+                                       maybe_deliver_or_enqueue(
+                                         Delivery#delivery{confirm = false,
+                                                           msg_seq_no = undefined},
+                                         false, S)
+                               end, State1, lists:reverse(Posts)),
+                    lists:foldl(fun(Retirement, S) ->
+                                        txn_settle(Retirement, Owner, S)
+                                end, State2, lists:reverse(Retired));
+                abort ->
+                    %% A session that is up still has the other deliveries and
+                    %% releases them.
+                    lists:foldl(fun(#retired{orphan = Orphan} = Retirement, S)
+                                      when Orphan orelse Down ->
+                                        txn_settle(Retirement#retired{kind = requeue,
+                                                                      delivery_failed = true},
+                                                   Owner, S);
+                                   (_, S) ->
+                                        S
+                                end, State1, lists:reverse(Retired))
+            end,
+            case Prepared of
+                true -> txn_store(State);
+                false -> State
+            end
+    end.
+
+txn_complete_detached(commit, Detached, State) ->
+    lists:foldl(fun({complete, _, _}, S) ->
+                        S;
+                   ({requeue, DelFailed, Msg}, S) ->
+                        txn_republish(Msg, DelFailed, S);
+                   ({discard, DelFailed, Msg}, S) ->
+                        txn_dead_letter(Msg, DelFailed, S)
+                end, State, Detached);
+txn_complete_detached(abort, Detached, State) ->
+    lists:foldl(fun({_, _, Msg}, S) ->
+                        txn_republish(Msg, true, S)
+                end, State, Detached).
+
+txn_republish(Msg0, DelFailed, State) ->
+    %% The message store may still hold the message under its old ID.
+    Msg = txn_failed(DelFailed, mc:set_annotation(id, rabbit_guid:gen(), Msg0)),
+    Delivery = #delivery{mandatory = false,
+                         confirm = false,
+                         sender = self(),
+                         message = Msg,
+                         flow = noflow},
+    deliver_or_enqueue(Delivery, true, State).
+
+txn_dead_letter(Msg0, DelFailed, State = #q{dlx = DLX, dlx_routing_key = RK}) ->
+    Msg = txn_failed(DelFailed, Msg0),
+    _ = with_dlx(DLX,
+                 fun(X) ->
+                         rabbit_global_counters:messages_dead_lettered(
+                           rejected, rabbit_classic_queue, at_most_once, 1),
+                         rabbit_dead_letter:publish(Msg, rejected, X, RK, qname(State))
+                 end,
+                 fun() ->
+                         rabbit_global_counters:messages_dead_lettered(
+                           rejected, rabbit_classic_queue, disabled, 1)
+                 end),
+    State.
+
+txn_failed(false, Msg) ->
+    Msg;
+txn_failed(true, Msg) ->
+    Count = case mc:get_annotation(delivery_count, Msg) of
+                undefined -> 0;
+                N -> N
+            end,
+    mc:set_annotation(delivery_count, Count + 1, Msg).
+
+%% A prepared branch outlives its session. Keep its retired messages
+%% outside the backing queue until the outcome is known.
+txn_prepare(TxnId, State0 = #q{txns = Txns,
+                              backing_queue = BQ,
+                              backing_queue_state = BQS0}) ->
+    case Txns of
+        #{TxnId := #txn{prepared = false, owner = Owner, retired = Retired} = Txn} ->
+            {Detached, BQS} =
+            lists:foldl(
+              fun(#retired{kind = Kind, delivery_failed = DelFailed, ack_tags = AckTags},
+                  {D0, B0}) ->
+                      BQ:ackfold(fun(Msg, _AckTag, D) -> [{Kind, DelFailed, Msg} | D] end,
+                                 D0, B0, AckTags, false)
+              end, {[], BQS0}, lists:reverse(Retired)),
+            State1 = State0#q{txns = Txns#{TxnId := Txn#txn{prepared = true,
+                                                            retired = [],
+                                                            detached = lists:reverse(Detached)}},
+                              backing_queue_state = BQS},
+            case txn_write(State1, true) of
+                ok ->
+                    AckTags = lists:append([Tags || #retired{ack_tags = Tags} <- Retired]),
+                    State2 = txn_ack(
+                               AckTags,
+                               State1#q{txn_num_retirements = State1#q.txn_num_retirements -
+                                         length(AckTags) + length(Detached)}),
+                    {ok, txn_subtract_acks(Owner, Retired, State2)};
+                {error, _} = Err ->
+                    %% The session rolls the branch back, see
+                    %% rabbit_amqp_session:txn_prepare_failed/4.
+                    Held = Txn#txn{prepared = true,
+                                   retired = [R#retired{orphan = true} || R <- Retired]},
+                    {Err, State1#q{txns = Txns#{TxnId := Held}}}
+            end;
+        _ ->
+            {ok, State0}
+    end.
+
+%% rabbit_queue_consumers:subtract_acks/3 expects ack tags in the order of
+%% delivery, which the tags of one retirement are in, but not of several.
+txn_subtract_acks(Owner, Retired, State) ->
+    lists:foldr(
+      fun(#retired{orphan = true}, S) ->
+              S;
+         (#retired{ack_tags = AckTags}, S = #q{consumers = Consumers}) ->
+              case rabbit_queue_consumers:subtract_acks(Owner, AckTags, Consumers) of
+                  {unblocked, Unblocked, Consumers1} ->
+                      run_message_queue(Unblocked, S#q{consumers = Consumers1});
+                  _ ->
+                      S
+              end
+      end, State, Retired).
+
+%% TODO: The outcome is applied before the file is updated. If the update
+%% fails and the queue restarts, it reloads the branch and applies its
+%% outcome again.
+txn_store(State) ->
+    _ = txn_write(State, false),
+    State.
+
+txn_sync(State = #q{txns = Txns}) ->
+    _ = case lists:any(fun(#txn{prepared = Prepared}) -> Prepared end, maps:values(Txns)) of
+        true -> txn_write(State, true);
+        false -> ok
+    end,
+    State.
+
+txn_write(State = #q{txns = Txns}, Sync) ->
+    Prepared = [{TxnId, [mc:prepare(store, Msg) || #delivery{message = Msg} <- Posts],
+                 [{Kind, DelFailed, mc:prepare(store, Msg)} || {Kind, DelFailed, Msg} <- Detached]}
+                || TxnId := #txn{prepared = true, posts = Posts, detached = Detached} <- Txns],
+    File = txn_file(State),
+    Result = case Prepared of
+                 [] ->
+                     case file:delete(File) of
+                         {error, enoent} -> ok;
+                         Res -> Res
+                     end;
+                 _ ->
+                     case filelib:ensure_dir(File) of
+                         ok ->
+                             txn_write_file(File, term_to_binary({?TXN_FILE_VERSION, Prepared}),
+                                            Sync);
+                         Err ->
+                             Err
+                     end
+             end,
+    case Result of
+        ok ->
+            ok;
+        {error, Reason} = Error ->
+            ?LOG_ERROR("~ts: failed to write prepared transactions to ~ts: ~tp",
+                       [rabbit_misc:rs(qname(State)), File, Reason]),
+            Error
+    end.
+
+txn_write_file(File, Bin, true) ->
+    rabbit_file:write_file(File, Bin);
+txn_write_file(File, Bin, false) ->
+    Tmp = File ++ ".tmp",
+    case file:write_file(Tmp, Bin) of
+        ok -> file:rename(Tmp, File);
+        Err -> Err
+    end.
+
+%% Not in the directory of the queue, which the backing queue deletes, for
+%% example when the queue is purged.
+txn_file(State) ->
+    #resource{virtual_host = VHost} = QName = qname(State),
+    VHostDir = rabbit_vhost:msg_store_dir_path(VHost),
+    QueueDir = rabbit_classic_queue_index_v2:queue_dir(VHostDir, QName),
+    filename:join([VHostDir, "txns", filename:basename(QueueDir)]).
+
+txn_delete_file(State) ->
+    case txn_supported(State) of
+        true ->
+            case file:delete(txn_file(State)) of
+                {error, enoent} -> ok;
+                Res -> Res
+            end;
+        false ->
+            ok
+    end.
+
+%% Reads the prepared branches that the queue process wrote before it
+%% restarted. A new queue does not read a file that a deleted queue of the
+%% same name left behind.
+txn_read(new, State) ->
+    _ = txn_delete_file(State),
+    {ok, []};
+txn_read(_Recover, State) ->
+    case txn_supported(State) of
+        true -> txn_read_file(txn_file(State));
+        false -> {ok, []}
+    end.
+
+txn_read_file(File) ->
+    case file:read_file(File) of
+        {ok, Bin} ->
+            try binary_to_term(Bin) of
+                {?TXN_FILE_VERSION, Prepared} when is_list(Prepared) ->
+                    {ok, Prepared};
+                _ ->
+                    {error, unknown_format}
+            catch
+                error:Reason ->
+                    {error, Reason}
+            end;
+        {error, enoent} ->
+            {ok, []};
+        {error, _} = Err ->
+            Err
+    end.
+
+txn_recover([], State) ->
+    State;
+txn_recover(Prepared, State) ->
+    Now = erlang:monotonic_time(millisecond),
+    Txns = maps:from_list(
+             [{TxnId, #txn{down = true,
+                           started = Now,
+                           prepared = true,
+                           posts = [rabbit_basic:delivery(false, false, Msg, undefined)
+                                    || Msg <- Posts],
+                           detached = Detached}}
+              || {TxnId, Posts, Detached} <- Prepared]),
+    {NumPosts, NumRetirements} = maps:fold(
+      fun(_, #txn{posts = Posts} = Txn, {P, R}) ->
+              {P + length(Posts), R + txn_num_retirements(Txn)}
+      end, {0, 0}, Txns),
+    txn_ensure_timer(State#q{txns = Txns,
+                             txn_num_posts = NumPosts,
+                             txn_num_retirements = NumRetirements}).
+
+%% Starting without the prepared branches would report their outcome as
+%% applied, so the queue does not start.
+txn_recovery_failed(Reason, State = #q{q = Q}) ->
+    ?LOG_ERROR("~ts cannot start: failed to read prepared transactions from ~ts: ~tp. "
+               "Restore the file, or move it away to discard the prepared transactions, "
+               "and restart the node",
+               [rabbit_misc:rs(qname(State)), txn_file(State), Reason]),
+    _ = rabbit_amqqueue:store_queue(amqqueue:set_state(Q, crashed)),
+    {stop, {txn_recovery_failed, Reason}, {error, txn_recovery_failed}, State}.
+
+%% The settlement of a delivery that is still in the consumer state of the
+%% session subtracts from it. The deliveries of a consumer that has been
+%% cancelled, or of a session that is down, are not in it.
+txn_settle(#retired{kind = Kind,
+                    delivery_failed = DelFailed,
+                    ack_tags = AckTags}, Owner,
+           State0 = #q{consumers = Consumers}) ->
+    {State1, Unblocked} =
+    case rabbit_queue_consumers:subtract_acks(Owner, AckTags, Consumers) of
+        {unblocked, U, Consumers1} ->
+            {State0#q{consumers = Consumers1}, U};
+        _ ->
+            {State0, []}
+    end,
+    case Kind of
+        complete ->
+            run_message_queue(Unblocked, txn_ack(AckTags, State1));
+        requeue ->
+            requeue_and_run(AckTags, DelFailed, Unblocked, State1);
+        discard ->
+            State = with_dlx(
+                      State1#q.dlx,
+                      fun(X) -> dead_letter_rejected_msgs(AckTags, DelFailed, X, State1) end,
+                      fun() ->
+                              rabbit_global_counters:messages_dead_lettered(
+                                rejected, rabbit_classic_queue, disabled, length(AckTags)),
+                              txn_ack(AckTags, State1)
+                      end),
+            run_message_queue(Unblocked, State)
+    end.
+
+txn_ack(AckTags, State = #q{backing_queue = BQ, backing_queue_state = BQS}) ->
+    {_Guids, BQS1} = BQ:ack(AckTags, BQS),
+    State#q{backing_queue_state = BQS1}.
+
+txn_owner_down(DownPid, State = #q{txns = Txns0}) ->
+    {Txns, Down} = maps:fold(
+                     fun(TxnId, #txn{owner = Owner, down = false} = Txn, {T, D})
+                           when Owner =:= DownPid ->
+                             {T#{TxnId => Txn#txn{down = true}}, [TxnId | D]};
+                        (TxnId, Txn, {T, D}) ->
+                             {T#{TxnId => Txn}, D}
+                     end, {#{}, []}, Txns0),
+    case Down of
+        [] -> State;
+        _ -> txn_resolve(State#q{txns = Txns})
+    end.
+
+%% Removes the deliveries that a session retired in a transaction from the
+%% ones that are returned when its consumer is cancelled.
+txn_consumer_removed(ChPid, CTag, AckTags, State = #q{txns = Txns0}) ->
+    {Txns, Retired} =
+    maps:fold(
+      fun(TxnId, #txn{owner = Owner, retired = Retired0} = Txn, {T, R} = Acc)
+            when Owner =:= ChPid ->
+              case lists:any(fun(#retired{ctag = C}) -> C =:= CTag end, Retired0) of
+                  true ->
+                      Retired1 = [case Ret of
+                                      #retired{ctag = CTag} -> Ret#retired{orphan = true};
+                                      _ -> Ret
+                                  end || Ret <- Retired0],
+                      {T#{TxnId => Txn#txn{retired = Retired1}},
+                       [Tags || #retired{ctag = C, ack_tags = Tags} <- Retired0, C =:= CTag] ++ R};
+                  false ->
+                      Acc
+              end;
+         (_, _, Acc) ->
+              Acc
+      end, {Txns0, []}, Txns0),
+    case Retired of
+        [] ->
+            {AckTags, State};
+        _ ->
+            Exclude = lists:foldl(fun(T, M) -> M#{T => ok} end, #{}, lists:append(Retired)),
+            {[T || T <- AckTags, not is_map_key(T, Exclude)], State#q{txns = Txns}}
+    end.
+
+%% Removes the deliveries that a session retired in a transaction from the
+%% ones that are returned when the session goes down.
+txn_unretired_tags(Owner, AckTags, #q{txns = Txns}) ->
+    Retired = maps:fold(
+                fun(_, #txn{owner = O, retired = R}, Acc) when O =:= Owner ->
+                        lists:foldl(fun(#retired{ack_tags = Tags}, A) ->
+                                            lists:foldl(fun(T, M) -> M#{T => ok} end, A, Tags)
+                                    end, Acc, R);
+                   (_, _, Acc) ->
+                        Acc
+                end, #{}, Txns),
+    case map_size(Retired) of
+        0 -> AckTags;
+        _ -> [T || T <- AckTags, not is_map_key(T, Retired)]
+    end.
+
+%% Asks the coordinator for the outcome of the transactions whose owner went
+%% down and of the ones that are older than the transaction timeout. The
+%% queue never decides to abort on its own.
+txn_resolve(State = #q{txn_resolver = {_, _}}) ->
+    State;
+txn_resolve(State = #q{txns = Txns, txn_prepared_asked_at = AskedAt}) ->
+    MaxAge = rabbit_txn_coordinator:timeout(),
+    Interval = application:get_env(rabbit, xa_prepared_resolve_interval, 60_000),
+    Now = erlang:monotonic_time(millisecond),
+    Open = [TxnId || TxnId := #txn{prepared = false, down = Down, started = Started} <- Txns,
+                     Down orelse Now - Started > MaxAge],
+    Prepared = case AskedAt =:= undefined orelse Now - AskedAt >= Interval of
+                   true -> [TxnId || TxnId := #txn{prepared = true} <- Txns];
+                   false -> []
+               end,
+    case Open ++ Prepared of
+        [] ->
+            State;
+        TxnIds ->
+            State#q{txn_resolver = spawn_monitor(
+                                     rabbit_classic_queue, resolve_txns,
+                                     [self(), TxnIds]),
+                    txn_prepared_asked_at = case Prepared of
+                                                [] -> AskedAt;
+                                                _ -> Now
+                                            end}
+    end.
+
+txn_ensure_timer(State = #q{txns = Txns}) when map_size(Txns) =:= 0 ->
+    State;
+txn_ensure_timer(State) ->
+    rabbit_misc:ensure_timer(State, #q.txn_timer_ref, ?TXN_TICK_INTERVAL, txn_tick).
+
 stop(State) -> stop(noreply, State).
 
 stop(noreply, State) -> {stop, normal, State};
@@ -1301,7 +1827,15 @@ emit_stats(State, Extra) ->
      {name, Name} | Infos]
     = [{K, V} || {K, V} <- infos(statistics_keys(), State),
                  not lists:member(K, ExtraKs)],
-    rabbit_core_metrics:queue_stats(Name, Extra ++ Infos),
+    TxnInfos = case txn_supported(State) of
+                   true ->
+                       [{num_pending_txns, map_size(State#q.txns)},
+                        {num_pending_txn_posts, State#q.txn_num_posts},
+                        {num_pending_txn_retirements, State#q.txn_num_retirements}];
+                   false ->
+                       []
+               end,
+    rabbit_core_metrics:queue_stats(Name, Extra ++ TxnInfos ++ Infos),
     rabbit_core_metrics:queue_stats(Name, MR, MU, M, R).
 
 emit_consumer_deleted(ChPid, ConsumerTag, QName, ActingUser) ->
@@ -1361,6 +1895,24 @@ prioritise_info(Msg, _Len, #q{q = Q}) ->
 
 handle_call({init, Recover}, From, State) ->
     init_it(Recover, From, State);
+
+handle_call({txn_pending, TxnId}, _From, State = #q{txns = Txns}) ->
+    reply(is_map_key(TxnId, Txns), State);
+
+handle_call({txn_info, TxnId}, _From, State = #q{txns = Txns}) ->
+    Info = case Txns of
+               #{TxnId := #txn{posts = Posts, prepared = Prepared} = Txn} ->
+                   #{held => true,
+                     prepared => Prepared,
+                     enqueues => length(Posts),
+                     enqueue_bytes => lists:sum([MetaSize + BodySize
+                                                 || #delivery{message = Msg} <- Posts,
+                                                    {MetaSize, BodySize} <- [mc:size(Msg)]]),
+                     settlements => txn_num_retirements(Txn)};
+               _ ->
+                   #{held => false}
+           end,
+    reply(Info, State);
 
 handle_call(info, _From, State) ->
     reply({ok, infos(info_keys(), State)}, State);
@@ -1491,11 +2043,14 @@ handle_call({stop_consumer, #{pid := ChPid,
     case rabbit_queue_consumers:remove(ChPid, ConsumerTag, Reason, Consumers) of
         not_found ->
             reply(ok, State);
-        {AckTags, Consumers1} ->
+        {AckTags0, Consumers1} ->
+            %% The coordinator decides what happens to the deliveries that the
+            %% session retired in a transaction.
+            {AckTags, State0} = txn_consumer_removed(ChPid, ConsumerTag, AckTags0, State),
             Holder1 = new_single_active_consumer_after_basic_cancel(
                         ChPid, ConsumerTag, Holder, SingleActiveConsumerOn, Consumers1),
-            State1 = State#q{consumers = Consumers1,
-                             active_consumer = Holder1},
+            State1 = State0#q{consumers = Consumers1,
+                              active_consumer = Holder1},
             maybe_notify_consumer_updated(State1, Holder, Holder1),
             emit_consumer_deleted(ChPid, ConsumerTag, qname(State1), ActingUser),
             notify_decorators(State1),
@@ -1652,6 +2207,54 @@ handle_cast({modify, AckTags, DelFailed, false, _Anns, ChPid}, State) ->
 handle_cast({modify, AckTags, DelFailed, true, _Anns, ChPid}, State) ->
     noreply(discard(AckTags, DelFailed, ChPid, State));
 
+handle_cast({txn_deliver, TxnId, #delivery{} = Delivery}, State) ->
+    case txn_supported(State) of
+        true ->
+            noreply(txn_post(TxnId, Delivery, State));
+        false ->
+            handle_cast({deliver, Delivery, false}, State)
+    end;
+
+handle_cast({txn_settle, TxnId, Correlation, Op, CTag, AckTags, ChPid}, State) ->
+    case txn_supported(State) of
+        true ->
+            %% A settlement sent through a delegate can arrive after the
+            %% consumer has been removed or its channel has gone down.
+            case rabbit_queue_consumers:has_acks(ChPid, CTag, AckTags) of
+                true ->
+                    noreply(txn_retire(TxnId, Correlation, Op, CTag, AckTags, ChPid, State));
+                false ->
+                    noreply(txn_reject_settle(not_checked_out, Correlation, ChPid, State))
+            end;
+        false ->
+            noreply(txn_reject_settle(txn_not_supported, Correlation, ChPid, State))
+    end;
+
+handle_cast({txn_prepare, TxnId, SessionPid}, #q{q = Q} = State0) ->
+    {Result, State} = txn_prepare(TxnId, State0),
+    QName = amqqueue:get_name(Q),
+    Event = case Result of
+                ok -> {txn_prepared, QName, TxnId};
+                {error, _} -> {txn_prepare_failed, QName, TxnId}
+            end,
+    ok = rabbit_classic_queue:send_txn_event(SessionPid, QName, Event),
+    noreply(State);
+
+handle_cast({txn_discharge, TxnId, Outcome, SessionPid}, #q{q = Q} = State0) ->
+    State = txn_discharge(TxnId, Outcome, State0),
+    QName = amqqueue:get_name(Q),
+    ok = rabbit_classic_queue:send_txn_event(
+           SessionPid, QName, {txn_discharged, QName, TxnId}),
+    noreply(State);
+
+handle_cast({txn_resolved, TxnId, prepared}, State) ->
+    %% The session went down after the log stored the prepare record, but
+    %% before we got its prepare.
+    {_, State1} = txn_prepare(TxnId, State),
+    noreply(State1);
+handle_cast({txn_resolved, TxnId, Outcome}, State) ->
+    noreply(txn_discharge(TxnId, Outcome, State));
+
 handle_cast({delete_exclusive, ConnPid}, State) ->
     log_delete_exclusive(ConnPid, State),
     stop(State);
@@ -1757,8 +2360,13 @@ handle_cast({policy_changed, Q0}, State) ->
             noreply(process_args_policy(State#q{q = Q0}))
     end.
 
-handle_info({maybe_expire, Vsn}, State = #q{q = Q, expires = Expiry, args_policy_version = Vsn}) ->
+handle_info({maybe_expire, Vsn}, State = #q{q = Q, expires = Expiry, args_policy_version = Vsn,
+                                            txns = Txns}) ->
     case is_unused(State) of
+        true when map_size(Txns) > 0 ->
+            %% A pending transaction, which can be a prepared XA branch, keeps
+            %% the queue in use.
+            noreply(ensure_expiry_timer(State#q{expiry_timer_ref = undefined}));
         true  ->
             QResource = rabbit_misc:rs(amqqueue:get_name(Q)),
             ?LOG_DEBUG("Deleting 'classic ~ts' on expiry after ~tp milliseconds",
@@ -1796,7 +2404,16 @@ handle_info({'DOWN', _MonitorRef, process, DownPid, _Reason},
     log_delete_exclusive(DownPid, State),
     stop(State);
 
-handle_info({'DOWN', _MonitorRef, process, DownPid, _Reason}, State) ->
+handle_info({'DOWN', MRef, process, _Pid, _Reason},
+            State = #q{txn_resolver = {_, MRef}}) ->
+    noreply(State#q{txn_resolver = undefined});
+
+handle_info(txn_tick, State0) ->
+    State = txn_resolve(State0#q{txn_timer_ref = undefined}),
+    noreply(txn_ensure_timer(State));
+
+handle_info({'DOWN', _MonitorRef, process, DownPid, _Reason}, State0) ->
+    State = txn_owner_down(DownPid, State0),
     case handle_ch_down(DownPid, State) of
         {ok, State1}   -> noreply(State1);
         {stop, State1} -> stop(State1)
