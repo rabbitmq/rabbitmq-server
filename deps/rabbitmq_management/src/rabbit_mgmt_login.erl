@@ -99,10 +99,23 @@ get_auth_mechanism(Req, Body) ->
         Val -> {?MANAGEMENT_LOGIN_STRICT_AUTH_MECHANISM, Val}
     end.
 
-validate_auth_mechanism({_, <<"oauth2:", _Id/binary>>} = Auth) -> Auth;
+validate_auth_mechanism({_, <<"oauth2:", Id/binary>>} = Auth) ->
+    case is_cookie_value(Id) of
+        true -> Auth;
+        false -> undefined
+    end;
 validate_auth_mechanism({_, <<"basic">>} = Auth) -> Auth;
 validate_auth_mechanism({_, _}) -> undefined;
 validate_auth_mechanism(_) -> undefined.
+
+is_cookie_value(Bin) ->
+    lists:all(fun(C) ->
+                      C =:= 16#21 orelse
+                      (C >= 16#23 andalso C =< 16#2B) orelse
+                      (C >= 16#2D andalso C =< 16#3A) orelse
+                      (C >= 16#3C andalso C =< 16#5B) orelse
+                      (C >= 16#5D andalso C =< 16#7E)
+              end, binary_to_list(Bin)).
 
 get_param_or_header(ParamName, Req, Body) ->
     case proplists:get_value(ParamName, Body) of 

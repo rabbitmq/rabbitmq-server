@@ -355,7 +355,7 @@ fmt(V) when is_pid(V)     -> {longstr, to_pid(V)};
 fmt(V)                    -> {longstr, fmt_other(V)}.
 
 fmt_other(V) ->
-    list_to_binary(rabbit_misc:format("~1000000000p", [V])).
+    unicode:characters_to_binary(rabbit_misc:format_term(V)).
 
 to_binary(Val) when is_atom(Val) ->
     atom_to_binary(Val);
