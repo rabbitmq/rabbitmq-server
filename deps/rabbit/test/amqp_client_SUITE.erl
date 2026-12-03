@@ -212,6 +212,7 @@ groups() ->
        binding_arguments_size_limit,
        queue_arguments_size_limit,
        exchange_arguments_size_limit,
+       consumer_arguments_size_limit,
        bad_x_cc_annotation_exchange,
        decimal_types,
        consumer_timeout_quorum_queue_policy,
@@ -8313,6 +8314,26 @@ exchange_arguments_size_limit(Config) ->
                      [rabbit_misc:r(<<"/">>, exchange, XName)])),
     ok = end_session_sync(Session),
     ok = close_connection_sync(Connection).
+
+consumer_arguments_size_limit(Config) ->
+    {Connection, Session, LinkPair} = init(Config),
+    QName = atom_to_binary(?FUNCTION_NAME),
+    {ok, _} = rabbitmq_amqp_client:declare_queue(
+                LinkPair, QName,
+                #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>}}}),
+    Filter = #{<<"rabbitmq:stream-filter">> => binary:copy(<<"a">>, 16384)},
+    {ok, Receiver} = amqp10_client:attach_receiver_link(
+                       Session, <<"receiver">>, rabbitmq_amqp_address:queue(QName),
+                       settled, none, Filter),
+    receive {amqp10_event,
+             {link, Receiver,
+              {detached, #'v1_0.error'{condition = ?V_1_0_AMQP_ERROR_PRECONDITION_FAILED,
+                                       description = {utf8, <<"consumer arguments size", _/binary>>}}}}} ->
+                ok
+    after 30000 -> ct:fail({missing_event, ?LINE})
+    end,
+    {ok, #{message_count := 0}} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
+    ok = close({Connection, Session, LinkPair}).
 
 non_utf8_names(Config) ->
     {Connection, Session, LinkPair} = init(Config),
