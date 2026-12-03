@@ -243,7 +243,7 @@ evict_node(Node) ->
             %% and clears Khepri memory caches.
             ?LOG_INFO("~ts: Target node ~w is reachable, executing Khepri reset",
                       [?MODULE, Node]),
-            try reset_remote_store(Node, StoreId) of
+            try reset_reachable_member(Node, StoreId) of
                 ok ->
                     ok;
                 {error, _} = Err ->
@@ -289,7 +289,8 @@ evict_node(Node) ->
             end
     end.
 
-reset_remote_store(Node, StoreId) ->
+-spec reset_reachable_member(node(), khepri:store_id()) -> ok | {error, term()}.
+reset_reachable_member(Node, StoreId) ->
     try
         erpc:call(Node, ?MODULE, reset_local_store, [], ?RPC_TIMEOUT)
     catch
