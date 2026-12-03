@@ -40,6 +40,9 @@
     proc_state,
     state,
     blocked_by = sets:new([{version, 2}]) :: sets:set(rabbit_alarm:resource_alarm_source()),
+    replies_before_login = 0 :: non_neg_integer(),
+    pings = {undefined, 0} :: {integer() | undefined, non_neg_integer()},
+    stream_buffer :: {{pid(), cowboy_stream:streamid()}, non_neg_integer()} | undefined,
     socket,
     peername,
     auth_hd,
@@ -51,6 +54,8 @@
 }).
 
 -define(APP, rabbitmq_web_stomp).
+-define(MAX_REPLIES_BEFORE_LOGIN, 100).
+-define(MAX_PINGS_PER_SECOND, 10).
 
 %% cowboy_sub_protcol
 upgrade(Req, Env, Handler, HandlerState) ->
@@ -151,7 +156,9 @@ websocket_init(State) ->
     LoginTimeout = application:get_env(rabbitmq_stomp, login_timeout, 10_000),
     erlang:send_after(LoginTimeout, self(), login_timeout),
     Alarms = rabbit_alarm:register(self(), {?MODULE, conserve_resources, []}),
-    {ok, rabbit_event:init_stats_timer(control_throttle(
+    %% A non-`normal` exit reason makes `cowboy_stream_h` reset the HTTP/2 stream,
+    %% which discards replies the client has not read yet.
+    {[{shutdown_reason, unauthenticated}], rabbit_event:init_stats_timer(control_throttle(
            State#state{proc_state     = ProcessorState,
                        parser_config  = ParserConfig,
                        blocked_by     = sets:from_list(Alarms, [{version, 2}]),
@@ -236,11 +243,24 @@ websocket_handle({text, Data}, State) ->
     handle_data(Data, State);
 websocket_handle({binary, Data}, State) ->
     handle_data(Data, State);
+websocket_handle(ping, State) ->
+    count_ping(State);
+websocket_handle({ping, _}, State) ->
+    count_ping(State);
 websocket_handle(_Frame, State) ->
     {ok, State}.
 
-websocket_info({send, Msg}, State=#state{frame_type=FrameType}) ->
-    {reply, {FrameType, Msg}, State};
+websocket_info({stream_buffer_sync, StreamBuffer}, State) ->
+    {ok, State#state{stream_buffer = StreamBuffer}};
+websocket_info({send, Msg}, State=#state{frame_type=FrameType, stream_buffer=StreamBuffer0}) ->
+    case reply_before_login(State) of
+        {ok, State1} ->
+            case rabbit_web_stomp_stream_handler:sync(Msg, StreamBuffer0, State1#state.state =/= blocked) of
+                {ok, StreamBuffer} -> {reply, {FrameType, Msg}, State1#state{stream_buffer = StreamBuffer}};
+                Limit -> websocket_info(Limit, State1)
+            end;
+        Stop -> Stop
+    end;
 
 websocket_info({conserve_resources, Source, Conserve},
                State = #state{blocked_by = BlockedBy0}) ->
@@ -251,6 +271,9 @@ websocket_info({conserve_resources, Source, Conserve},
                         sets:del_element(Source, BlockedBy0)
                 end,
     handle_credits(State#state{blocked_by = BlockedBy});
+%% A non-`normal` exit reason makes `cowboy_stream_h` reset the HTTP/2 stream.
+websocket_info(send_buffer_limit_reached, State) ->
+    {[{shutdown_reason, send_buffer_full}, close], State};
 websocket_info({bump_credit, Msg}, State) ->
     credit_flow:handle_bump_msg(Msg),
     handle_credits(State);
@@ -354,7 +377,7 @@ websocket_info(emit_stats, State) ->
     {ok, emit_stats(State)};
 
 websocket_info(increase_max_frame_size, State) ->
-    {[{set_options, #{max_frame_size => authenticated_frame_size() + 4096}}], State};
+    {[{set_options, #{max_frame_size => authenticated_frame_size() + 4096}}, {shutdown_reason, normal}], State};
 
 websocket_info(login_timeout, State = #state{proc_state = ProcState}) ->
     case rabbit_stomp_processor:info(user, ProcState) of
@@ -537,6 +560,26 @@ maybe_block(State, _) ->
 
 stop(State) ->
     stop(State, 1000, "STOMP died").
+
+reply_before_login(State = #state{proc_state = ProcState, replies_before_login = N}) ->
+    case rabbit_stomp_processor:info(user, ProcState) of
+        undefined when N >= ?MAX_REPLIES_BEFORE_LOGIN ->
+            stop(State, 1002, "Too many frames before CONNECT");
+        undefined ->
+            {ok, State#state{replies_before_login = N + 1}};
+        _ ->
+            {ok, State}
+    end.
+
+count_ping(State = #state{pings = {Second, N}}) ->
+    case erlang:monotonic_time(second) of
+        Second when N >= ?MAX_PINGS_PER_SECOND ->
+            stop(State, 1002, "Too many pings");
+        Second ->
+            {ok, State#state{pings = {Second, N + 1}}};
+        Now ->
+            {ok, State#state{pings = {Now, 1}}}
+    end.
 
 stop(State, CloseCode, Error0) ->
     maybe_emit_stats(State),
