@@ -26,6 +26,7 @@ all() ->
      fill_re,
      match_query_variables_in_regular_expression,
      attribute_query_scope,
+     attribute_name_case,
      query_evaluation_with_search_errors,
      dn_lookup_result_handling,
      passwordless_login_dn_lookup,
@@ -911,6 +912,28 @@ attribute_query_scope(_Config) ->
               ?assertEqual("x", rabbit_auth_backend_ldap:evaluate(
                                  {attribute, "cn=a", "description"}, [], undefined, self())),
               ?assertEqual(eldap:baseObject(), get(search_scope))
+      end).
+
+attribute_name_case(_Config) ->
+    with_mocked_eldap(
+      fun() ->
+              Attributes = [{"employeeType", ["contractor"]},
+                            {"memberOf", ["cn=g1", "cn=g2"]}],
+              meck:expect(eldap, search,
+                          fun(_LDAP, _Args) ->
+                                  {ok, {eldap_search_result,
+                                        [#eldap_entry{object_name = "cn=a",
+                                                      attributes = Attributes}],
+                                        [], []}}
+                          end),
+              E = fun(Q) -> rabbit_auth_backend_ldap:evaluate(Q, [], undefined, self()) end,
+              [?assertEqual("contractor", E({attribute, "cn=a", Name}))
+               || Name <- ["employeeType", "employeetype", "EMPLOYEETYPE"]],
+              ?assertEqual(["cn=g1", "cn=g2"], E({attribute, "cn=a", "memberof"})),
+              ?assertEqual(false,
+                           E({'not', {equals, {attribute, "cn=a", "employeetype"},
+                                      {string, "contractor"}}})),
+              ?assertEqual({error, not_found}, E({attribute, "cn=a", "employee"}))
       end).
 
 query_evaluation_with_search_errors(_Config) ->

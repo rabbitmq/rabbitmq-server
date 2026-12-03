@@ -777,10 +777,11 @@ set_connection_timeout(Key, Timeout) when is_integer(Timeout) ->
 %% Get attribute(s) from eldap entry
 get_attributes(_AttrName, []) -> {error, not_found};
 get_attributes(AttrName, [#eldap_entry{attributes = A}|Rem]) ->
-    case pget(AttrName, A) of
-        [Attr|[]]                    -> Attr;
-        Attrs when length(Attrs) > 1 -> Attrs;
-        _                            -> get_attributes(AttrName, Rem)
+    %% Attribute names are case-insensitive, see RFC 4512, section 2.5.
+    case [Values || {Name, Values} <- A, string:equal(Name, AttrName, true)] of
+        [[Attr] | _]                       -> Attr;
+        [Attrs | _] when length(Attrs) > 1 -> Attrs;
+        _                                  -> get_attributes(AttrName, Rem)
     end;
 get_attributes(AttrName, [_|Rem])    -> get_attributes(AttrName, Rem).
 
