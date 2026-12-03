@@ -133,7 +133,7 @@ boot_step() ->
     [begin
          %% Protocol counters
          Labels = #{protocol => Proto},
-         init(Labels),
+         init(Labels, extra_protocol_counters(Proto)),
          rabbit_msg_size_metrics:init(Proto),
 
          %% Protocol & Queue Type counters
@@ -175,6 +175,11 @@ boot_step() ->
           ?MESSAGES_DEAD_LETTERED_REJECTED_COUNTER,
           ?MESSAGES_DEAD_LETTERED_DELIVERY_LIMIT_COUNTER
          ]).
+
+extra_protocol_counters(amqp10) ->
+    ?AMQP10_TXN_COUNTERS;
+extra_protocol_counters(_) ->
+    [].
 
 init(Labels) ->
     init(Labels, []).
