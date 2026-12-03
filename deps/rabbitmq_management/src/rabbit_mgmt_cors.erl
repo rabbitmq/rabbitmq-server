@@ -63,10 +63,14 @@ handle_options(ReqData0, Module) ->
         undefined -> ReqData1;
         _         ->
             %% Ensure access-control-request-headers is valid before using it:
-            _ = cow_http_hd:parse_access_control_request_headers(ReqHeaders),
-            cowboy_req:set_resp_header(<<"access-control-allow-headers">>,
-                                       ReqHeaders,
-                                       ReqData0)
+            try cow_http_hd:parse_access_control_request_headers(ReqHeaders) of
+                _ ->
+                    cowboy_req:set_resp_header(<<"access-control-allow-headers">>,
+                                               ReqHeaders,
+                                               ReqData0)
+            catch
+                error:_ -> ReqData1
+            end
     end,
     cowboy_req:set_resp_header(<<"access-control-allow-methods">>,
                                AllowMethods,

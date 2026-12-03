@@ -94,7 +94,7 @@ get_auth_mechanism_from_cookies(Req) ->
         Val -> {strict_auth_mechanism, Val}
     end.
 validate_auth_mechanism({Type, <<"oauth2:", Id/binary>>}, AuthSettings) ->
-    case maps:is_key(Id, proplists:get_value(oauth_resource_servers, AuthSettings)) of
+    case maps:is_key(Id, proplists:get_value(oauth_resource_servers, AuthSettings, #{})) of
         true -> {Type, [{type, <<"oauth2">>}, {resource_id, Id}]};
         _ -> {error, {unknown_resource_id, Id}}
     end;
