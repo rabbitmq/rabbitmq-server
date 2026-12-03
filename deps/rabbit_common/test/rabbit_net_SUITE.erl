@@ -18,6 +18,7 @@ all() ->
      fast_close_plain_port,
      fast_close_healthy_tls,
      fast_close_recovers_from_stuck_recv,
+     socket_ends_local_address_is_looked_up_once,
      socket_ends_proxy_header_from_loopback_peer,
      socket_ends_proxy_header_from_non_loopback_peer,
      is_loopback_proxy_socket_from_loopback_peer,
@@ -106,6 +107,28 @@ fast_close_recovers_from_stuck_recv(Config) ->
     end,
     stop_client(Client),
     ok.
+
+socket_ends_local_address_is_looked_up_once(_Config) ->
+    Key = {rabbit_net, local_rdns, {127, 0, 0, 1}},
+    ok = application:set_env(rabbit, reverse_dns_lookups, true),
+    try
+        {ok, L} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),
+        {ok, Port} = inet:port(L),
+        {ok, C} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}]),
+        {ok, S} = gen_tcp:accept(L),
+        {ok, {_, _, Host, Port}} = rabbit_net:socket_ends(S, inbound),
+        ?assert(is_binary(Host)),
+        ?assertEqual(Host, persistent_term:get(Key)),
+        persistent_term:put(Key, <<"cached">>),
+        ?assertMatch({ok, {_, _, <<"cached">>, Port}},
+                     rabbit_net:socket_ends(S, inbound)),
+        ok = gen_tcp:close(C),
+        ok = gen_tcp:close(S),
+        ok = gen_tcp:close(L)
+    after
+        application:unset_env(rabbit, reverse_dns_lookups),
+        persistent_term:erase(Key)
+    end.
 
 socket_ends_proxy_header_from_loopback_peer(_Config) ->
     S = new_tcp_pair({127, 0, 0, 1}),

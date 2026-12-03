@@ -277,34 +277,25 @@ socket_error(Reason) ->
 
 inet_op(F) -> rabbit_misc:throw_on_error(inet_error, F).
 
-socket_op(Sock, Fun) ->
-    RealSocket = rabbit_net:unwrap_socket(Sock),
-    case Fun(Sock) of
-        {ok, Res}       -> Res;
-        {error, Reason} -> socket_error(Reason),
-                           _ = rabbit_net:fast_close(RealSocket),
-                           exit(normal)
-    end.
-
 -spec start_connection(pid(), {pid(), pid()}, ranch:ref(), any(), rabbit_net:socket()) ->
           no_return().
 
 start_connection(Parent, HelperSups, RanchRef, Deb, Sock) ->
     process_flag(trap_exit, true),
     RealSocket = rabbit_net:unwrap_socket(Sock),
-    Name = case rabbit_net:connection_string(Sock, inbound) of
-               {ok, Str}         -> list_to_binary(Str);
+    Ends = case rabbit_net:socket_ends(Sock, inbound) of
+               {ok, Res}         -> Res;
                {error, enotconn} -> _ = rabbit_net:fast_close(RealSocket),
                                     exit(normal);
                {error, Reason}   -> socket_error(Reason),
                                     _ = rabbit_net:fast_close(RealSocket),
                                     exit(normal)
            end,
+    Name = list_to_binary(rabbit_net:ends_to_string(Ends)),
     {ok, HandshakeTimeout} = application:get_env(rabbit, handshake_timeout),
     InitialFrameMax = application:get_env(rabbit, initial_frame_max, ?FRAME_MIN_SIZE),
     erlang:send_after(HandshakeTimeout, self(), handshake_timeout),
-    {PeerHost, PeerPort, Host, Port} =
-        socket_op(Sock, fun (S) -> rabbit_net:socket_ends(S, inbound) end),
+    {PeerHost, PeerPort, Host, Port} = Ends,
     ?store_proc_name(Name),
     ConnectedAt = os:system_time(millisecond),
     State = #v1{parent              = Parent,
