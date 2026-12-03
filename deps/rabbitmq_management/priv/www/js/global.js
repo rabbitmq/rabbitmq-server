@@ -317,6 +317,19 @@ var HELP = {
     'queue-dead-lettered':
       'Applies to messages dead-lettered with dead-letter-strategy <code>at-least-once</code>.',
 
+    'queue-pending-transactions':
+      'Number of local transactions or XA branches for which this queue holds pending work, ' +
+      'including open and prepared transactions. A committed transaction remains pending here ' +
+      'until this queue applies its outcome. Each XA branch is counted separately.',
+
+    'queue-pending-posts':
+      'Messages held by this queue for transactional posting. They are not available to consumers. ' +
+      'The queue applies these posts on commit and discards them on rollback.',
+
+    'queue-pending-retirements':
+      'Delivered messages whose transactional outcome, such as acceptance, rejection or release, ' +
+      'has not yet been applied. The queue applies the outcome on commit and cancels it on rollback.',
+
     'queue-delivery-limit':
       'The maximum number of failed delivery attempts before the message is dead-lettered (if configured) or dropped.',
 
