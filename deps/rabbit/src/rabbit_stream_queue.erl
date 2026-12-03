@@ -421,7 +421,7 @@ parse_offset_arg({_, <<"next">>}) ->
 parse_offset_arg({timestamp, V}) ->
     {ok, {timestamp, V * 1000}};
 parse_offset_arg({longstr, V}) ->
-    case rabbit_amqqueue:check_max_age(V) of
+    case rabbit_amqqueue:parse_max_age_arg(V) of
         {error, _} = Err ->
             Err;
         Ms ->
