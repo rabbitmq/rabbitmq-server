@@ -178,6 +178,9 @@ heartbeat(Config) ->
     [Reader] = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_stomp, list, []),
     [{_, Pid}] = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_stomp_reader,
                                               info, [Reader, [connection]]),
+    [{Pid, CreatedProps}] = rabbit_ct_broker_helpers:rpc(Config, 0, ets, lookup,
+                                                       [connection_created, Pid]),
+    5 = proplists:get_value(timeout, CreatedProps),
     %% Verify the content of the heartbeat timeout
     [{Pid, Props}] = rabbit_ct_broker_helpers:rpc(Config, 0, ets, lookup,
                                                   [connection_metrics, Pid]),
@@ -457,7 +460,7 @@ connection_closed_on(Config, User, Revoke) ->
     {ok, {Sock, _}} = rabbit_stomp_client:connect("1.2", binary_to_list(User),
                                                   binary_to_list(User),
                                                   get_stomp_port(Config), []),
-    ?awaitMatch(1, count_tracked_stomp_connections(Config), 30_000),
+    ?assertEqual(1, count_tracked_stomp_connections(Config)),
     ok = Revoke(),
     ?assertEqual({error, closed}, gen_tcp:recv(Sock, 0, 30_000)),
     ?awaitMatch(0, count_tracked_stomp_connections(Config), 30_000).
@@ -466,7 +469,6 @@ vhost_connection_limit(Config) ->
     ok = rabbit_ct_broker_helpers:set_vhost_limit(Config, 0, <<"/">>, max_connections, 1),
     try
         {ok, Client} = rabbit_stomp_client:connect(get_stomp_port(Config)),
-        ?awaitMatch(1, count_tracked_stomp_connections(Config), 30_000),
         ?assertEqual(<<"Connection refused: vhost connection limit reached">>,
                      connect_error(Config, "guest")),
         rabbit_stomp_client:disconnect(Client)
@@ -479,7 +481,6 @@ user_connection_limit(Config) ->
                                                   #{max_connections => 1}),
     try
         {ok, Client} = rabbit_stomp_client:connect(get_stomp_port(Config)),
-        ?awaitMatch(1, count_tracked_stomp_connections(Config), 30_000),
         ?assertEqual(<<"Connection refused: user connection limit reached">>,
                      connect_error(Config, "guest")),
         rabbit_stomp_client:disconnect(Client)

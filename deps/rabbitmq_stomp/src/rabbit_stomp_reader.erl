@@ -160,17 +160,6 @@ handle_cast(client_timeout, State) ->
 handle_cast(Msg, State) ->
     {stop, {stomp_unexpected_cast, Msg}, State}.
 
-handle_info(connection_created, State) ->
-    Infos = infos(?EVENT_KEYS, State),
-    rabbit_core_metrics:connection_created(self(), Infos),
-    rabbit_event:notify(connection_created, Infos),
-    ProcState = processor_state(State),
-    logger:update_process_metadata(
-      #{connection => rabbit_stomp_processor:adapter_name(ProcState),
-        vhost => rabbit_stomp_processor:info(vhost, ProcState),
-        user => rabbit_stomp_processor:info(user, ProcState)}),
-    {noreply, State, hibernate};
-
 handle_info({Tag, Sock, Data}, State=#reader_state{socket=Sock})
         when Tag =:= tcp; Tag =:= ssl ->
     case process_received_bytes(Data, State#reader_state{recv_outstanding = false}) of
@@ -293,23 +282,15 @@ process_received_bytes(Bytes,
                     log_reason({network_error, {frame_too_big, {FrameLength1, EffectiveMaxFrameSize}}}, State),
                     {stop, normal, State};
                 false ->
-                    try rabbit_stomp_processor:process_frame(Frame, ProcState) of
-                        {ok, NewProcState} ->
-                            PS = rabbit_stomp_frame:initial_state(
-                                   State#reader_state.parser_config),
-                            NextState = maybe_block(State, Frame),
-                            process_received_bytes(Rest, NextState#reader_state{
-                                                           current_frame_size = 0,
-                                                           processor_state = NewProcState,
-                                                           parse_state     = PS});
-                        {stop, Reason, NewProcState} ->
-                            {stop, Reason,
-                             processor_state(NewProcState, State)}
-                    catch exit:{send_failed, Reason} when Reason =:= closed;
-                                                          Reason =:= einval ->
-                              {stop, normal, State};
-                          exit:{send_failed, Reason} ->
-                              {stop, Reason, State}
+                    Process = fun() -> rabbit_stomp_processor:process_frame(Frame, ProcState) end,
+                    case process_frame(Process, State) of
+                        {ok, State1} ->
+                            PS = rabbit_stomp_frame:initial_state(State#reader_state.parser_config),
+                            NextState = (maybe_block(State1, Frame))#reader_state{
+                                            current_frame_size = 0, parse_state = PS},
+                            process_received_bytes(Rest, NextState);
+                        Stop ->
+                            Stop
                     end
             end;
         {error, Reason} ->
@@ -320,6 +301,29 @@ process_received_bytes(Bytes,
             %% recovery, but it's too slow.
             log_reason({network_error, Reason}, State),
             {stop, normal, State}
+    end.
+
+process_frame(Process, State) ->
+    try Process() of
+        {connected, ProcState, Timeouts, Continue} ->
+            Connected = State#reader_state{processor_state = ProcState, timeout_sec = Timeouts},
+            process_frame(fun() ->
+                                  connection_created(Connected),
+                                  Continue()
+                          end, Connected);
+        {ok, ProcState} ->
+            {ok, processor_state(ProcState, State)};
+        {stop, Reason, ProcState} ->
+            {stop, Reason, processor_state(ProcState, State)}
+    catch
+        exit:{send_failed, Reason} when Reason =:= closed; Reason =:= einval ->
+            {stop, normal, State};
+        exit:{send_failed, Reason} ->
+            {stop, Reason, State};
+        Class:Reason:Stacktrace ->
+            ?LOG_ERROR("STOMP frame processing failed on connection ~ts: ~p:~0tP ~0tP",
+                       [State#reader_state.conn_name, Class, Reason, 10, Stacktrace, 10]),
+            {stop, {shutdown, {frame_processing_failed, Class}}, State}
     end.
 
 -spec conserve_resources(pid(),
@@ -501,6 +505,8 @@ ensure_stats_timer(State = #reader_state{}) ->
 
 %%----------------------------------------------------------------------------
 
+connection_created(State) ->
+    rabbit_stomp_processor:connection_created(processor_state(State), infos(?EVENT_KEYS, State)).
 
 processor_state(#reader_state{ processor_state = ProcState }) -> ProcState.
 processor_state(ProcState, #reader_state{} = State) ->
