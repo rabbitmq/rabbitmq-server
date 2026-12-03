@@ -17,7 +17,10 @@ all() ->
      return_accumulation_is_not_quadratic,
      discard_accumulation_is_not_quadratic,
      return_and_discard_accumulation_preserves_order,
-     credit_rejects_non_boolean_drain
+     credit_rejects_non_boolean_drain,
+     discharge_retries_without_leader,
+     discharge_retries_without_reply,
+     discharge_retries_another_member
     ].
 
 %% While a consumer is over the soft limit, return/3 and discard/3 stash
@@ -111,3 +114,75 @@ credit_rejects_non_boolean_drain(_Config) ->
     State = rabbit_fifo_client:init([ServerId], 0),
     ?assertError(function_clause,
                  rabbit_fifo_client:credit(<<"tag">>, 0, 1, {ubyte, 1}, State)).
+
+discharge_retries_without_leader(_Config) ->
+    discharge_retries(true).
+
+discharge_retries_without_reply(_Config) ->
+    discharge_retries(false).
+
+discharge_retries(Rejected) ->
+    true = register(?MODULE, self()),
+    Server = {?MODULE, node()},
+    QName = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    TxnId = <<"txn">>,
+    State0 = rabbit_fifo_client:init([Server]),
+    {State1, []} = rabbit_fifo_client:discharge_txn(QName, TxnId, commit, State0),
+    {Seq0, Cmd} = receive_correlated_command(),
+    State2 = case Rejected of
+                 true ->
+                     {ok, S, []} = rabbit_fifo_client:handle_ra_event(
+                                     QName, Server, {rejected, {not_leader, undefined, Seq0}}, State1),
+                     S;
+                 false -> State1
+             end,
+    State3 = receive_retry(QName, Server, State2),
+    {Seq1, Cmd} = receive_correlated_command(),
+    ?assertNotEqual(Seq0, Seq1),
+    ?assertEqual(1, rabbit_fifo_client:pending_size(State3)),
+    {ok, State4, []} = rabbit_fifo_client:handle_ra_event(
+                        QName, Server, {rejected, {not_leader, undefined, Seq1}}, State3),
+    {ok, State5, [{txn_discharged, QName, TxnId}]} =
+        rabbit_fifo_client:handle_ra_event(QName, Server, {applied, [{Seq1, ok}]}, State4),
+    State6 = receive_retry(QName, Server, State5),
+    ?assertEqual(0, rabbit_fifo_client:pending_size(State6)),
+    receive
+        {'$gen_cast', {command, _, _}} -> ct:fail(command_already_applied)
+    after 0 ->
+              ok
+    end,
+    true = unregister(?MODULE).
+
+discharge_retries_another_member(_Config) ->
+    true = register(?MODULE, self()),
+    Missing = {missing_txn_server, node()},
+    Server = {?MODULE, node()},
+    QName = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    TxnId = <<"txn">>,
+    State0 = rabbit_fifo_client:init([Missing, Server]),
+    {State1, []} = rabbit_fifo_client:discharge_txn(QName, TxnId, commit, State0),
+    State2 = receive_retry(QName, Missing, State1),
+    {Seq, Cmd} = receive_correlated_command(),
+    ?assertEqual(rabbit_fifo:make_tx_discharge(TxnId, commit), Cmd),
+    {ok, State3, [{txn_discharged, QName, TxnId}]} =
+        rabbit_fifo_client:handle_ra_event(QName, Server, {applied, [{Seq, ok}]}, State2),
+    State4 = receive_retry(QName, Server, State3),
+    ?assertEqual(0, rabbit_fifo_client:pending_size(State4)),
+    true = unregister(?MODULE).
+
+receive_correlated_command() ->
+    receive
+        {'$gen_cast', {command, normal, {'$usr', Cmd, {notify, Seq, _}}}} ->
+            {Seq, Cmd}
+    after 1000 ->
+              ct:fail(command_not_sent)
+    end.
+
+receive_retry(QName, Server, State0) ->
+    receive
+        {'$gen_cast', {queue_event, QName, {Server, Event}}} ->
+            {ok, State, []} = rabbit_fifo_client:handle_ra_event(QName, Server, Event, State0),
+            State
+    after 1000 ->
+              ct:fail(command_not_retried)
+    end.
