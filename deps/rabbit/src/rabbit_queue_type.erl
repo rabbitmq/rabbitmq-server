@@ -53,6 +53,12 @@
          settle/5,
          credit/6,
          assign_deferred/4,
+         discharge_txn/4,
+         prepare_txn/3,
+         txn_pending/2,
+         txn_info/2,
+         supports_transactions/1,
+         holds_txn_work/1,
          dequeue/5,
          fold_state/3,
          is_policy_applicable/2,
@@ -85,7 +91,15 @@
 
 -type queue_name() :: rabbit_amqqueue:name().
 -type queue_state() :: term().
--type reject_reason() :: maxlen | msg_property_limit | down.
+-type reject_reason() :: maxlen | msg_property_limit | down |
+                         %% The owner holds a different pending transaction.
+                         txn_conflict |
+                         %% A transactional settlement of messages that are
+                         %% not checked out to the consumer.
+                         not_checked_out |
+                         %% The queue does not run a version that applies
+                         %% transactional commands yet.
+                         txn_not_supported.
 %% sequence number typically
 -type correlation() :: term().
 -type arguments() :: queue_arguments | consumer_arguments.
@@ -111,6 +125,14 @@
     {queue_deleted, queue_name()} |
     {deliver, rabbit_types:ctag(), boolean(), [rabbit_amqqueue:qmsg()]} |
     {block | unblock, QueueName :: term()} |
+    %% The queue recorded transactional settlements.
+    {txn_settled, queue_name(), [correlation()]} |
+    {txn_rejected, queue_name(), reject_reason(), [correlation()]} |
+    %% The queue applied the outcome of a transaction.
+    {txn_discharged, queue_name(), rabbit_txn_log:txn_id()} |
+    %% The queue detached the work of a prepared XA branch from its owner.
+    {txn_prepared, queue_name(), rabbit_txn_log:txn_id()} |
+    {txn_prepare_failed, queue_name(), rabbit_txn_log:txn_id()} |
     credit_reply_action().
 
 -type actions() :: [action()].
@@ -150,6 +172,9 @@
 
 -type delivery_options() :: #{correlation => correlation(),
                               report_deleted_queues => boolean(),
+                              %% Only passed to queue types that support
+                              %% transactions, see supports_transactions/1.
+                              txn_id => rabbit_txn_log:txn_id(),
                               atom() => term()}.
 
 -type settle_op() :: complete |
@@ -158,7 +183,18 @@
                      {modify,
                       DeliveryFailed :: boolean(),
                       UndeliverableHere :: boolean(),
-                      Annotations :: mc:annotations()}.
+                      Annotations :: mc:annotations()} |
+                     %% Only passed to queue types that support transactions.
+                     %% The queue type returns txn_settled or txn_rejected
+                     %% with the correlation.
+                     {txn, rabbit_txn_log:txn_id(), correlation(), txn_settle_op()}.
+
+-type txn_settle_op() :: complete |
+                         requeue |
+                         discard |
+                         {modify, boolean(), boolean(), mc:annotations()}.
+
+-type txn_outcome() :: commit | abort.
 
 -export_type([state/0,
               consume_mode/0,
@@ -171,10 +207,12 @@
               actions/0,
               reject_reason/0,
               settle_op/0,
+              txn_settle_op/0,
               queue_type/0,
               credit/0,
               correlation/0,
-              delivery_count/0]).
+              delivery_count/0,
+              txn_outcome/0]).
 
 -callback is_enabled() -> boolean().
 
@@ -251,7 +289,49 @@
                  Drain :: boolean(), queue_state()) ->
     {queue_state(), actions()}.
 
--optional_callbacks([assign_deferred/4]).
+-optional_callbacks([assign_deferred/4,
+                     discharge_txn/4,
+                     prepare_txn/3,
+                     txn_pending/2,
+                     txn_info/2,
+                     holds_txn_work/1]).
+
+-type txn_info() :: #{held := boolean(),
+                      %% whether the queue detached the work of a prepared
+                      %% XA branch from its owner
+                      prepared => boolean(),
+                      enqueues => non_neg_integer(),
+                      enqueue_bytes => non_neg_integer(),
+                      settlements => non_neg_integer()}.
+
+%% The work that the queue holds for the transaction: the pending posts and
+%% the messages with a pending settlement. Must be a consistent read.
+-callback txn_info(amqqueue:amqqueue(), rabbit_txn_log:txn_id()) ->
+    {ok, txn_info()} | {error, term()}.
+
+%% Whether a queue of a type that supports transactions holds the work of a
+%% transaction until it is discharged. Without the callback, it does.
+-callback holds_txn_work(amqqueue:amqqueue() | amqqueue:target()) -> boolean().
+
+%% Detaches the pending work of a prepared XA branch from the session that
+%% owns it. The queue type returns a txn_prepared action once the queue has
+%% done so. For a transaction the queue holds nothing for, it is a no-op that
+%% still results in txn_prepared.
+-callback prepare_txn(queue_name(), rabbit_txn_log:txn_id(), queue_state()) ->
+    {queue_state(), actions()}.
+
+%% Applies the outcome of a transaction to the work the queue holds for it.
+%% Asynchronous: the queue type returns a txn_discharged action once the queue
+%% has applied it. For a transaction the queue holds nothing for, the outcome
+%% is a no-op that still results in txn_discharged.
+-callback discharge_txn(queue_name(), rabbit_txn_log:txn_id(),
+                        txn_outcome(), queue_state()) ->
+    {queue_state(), actions()}.
+
+%% Whether the queue still holds pending work of the transaction.
+%% Must be a consistent read.
+-callback txn_pending(amqqueue:amqqueue(), rabbit_txn_log:txn_id()) ->
+    boolean() | {error, term()}.
 
 %% Claim, for a consumer, the messages that were deferred (via
 %% x-opt-deferral-token) under the given tokens. Only supported by quorum
@@ -297,7 +377,9 @@
       rebalance_module := module() | undefined,
       can_redeliver := boolean(),
       is_replicable := boolean(),
-      distribution_modes := distribution_modes()
+      distribution_modes := distribution_modes(),
+      %% whether the queue type supports AMQP 1.0 transactions
+      transactions => boolean()
      }.
 
 -callback notify_decorators(amqqueue:amqqueue()) ->
@@ -727,7 +809,7 @@ deliver0(Qs, Message0, Options, stateless) ->
                 end, #{}, Qs),
     maps:foreach(fun({Mod, BKeys}, QSs) ->
                          Message = add_binding_keys(Message0, BKeys),
-                         _ = Mod:deliver(QSs, Message, Options)
+                         _ = Mod:deliver(QSs, Message, type_delivery_options(Mod, Options))
                  end, ByTypeAndBindingKeys),
     {ok, stateless, []};
 deliver0(Qs, Message0, Options, #?STATE{} = State0) ->
@@ -754,7 +836,8 @@ deliver0(Qs, Message0, Options, #?STATE{} = State0) ->
     {Xs, Actions} = maps:fold(
                       fun({Mod, BKeys}, QSs, {X0, A0}) ->
                               Message = add_binding_keys(Message0, BKeys),
-                              {X, A} = Mod:deliver(QSs, Message, Options),
+                              {X, A} = Mod:deliver(QSs, Message,
+                                                   type_delivery_options(Mod, Options)),
                               {X0 ++ X, A0 ++ A}
                       end, {[], []}, ByTypeAndBindingKeys),
     State = lists:foldl(
@@ -763,6 +846,16 @@ deliver0(Qs, Message0, Options, #?STATE{} = State0) ->
                       set_ctx(qref(Q), Ctx#ctx{state = S}, Acc)
               end, State0, Xs),
     {ok, State, Actions}.
+
+%% A queue type that does not support transactions gets a transactional
+%% message as a plain delivery.
+type_delivery_options(Mod, #{txn_id := _} = Options) ->
+    case supports_transactions(Mod) of
+        true -> Options;
+        false -> maps:remove(txn_id, Options)
+    end;
+type_delivery_options(_Mod, Options) ->
+    Options.
 
 queue_binding_keys({Q, #{binding_keys := BindingKeys}})
   when is_map(BindingKeys) ->
@@ -824,6 +917,69 @@ assign_deferred(QName, CTag, Tokens, Ctxs) ->
                     {ok, Ctxs, []}
             end
     end.
+
+-spec discharge_txn(queue_name(), rabbit_txn_log:txn_id(),
+                    txn_outcome(), state()) ->
+    {ok, state(), actions()}.
+discharge_txn(QName, TxnId, Outcome, Ctxs) ->
+    case get_ctx(QName, Ctxs, undefined) of
+        #ctx{state = State0, module = Mod} = Ctx ->
+            {State, Actions} = Mod:discharge_txn(QName, TxnId, Outcome, State0),
+            {ok, set_ctx(QName, Ctx#ctx{state = State}, Ctxs), Actions};
+        undefined ->
+            %% The queue was deleted, so there is nothing left to discharge.
+            {ok, Ctxs, [{txn_discharged, QName, TxnId}]}
+    end.
+
+-spec prepare_txn(queue_name(), rabbit_txn_log:txn_id(), state()) ->
+    {ok, state(), actions()}.
+prepare_txn(QName, TxnId, Ctxs) ->
+    case get_ctx(QName, Ctxs, undefined) of
+        #ctx{state = State0, module = Mod} = Ctx ->
+            {State, Actions} = Mod:prepare_txn(QName, TxnId, State0),
+            {ok, set_ctx(QName, Ctx#ctx{state = State}, Ctxs), Actions};
+        undefined ->
+            {ok, Ctxs, [{txn_prepared, QName, TxnId}]}
+    end.
+
+-spec txn_info(amqqueue:amqqueue(), rabbit_txn_log:txn_id()) ->
+    {ok, txn_info()} | {error, term()}.
+txn_info(Q, TxnId) ->
+    Mod = amqqueue:get_type(Q),
+    case supports_transactions(Mod) andalso
+         erlang:function_exported(Mod, txn_info, 2) of
+        true ->
+            Mod:txn_info(Q, TxnId);
+        false ->
+            {ok, #{held => false}}
+    end.
+
+-spec txn_pending(amqqueue:amqqueue(), rabbit_txn_log:txn_id()) ->
+    boolean() | {error, term()}.
+txn_pending(Q, TxnId) ->
+    Mod = amqqueue:get_type(Q),
+    case supports_transactions(Mod) of
+        true ->
+            Mod:txn_pending(Q, TxnId);
+        false ->
+            false
+    end.
+
+%% Whether the queue type can keep transactional work pending
+%% until the transaction is discharged.
+-spec supports_transactions(amqqueue:amqqueue() | amqqueue:target() | queue_type()) ->
+    boolean().
+supports_transactions(TypeModule) when is_atom(TypeModule) ->
+    maps:get(transactions, TypeModule:capabilities(), false);
+supports_transactions(Q) ->
+    supports_transactions(amqqueue:get_type(Q)).
+
+-spec holds_txn_work(amqqueue:amqqueue() | amqqueue:target()) -> boolean().
+holds_txn_work(Q) ->
+    Mod = amqqueue:get_type(Q),
+    supports_transactions(Mod) andalso
+        (not erlang:function_exported(Mod, holds_txn_work, 1) orelse
+         Mod:holds_txn_work(Q)).
 
 -spec dequeue(amqqueue:amqqueue(), boolean(),
               pid(), rabbit_types:ctag(), state()) ->
