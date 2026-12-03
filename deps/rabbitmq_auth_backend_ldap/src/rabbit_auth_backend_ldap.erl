@@ -89,9 +89,13 @@ user_login_authentication(Username, AuthProps) when is_list(AuthProps) ->
         PW ->
             ?L("CHECK: login for ~ts", [Username]),
             R = case dn_lookup_when() of
-                    prebind -> UserDN = username_to_dn_prebind(Username),
-                               with_ldap({ok, {UserDN, PW}},
-                                         login_fun(Username, UserDN, PW, AuthProps));
+                    prebind -> case username_to_dn_prebind(Username) of
+                                   UserDN when is_list(UserDN) ->
+                                       with_ldap({ok, {UserDN, PW}},
+                                                 login_fun(Username, UserDN, PW, AuthProps));
+                                   Refused ->
+                                       Refused
+                               end;
                     _       -> with_ldap({ok, {simple_bind_fill_pattern(Username), PW}},
                                          login_fun(Username, unknown, PW, AuthProps))
                 end,
@@ -314,22 +318,30 @@ evaluate0({in_group_nested, DNPattern, Desc, Scope}, Args,
     search_nested_group(LDAP, Desc, GroupsBase, EldapScope, UserDN, GroupDN, []);
 
 evaluate0({'not', SubQuery}, Args, User, LDAP) ->
-    R = evaluate(SubQuery, Args, User, LDAP),
-    ?L1("negated result to ~ts", [R]),
-    not R;
+    case evaluate(SubQuery, Args, User, LDAP) of
+        {error, _} = E ->
+            E;
+        R ->
+            ?L1("negated result to ~ts", [R]),
+            not R
+    end;
 
 evaluate0({'and', Queries}, Args, User, LDAP) when is_list(Queries) ->
-    R = lists:foldl(fun (Q,  true)    -> evaluate(Q, Args, User, LDAP);
-                        % Treat any non-true result as false
-                        (_Q, _Result) -> false
+    R = lists:foldl(fun (Q,  true)         -> evaluate(Q, Args, User, LDAP);
+                        (_Q, {error, _} = E) -> E;
+                        % Treat any other non-true result as false
+                        (_Q, _Result)      -> false
                     end, true, Queries),
     ?L1("'and' result: ~ts", [R]),
     R;
 
 evaluate0({'or', Queries}, Args, User, LDAP) when is_list(Queries) ->
-    R = lists:foldl(fun (_Q, true)    -> true;
-                        % Treat any non-true result as false
-                        (Q,  _Result) -> evaluate(Q, Args, User, LDAP)
+    R = lists:foldl(fun (_Q, true)          -> true;
+                        (Q,  {error, _} = E) -> case evaluate(Q, Args, User, LDAP) of
+                                                    true -> true;
+                                                    _    -> E
+                                                end;
+                        (Q,  _Result)       -> evaluate(Q, Args, User, LDAP)
                     end, false, Queries),
     ?L1("'or' result: ~ts", [R]),
     R;
@@ -407,6 +419,14 @@ evaluate_re({string, Pattern}, Args, _User, _LDAP) ->
     R = rabbit_auth_backend_ldap_util:fill_re(Pattern, Args),
     ?L1("evaluated regular expression for \"~ts\"", [R]),
     R;
+evaluate_re({for, [{Type, Value, SubQuery}|Rest]}, Args, User, LDAP) ->
+    case pget(Type, Args) of
+        undefined -> {error, {args_do_not_contain, Type, Args}};
+        Value     -> evaluate_re(SubQuery, Args, User, LDAP);
+        _         -> evaluate_re({for, Rest}, Args, User, LDAP)
+    end;
+evaluate_re({for, []}, _Args, _User, _LDAP) ->
+    {error, {for_query_incomplete}};
 evaluate_re(Query, Args, User, LDAP) ->
     evaluate(Query, Args, User, LDAP).
 
@@ -419,7 +439,7 @@ search_groups(LDAP, Desc, GroupsBase, Scope, DN) ->
                        {scope, Scope}]) of
         {error, _} = E ->
             ?L("error searching for parent groups for \"~ts\": ~tp", [DN, E]),
-            [];
+            E;
         {ok, {referral, Referrals}} ->
             {error, {referrals_not_supported, Referrals}};
         {ok, {eldap_search_result, [], _Referrals, _Controls}}->
@@ -438,26 +458,41 @@ search_nested_group(LDAP, Desc, GroupsBase, Scope, CurrentDN, TargetDN, Path) ->
                [CurrentDN, TargetDN]),
             false;
         false ->
-            GroupDNs = search_groups(LDAP, Desc, GroupsBase, Scope, CurrentDN),
-            Pred1 = fun(S) ->
-                        string:equal(TargetDN, S, true)
-                    end,
-            case lists:any(Pred1, GroupDNs) of
-                true  ->
-                    true;
-                false ->
-                    NextPath = [CurrentDN | Path],
-                    lists:any(fun(DN) ->
-                        search_nested_group(LDAP, Desc, GroupsBase, Scope,
-                                            DN, TargetDN, NextPath)
-                    end,
-                    GroupDNs)
+            case search_groups(LDAP, Desc, GroupsBase, Scope, CurrentDN) of
+                {error, _} = E ->
+                    E;
+                GroupDNs ->
+                    Pred1 = fun(S) ->
+                                string:equal(TargetDN, S, true)
+                            end,
+                    case lists:any(Pred1, GroupDNs) of
+                        true  ->
+                            true;
+                        false ->
+                            NextPath = [CurrentDN | Path],
+                            any_or_error(fun(DN) ->
+                                search_nested_group(LDAP, Desc, GroupsBase, Scope,
+                                                    DN, TargetDN, NextPath)
+                            end,
+                            GroupDNs)
+                    end
             end
     end.
 
-safe_eval(_F, {error, _}, _)          -> false;
-safe_eval(_F, _,          {error, _}) -> false;
-safe_eval(F,  V1,         V2)         -> F(V1, V2).
+any_or_error(Fun, List) ->
+    lists:foldl(fun (_X, true) -> true;
+                    (X,  Acc)  -> case Fun(X) of
+                                      true           -> true;
+                                      false          -> Acc;
+                                      {error, _} = E -> E
+                                  end
+                end, false, List).
+
+safe_eval(_F, {error, E} = Error, _) when E =/= not_found -> Error;
+safe_eval(_F, _, {error, E} = Error) when E =/= not_found -> Error;
+safe_eval(_F, {error, _}, _)                              -> false;
+safe_eval(_F, _,          {error, _})                     -> false;
+safe_eval(F,  V1,         V2)                             -> F(V1, V2).
 
 do_match(S1, S2) ->
     R = rabbit_re:matches(S1, S2),
@@ -523,7 +558,8 @@ attribute(DN, AttributeName, LDAP) ->
     case search(LDAP,
                       [{base, DN},
                        {filter, eldap:present("objectClass")},
-                       {attributes, [AttributeName]}]) of
+                       {attributes, [AttributeName]},
+                       {scope, eldap:baseObject()}]) of
         {ok, {referral, Referrals}} ->
             {error, {referrals_not_supported, Referrals}};
         {ok, {eldap_search_result, E = [#eldap_entry{}|_], _Referrals, _Controls}} ->
@@ -895,11 +931,15 @@ login_fun(User, UserDN, Password, AuthProps) ->
 do_login(Username, PrebindUserDN, Password, LDAP) ->
     do_login(Username, PrebindUserDN, Password, <<>>, LDAP).
 
+do_login(Username, unknown, Password, VHost, LDAP) ->
+    case username_to_dn(Username, LDAP, dn_lookup_when()) of
+        UserDN when is_list(UserDN) -> do_login1(Username, UserDN, Password, VHost, LDAP);
+        Refused                     -> Refused
+    end;
 do_login(Username, PrebindUserDN, Password, VHost, LDAP) ->
-    UserDN = case PrebindUserDN of
-                 unknown -> username_to_dn(Username, LDAP, dn_lookup_when());
-                 _       -> PrebindUserDN
-             end,
+    do_login1(Username, PrebindUserDN, Password, VHost, LDAP).
+
+do_login1(Username, UserDN, Password, VHost, LDAP) ->
     User = #auth_user{username     = Username,
                       impl         = fun() -> #impl{user_dn  = UserDN,
                                                     password = Password}
@@ -946,12 +986,13 @@ dn_lookup_when() ->
 
 username_to_dn_prebind(Username) ->
     with_ldap({ok, env(dn_lookup_bind)},
-              fun (LDAP) -> dn_lookup(Username, LDAP) end).
+              fun (LDAP) -> dn_lookup(Username, LDAP, prebind) end).
 
-username_to_dn(Username, LDAP,  postbind) -> dn_lookup(Username, LDAP);
+username_to_dn(Username, LDAP,  postbind) -> dn_lookup(Username, LDAP, postbind);
+username_to_dn(Username, _LDAP, prebind)  -> username_to_dn_prebind(Username);
 username_to_dn(Username, _LDAP, _When)    -> escaped_user_dn(Username).
 
-dn_lookup(Username, LDAP) ->
+dn_lookup(Username, LDAP, When) ->
     Filled = fill_user_dn_pattern(Username),
     DnLookupBase = get_expected_env_str(dn_lookup_base, none),
     DnLookupAttribute = get_expected_env_str(dn_lookup_attribute, none),
@@ -968,11 +1009,28 @@ dn_lookup(Username, LDAP) ->
             ?LOG_WARNING("Searching for DN for ~ts, got back ~tp",
                          [Filled, Entries],
                          #{domain => ?RMQLOG_DOMAIN_LDAP}),
-            %% Used as a bind DN, so RFC 4514-escape substituted values.
-            escaped_user_dn(Username);
+            case {Entries, When =:= prebind orelse env(user_bind_pattern) =:= none} of
+                {[], true} -> existing_user_dn(Username, LDAP);
+                _          -> dn_lookup_refused(Username)
+            end;
         {error, _} = E ->
             exit(E)
     end.
+
+existing_user_dn(Username, LDAP) ->
+    case search(LDAP,
+                [{base, escaped_user_dn(Username)},
+                 {filter, eldap:present("objectClass")},
+                 {attributes, ["objectClass"]},
+                 {scope, eldap:baseObject()}]) of
+        {ok, {eldap_search_result, [#eldap_entry{object_name = DN}], _Referrals, _Controls}} ->
+            DN;
+        _ ->
+            dn_lookup_refused(Username)
+    end.
+
+dn_lookup_refused(Username) ->
+    {refused, "LDAP DN lookup for '~ts' did not find a matching entry", [Username]}.
 
 invalid_credentials_refused(UserDN) ->
     {refused, "LDAP bind failed with invalid credentials for DN '~ts'", [UserDN]}.
