@@ -611,7 +611,8 @@ events(Config) ->
     %% Drain any residual events left over from a previous test case.
     _ = get_events(Server),
     ClientId = atom_to_binary(?FUNCTION_NAME),
-    C = connect(ClientId, Config),
+    Keepalive = 60,
+    C = connect(ClientId, Config, [{keepalive, Keepalive}]),
 
     [E0, E1] = await_events(Server, 2),
     assert_event_type(user_authentication_success, E0),
@@ -633,6 +634,7 @@ events(Config) ->
                                {node, Server},
                                {vhost, <<"/">>},
                                {user, <<"guest">>},
+                               {timeout, Keepalive},
                                {client_properties, [{client_id, longstr, ClientId}]},
                                {pid, ConnectionPid}],
     assert_event_prop(ExpectedConnectionProps, E1),
