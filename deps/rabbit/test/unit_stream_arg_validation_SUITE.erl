@@ -137,8 +137,8 @@ max_age_arg_length(_Config) ->
     Stored = [{Key, longstr, OverLimit}],
     OverLimitQ = stream_with_args(Stored),
     ?assertEqual(ok, rabbit_amqqueue:assert_equivalence(OverLimitQ, true, false, Stored, none)),
-    #{retention := [{max_age, MaxAge}]} = rabbit_stream_queue:update_stream_conf(OverLimitQ, #{}),
-    ?assertEqual(binary_to_integer(binary:part(OverLimit, 0, 255)) * 86_400_000, MaxAge).
+    ?assertMatch(#{retention := []}, rabbit_stream_queue:update_stream_conf(OverLimitQ, #{})),
+    ?assertMatch({error, _, _}, rabbit_policies:validate_policy([{<<"max-age">>, OverLimit}])).
 
 stream_with_args(Args) ->
     amqqueue:new(rabbit_misc:r(<<"/">>, queue, <<"stream">>), none, true, false,

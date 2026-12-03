@@ -421,7 +421,7 @@ parse_offset_arg({_, <<"next">>}) ->
 parse_offset_arg({timestamp, V}) ->
     {ok, {timestamp, V * 1000}};
 parse_offset_arg({longstr, V}) ->
-    case rabbit_amqqueue:parse_max_age_arg(V) of
+    case rabbit_amqqueue:check_max_age(V) of
         {error, _} = Err ->
             Err;
         Ms ->
@@ -1286,7 +1286,10 @@ queue_event(QRef, Evt) ->
 max_age(undefined) ->
     undefined;
 max_age(Bin) when is_binary(Bin) ->
-    rabbit_amqqueue:check_max_age(Bin);
+    case rabbit_amqqueue:check_max_age(Bin) of
+        {error, _} -> undefined;
+        Ms -> Ms
+    end;
 max_age(Age) ->
     Age.
 

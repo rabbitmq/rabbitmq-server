@@ -61,7 +61,7 @@
 -export([is_policy_applicable/2, declare_args/0, consume_args/0]).
 -export([is_server_named_allowed/1]).
 
--export([check_max_age/1, parse_max_age_arg/1]).
+-export([check_max_age/1]).
 -export([get_queue_type/1, get_queue_type/2, get_resource_vhost_name/1, get_resource_name/1]).
 
 -export([deactivate_limit_all/2]).
@@ -883,7 +883,7 @@ assert_args_equivalence(Q, NewArgs0) ->
 normalize_max_age(Args) ->
     case rabbit_misc:table_lookup(Args, <<"x-max-age">>) of
         {longstr, Val} ->
-            case parse_max_age_arg(Val) of
+            case check_max_age(Val) of
                 {error, _} -> Args;
                 Ms when is_integer(Ms) ->
                     rabbit_misc:set_table_value(Args, <<"x-max-age">>, longstr, integer_to_binary(Ms))
@@ -1077,7 +1077,7 @@ check_initial_cluster_size_arg(Val, Args) ->
     end.
 
 check_max_age_arg({longstr, Val}, _Args) ->
-    case parse_max_age_arg(Val) of
+    case check_max_age(Val) of
         {error, _} = E ->
             E;
         _ ->
@@ -1086,13 +1086,10 @@ check_max_age_arg({longstr, Val}, _Args) ->
 check_max_age_arg({Type,    _}, _Args) ->
     {error, {unacceptable_type, Type}}.
 
-parse_max_age_arg(<<"0", Rest/binary>>) ->
-    parse_max_age_arg(Rest);
-parse_max_age_arg(Val) when byte_size(Val) =< ?MAX_AGE_ARG_BYTES ->
-    check_max_age(Val);
-parse_max_age_arg(_) ->
-    {error, invalid_max_age}.
-
+check_max_age(<<"0", Rest/binary>>) ->
+    check_max_age(Rest);
+check_max_age(MaxAge) when byte_size(MaxAge) > ?MAX_AGE_ARG_BYTES ->
+    {error, invalid_max_age};
 check_max_age(MaxAge) ->
     case re:run(MaxAge, "(^[0-9]+)(.*)", [{capture, all_but_first, list}]) of
         {match, [Value, Unit]} ->
