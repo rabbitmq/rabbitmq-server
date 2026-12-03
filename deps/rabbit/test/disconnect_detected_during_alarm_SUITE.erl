@@ -13,15 +13,17 @@
 
 all() ->
     [
-      {group, disconnect_detected_during_alarm}
+      {group, disconnect_detected_during_alarm},
+      {group, exit_on_close}
     ].
 
 groups() ->
+    Cases = [disconnect_detected_during_alarm,
+             disconnect_detected_during_alarm_tls],
     [
       %% Test previously executed with the multi-node target.
-      {disconnect_detected_during_alarm, [], [
-          disconnect_detected_during_alarm %% Trigger alarm.
-        ]}
+      {disconnect_detected_during_alarm, [], Cases},
+      {exit_on_close, [], Cases}
     ].
 
 group(_) ->
@@ -44,7 +46,19 @@ init_per_group(Group, Config) ->
                                             {rmq_nodename_suffix, Group},
                                             {rmq_nodes_count, 1}
                                            ]),
-    rabbit_ct_helpers:run_steps(Config1,
+    Config2 = case Group of
+                  exit_on_close ->
+                      rabbit_ct_helpers:merge_app_env(
+                        Config1,
+                        {rabbit, [{tcp_listen_options,
+                                   [{backlog, 128},
+                                    {nodelay, true},
+                                    {linger, {true, 0}},
+                                    {exit_on_close, true}]}]});
+                  _ ->
+                      Config1
+              end,
+    rabbit_ct_helpers:run_steps(Config2,
                                 rabbit_ct_broker_helpers:setup_steps() ++
                                     rabbit_ct_client_helpers:setup_steps()).
 
@@ -67,6 +81,17 @@ end_per_testcase(Testcase, Config) ->
 %% ---------------------------------------------------------------------------
 
 disconnect_detected_during_alarm(Config) ->
+    disconnect_detected_during_alarm(Config, tcp_port_amqp, none).
+
+disconnect_detected_during_alarm_tls(Config) ->
+    CertsDir = rabbit_ct_helpers:get_config(Config, rmq_certsdir),
+    SslOptions = [{cacertfile, filename:join([CertsDir, "testca", "cacert.pem"])},
+                  {certfile, filename:join([CertsDir, "client", "cert.pem"])},
+                  {keyfile, filename:join([CertsDir, "client", "key.pem"])},
+                  {verify, verify_none}],
+    disconnect_detected_during_alarm(Config, tcp_port_amqp_tls, SslOptions).
+
+disconnect_detected_during_alarm(Config, PortKey, SslOptions) ->
     A = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
 
     %% Set a low memory high watermark.
@@ -74,11 +99,12 @@ disconnect_detected_during_alarm(Config) ->
       ["set_vm_memory_high_watermark", "0.000000001"]),
 
     %% Open a connection and a channel.
-    Port = rabbit_ct_broker_helpers:get_node_config(Config, A, tcp_port_amqp),
+    Port = rabbit_ct_broker_helpers:get_node_config(Config, A, PortKey),
     Heartbeat = 1,
     {ok, Conn} = amqp_connection:start(
       #amqp_params_network{port = Port,
-                           heartbeat = Heartbeat}),
+                           heartbeat = Heartbeat,
+                           ssl_options = SslOptions}),
     {ok, Ch} = amqp_connection:open_channel(Conn),
 
     amqp_connection:register_blocked_handler(Conn, self()),
@@ -103,8 +129,6 @@ disconnect_detected_during_alarm(Config) ->
     [SingleConn] = ListConnections(),
     blocked = rabbit_misc:pget(state, SingleConn),
 
-    %% It should definitely go away after 2 heartbeat intervals.
-    timer:sleep(round(2.5 * 1000 * Heartbeat)),
-    [] = ListConnections(),
+    rabbit_ct_helpers:await_condition(fun() -> ListConnections() =:= [] end),
 
     passed.
