@@ -1640,6 +1640,16 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                                false ->
                                    parse_filter(DesiredFilter, QType)
                            end,
+                           ConsumerArgs = ConsumerArgs0 ++ ConsumerArgs1,
+                           case rabbit_misc:check_table_size(ConsumerArgs) of
+                               ok ->
+                                   ok;
+                               {error, {Size, Limit}} ->
+                                   link_error(
+                                     ?V_1_0_AMQP_ERROR_PRECONDITION_FAILED,
+                                     "consumer arguments size of ~ts (~b bytes) exceeds the limit (~b bytes)",
+                                     [rabbit_misc:rs(QName), Size, Limit])
+                           end,
                            ExclConsume = IsJmsTopic andalso not lists:member(
                                                                   <<"shared">>,
                                                                   amqp10_util:capabilities_to_list(
@@ -1651,7 +1661,7 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                                      mode => {credited, ?INITIAL_DELIVERY_COUNT},
                                      consumer_tag => handle_to_ctag(HandleInt),
                                      exclusive_consume => ExclConsume,
-                                     args => ConsumerArgs0 ++ ConsumerArgs1,
+                                     args => ConsumerArgs,
                                      filter => ConsumerFilter,
                                      ok_msg => undefined,
                                      acting_user => Username},
