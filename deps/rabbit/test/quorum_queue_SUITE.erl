@@ -72,13 +72,8 @@ groups() ->
                                             delete_member_not_a_member,
                                             delete_member_member_already_deleted,
                                             long_name_member_management,
-<<<<<<< HEAD
-                                            node_removal_is_quorum_critical]
-=======
-                                            shrink_once_stable_after_grow,
                                             node_removal_is_quorum_critical,
                                             declare_elects_leader_without_election_timeout]
->>>>>>> 17eebde (Quorum queues: pick a leader that can be elected in mixed-version clusters)
                        ++ memory_tests()},
                       {cluster_size_3, [], [
                                             cleanup_data_dir,

@@ -362,28 +362,10 @@ start_cluster(Q) ->
                  {error, {too_long, N}} ->
                      rabbit_data_coercion:to_atom(ra:new_uid(N))
              end,
-<<<<<<< HEAD
-=======
-    {NewQ1, LeaderNode, MinVersion} = new_incarnation(Q, RaName),
-    case rabbit_amqqueue:internal_declare(NewQ1, false) of
-        {created, NewQ} ->
-            start_members(NewQ, Q, LeaderNode, MinVersion);
-        {existing, ExistingQ} when ?amqqueue_state_is(ExistingQ, deleting) ->
-            declare_deleting(ExistingQ, Q);
-        {existing, _} = Ex ->
-            Ex;
-        {error, timeout} ->
-            metadata_store_timeout_error(QName)
-    end.
-
-new_incarnation(Q, RaName) ->
-    QName = amqqueue:get_name(Q),
-    QuorumSize = get_default_quorum_initial_group_size(amqqueue:get_arguments(Q)),
     Placement = rabbit_queue_location:select_placement(Q, QuorumSize),
     Members = rabbit_queue_location:members(Placement),
     MacVersions = machine_versions(Members),
     MinVersion = min_version(MacVersions),
->>>>>>> 17eebde (Quorum queues: pick a leader that can be elected in mixed-version clusters)
     {LeaderNode, FollowerNodes} =
         rabbit_queue_location:select_leader(electable_members(Members, MacVersions),
                                             Placement),
