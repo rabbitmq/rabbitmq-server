@@ -29,7 +29,9 @@
 -export([credit/6, settle/5, dequeue/6, consume/3, cancel/3]).
 -export([purge/1]).
 -export([retry_delayed/2]).
--export([assign_deferred/4]).
+-export([assign_deferred/4,
+         discharge_txn/4,
+         prepare_txn/3]).
 -export([supports_stateful_delivery/0,
          deliver/3]).
 -export([dead_letter_publish/5]).
@@ -37,6 +39,8 @@
 -export([update_consumer_handler/8, update_consumer/9]).
 -export([cancel_consumer_handler/2, cancel_consumer/3]).
 -export([become_leader/2, handle_tick/3, spawn_deleter/1]).
+-export([txn_pending/2,
+         txn_info/2]).
 -export([rpc_delete_metrics/1,
          key_metrics_rpc/1]).
 -export([format/2]).
@@ -938,7 +942,8 @@ capabilities() ->
       can_redeliver => true,
       is_replicable => true,
       distribution_modes => [move],
-      amqp_link_capabilities => [<<"rabbitmq:deferral-tokens">>]
+      amqp_link_capabilities => [<<"rabbitmq:deferral-tokens">>],
+      transactions => true
      }.
 
 rpc_delete_metrics(QName) ->
@@ -960,6 +965,17 @@ spawn_deleter(QName) ->
                           delete(Q, false, false, <<"expired">>)
                   end
           end).
+
+%% Whether the queue still holds pending work of the transaction.
+-spec txn_pending(amqqueue:amqqueue(), rabbit_txn_log:txn_id()) ->
+    boolean() | {error, term()}.
+txn_pending(Q, TxnId) when ?is_amqqueue(Q) ->
+    rabbit_fifo_client:txn_pending(amqqueue:get_pid(Q), TxnId, ?RA_MEMBERS_TIMEOUT).
+
+-spec txn_info(amqqueue:amqqueue(), rabbit_txn_log:txn_id()) ->
+    {ok, map()} | {error, term()}.
+txn_info(Q, TxnId) when ?is_amqqueue(Q) ->
+    rabbit_fifo_client:txn_info(amqqueue:get_pid(Q), TxnId, ?RA_MEMBERS_TIMEOUT).
 
 spawn_notify_decorators(QName, startup = Fun, Args) ->
     spawn(fun() ->
@@ -1029,6 +1045,12 @@ handle_tick(QName,
                                 (last_delayed_at, V, Acc)
                                   when is_integer(V) ->
                                      [{last_delayed_at, V} | Acc];
+                                (num_pending_txns, V, Acc) ->
+                                     [{num_pending_txns, V} | Acc];
+                                (num_pending_txn_posts, V, Acc) ->
+                                     [{num_pending_txn_posts, V} | Acc];
+                                (num_pending_txn_retirements, V, Acc) ->
+                                     [{num_pending_txn_retirements, V} | Acc];
                                 (_, _, Acc) ->
                                      Acc
                              end, info(Q, Keys), Overview),
@@ -1764,6 +1786,9 @@ delete_immediately(Queue) ->
     rabbit_core_metrics:queue_deleted(amqqueue:get_name(Queue)),
     ok.
 
+settle(QName, {txn, TxnId, Correlation, Op}, CTag, MsgIds, QState) ->
+    rabbit_fifo_client:settle_txn(QName, quorum_ctag(CTag), TxnId, Correlation,
+                                  Op, MsgIds, QState);
 settle(_QName, complete, CTag, MsgIds, QState) ->
     rabbit_fifo_client:settle(quorum_ctag(CTag), MsgIds, QState);
 settle(_QName, requeue, CTag, MsgIds, QState) ->
@@ -1904,6 +1929,20 @@ deliver0(QName, Correlation, Msg, QState0) ->
     rabbit_fifo_client:enqueue(QName, Correlation,
                                Msg, QState0).
 
+deliver(QSs, Msg0, #{txn_id := TxnId} = Options) ->
+    Correlation = maps:get(correlation, Options),
+    Msg = mc:prepare(store, annotate_delivery_time(Msg0)),
+    lists:foldl(
+      fun({Q, S0}, {Qs, Actions}) when S0 =/= stateless ->
+              QName = amqqueue:get_name(Q),
+              case rabbit_fifo_client:enqueue_txn(QName, Correlation, Msg, TxnId, S0) of
+                  {reject_publish, S} ->
+                      {[{Q, S} | Qs],
+                       [{rejected, QName, maxlen, [Correlation]} | Actions]};
+                  {ok, S, As} ->
+                      {[{Q, S} | Qs], As ++ Actions}
+              end
+      end, {[], []}, QSs);
 deliver(QSs, Msg0, Options) ->
     Correlation = maps:get(correlation, Options, undefined),
     Msg1 = annotate_delivery_time(Msg0),
@@ -1982,6 +2021,18 @@ purge(Q) when ?is_amqqueue(Q) ->
 retry_delayed(Q, Mode) when ?is_amqqueue(Q) ->
     Server = amqqueue:get_pid(Q),
     rabbit_fifo_client:retry_delayed(Server, Mode).
+
+-spec discharge_txn(rabbit_amqqueue:name(), rabbit_txn_log:txn_id(),
+                    rabbit_queue_type:txn_outcome(), rabbit_fifo_client:state()) ->
+    {rabbit_fifo_client:state(), rabbit_queue_type:actions()}.
+discharge_txn(QName, TxnId, Outcome, QState) ->
+    rabbit_fifo_client:discharge_txn(QName, TxnId, Outcome, QState).
+
+-spec prepare_txn(rabbit_amqqueue:name(), rabbit_txn_log:txn_id(),
+                  rabbit_fifo_client:state()) ->
+    {rabbit_fifo_client:state(), rabbit_queue_type:actions()}.
+prepare_txn(QName, TxnId, QState) ->
+    rabbit_fifo_client:prepare_txn(QName, TxnId, QState).
 
 -spec assign_deferred(rabbit_amqqueue:name(), rabbit_types:ctag(), [binary()],
                       rabbit_fifo_client:state()) ->

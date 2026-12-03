@@ -22,6 +22,12 @@
          cancel_checkout/3,
          enqueue/3,
          enqueue/4,
+         enqueue_txn/5,
+         settle_txn/7,
+         discharge_txn/4,
+         prepare_txn/3,
+         txn_pending/3,
+         txn_info/3,
          dequeue/5,
          settle/3,
          return/3,
@@ -42,14 +48,18 @@
          local_query/2,
          local_query/3,
          versioned_query/3,
+         query_machine_version/2,
          cluster_name/1
          ]).
 
 -define(SOFT_LIMIT, 32).
 -define(COMMAND_TIMEOUT, 30000).
+-define(COMMAND_RETRY_INTERVAL, 250).
 -define(UNLIMITED_PREFETCH_COUNT, 2000). %% something large for ra
 %% controls the timer for closing cached segments
 -define(CACHE_SEG_TIMEOUT, 5000).
+%% The machine version that applies transactional commands.
+-define(TXN_MACHINE_VERSION, 10).
 
 -type seq() :: non_neg_integer().
 -type milliseconds() :: non_neg_integer().
@@ -78,6 +88,18 @@
                 pending = #{} :: #{seq() =>
                                    {term(), rabbit_fifo:command()}},
                 consumers = #{} :: #{rabbit_types:ctag() => #consumer{}},
+                %% While a transaction is open, all enqueues and transactional
+                %% commands use normal priority, so that the queue applies them
+                %% in the order they were sent. Before switching, we hold back
+                %% commands until no low priority enqueue is pending.
+                txn = none :: none |
+                              {draining, rabbit_txn_log:txn_id(),
+                               Held :: queue:queue({term(), rabbit_fifo:command()})} |
+                              {active, rabbit_txn_log:txn_id()},
+                %% Whether the queue applies transactional commands, see
+                %% txn_supported/1.
+                txn_supported = false :: boolean(),
+                txn_retry :: undefined | reference(),
                 cached_segments :: undefined |
                                   {undefined | reference(),
                                    LastSeenMs :: milliseconds(),
@@ -124,21 +146,248 @@ init(Servers, SoftLimit) ->
     {ok, state(), rabbit_queue_type:actions()} | {reject_publish, state()}.
 enqueue(QName, Correlation, Msg,
         #state{queue_status = undefined,
-               next_enqueue_seq = 1,
-               cfg = #cfg{servers = Servers,
-                          timeout = Timeout}} = State0) ->
-    %% the first publish, register and enqueuer for this process.
-    %% TODO: we _only_ need to pre-register an enqueuer to discover if the
-    %% queue overflow is `reject_publish` and the queue can accept new messages
-    %% if the queue does not have `reject_publish` set we can skip this step
+               next_enqueue_seq = 1} = State0) ->
+    case register_enqueuer(QName, State0) of
+        {go, State} ->
+            enqueue(QName, Correlation, Msg, State);
+        {reject_publish, _} = Reject ->
+            Reject
+    end;
+enqueue(_QName, _Correlation, _Msg,
+        #state{queue_status = reject_publish,
+               cfg = #cfg{}} = State) ->
+    {reject_publish, State};
+enqueue(_QName, Correlation, Msg,
+        #state{slow = WasSlow,
+               pending = Pending,
+               queue_status = go,
+               next_seq = Seq,
+               next_enqueue_seq = EnqueueSeq,
+               txn = Txn,
+               cfg = #cfg{soft_limit = SftLmt}} = State0) ->
+    ServerId = pick_server(State0),
+    % by default there is no correlation id
+    Cmd = rabbit_fifo:make_enqueue(self(), EnqueueSeq, Msg),
+    State = case Txn of
+                none ->
+                    ok = ra:pipeline_command(ServerId, Cmd, Seq, low),
+                    IsSlow = map_size(Pending) >= SftLmt,
+                    State0#state{pending = Pending#{Seq => {Correlation, Cmd}},
+                                 next_seq = Seq + 1,
+                                 next_enqueue_seq = EnqueueSeq + 1,
+                                 slow = IsSlow};
+                _ ->
+                    %% The enqueue shares the sequence with the
+                    %% transactional enqueues.
+                    txn_send(Correlation, Cmd,
+                             State0#state{next_enqueue_seq = EnqueueSeq + 1})
+            end,
+    if State#state.slow andalso not WasSlow ->
+           {ok, State, [{block, cluster_name(State)}]};
+       true ->
+           {ok, State, []}
+    end.
+
+%% @doc Enqueues a message as work of a transaction.
+%% The message becomes available once the transaction is committed.
+-spec enqueue_txn(rabbit_amqqueue:name(), Correlation :: term(),
+                  Msg :: term(), rabbit_txn_log:txn_id(), state()) ->
+    {ok, state(), rabbit_queue_type:actions()} | {reject_publish, state()}.
+enqueue_txn(QName, Correlation, Msg, TxnId,
+            #state{txn_supported = false} = State0) ->
+    %% The check happens before the enqueue gets a sequence number.
+    case txn_supported(State0) of
+        {true, State} ->
+            enqueue_txn(QName, Correlation, Msg, TxnId, State);
+        {Reason, State} ->
+            {ok, State, [{rejected, QName, Reason, [Correlation]}]}
+    end;
+enqueue_txn(QName, Correlation, Msg, TxnId,
+            #state{queue_status = undefined,
+                   next_enqueue_seq = 1} = State0) ->
+    case register_enqueuer(QName, State0) of
+        {go, State} ->
+            enqueue_txn(QName, Correlation, Msg, TxnId, State);
+        {reject_publish, _} = Reject ->
+            Reject
+    end;
+enqueue_txn(_QName, _Correlation, _Msg, _TxnId,
+            #state{queue_status = reject_publish} = State) ->
+    {reject_publish, State};
+enqueue_txn(_QName, Correlation, Msg, TxnId,
+            #state{slow = WasSlow,
+                   queue_status = go,
+                   next_enqueue_seq = EnqueueSeq} = State0) ->
+    Cmd = rabbit_fifo:make_tx(TxnId, rabbit_fifo:make_enqueue(self(), EnqueueSeq, Msg)),
+    State = txn_send(TxnId, Correlation, Cmd,
+                     State0#state{next_enqueue_seq = EnqueueSeq + 1}),
+    if State#state.slow andalso not WasSlow ->
+           {ok, State, [{block, cluster_name(State)}]};
+       true ->
+           {ok, State, []}
+    end.
+
+%% @doc Settles messages as work of a transaction. The queue applies the
+%% settlement when the transaction commits. We return a `txn_settled' or
+%% `txn_rejected' action with the correlation once the queue has recorded
+%% the settlement.
+-spec settle_txn(rabbit_amqqueue:name(), rabbit_types:ctag(), rabbit_txn_log:txn_id(),
+                 Correlation :: term(),
+                 rabbit_queue_type:txn_settle_op(),
+                 [rabbit_fifo:msg_id()], state()) ->
+    {state(), rabbit_queue_type:actions()}.
+settle_txn(QName, ConsumerTag, TxnId, Correlation, Op, MsgIds,
+           #state{txn_supported = false} = State0) ->
+    case txn_supported(State0) of
+        {true, State} ->
+            settle_txn(QName, ConsumerTag, TxnId, Correlation, Op, MsgIds, State);
+        {Reason, State} ->
+            {State, [{txn_rejected, QName, Reason, [Correlation]}]}
+    end;
+settle_txn(_QName, ConsumerTag, TxnId, Correlation, Op, [_|_] = MsgIds, State) ->
+    ConsumerKey = consumer_key(ConsumerTag, State),
+    Settlement = case Op of
+                     complete ->
+                         rabbit_fifo:make_settle(ConsumerKey, MsgIds);
+                     requeue ->
+                         rabbit_fifo:make_return(ConsumerKey, MsgIds);
+                     discard ->
+                         rabbit_fifo:make_discard(ConsumerKey, MsgIds);
+                     {modify, DelFailed, Undel, Anns} ->
+                         rabbit_fifo:make_modify(ConsumerKey, MsgIds,
+                                                 DelFailed, Undel, Anns)
+                 end,
+    Cmd = rabbit_fifo:make_tx(TxnId, Settlement),
+    {txn_send(TxnId, Correlation, Cmd, State), []}.
+
+%% @doc Tells the queue the outcome of a transaction. The queue applies the
+%% commit or drops the pending work, and we return a `txn_discharged' action
+%% once it has done so.
+-spec discharge_txn(rabbit_amqqueue:name(), rabbit_txn_log:txn_id(),
+                    rabbit_queue_type:txn_outcome(), state()) ->
+    {state(), rabbit_queue_type:actions()}.
+discharge_txn(QName, TxnId, Outcome, State) ->
+    Cmd = rabbit_fifo:make_tx_discharge(TxnId, Outcome),
+    {schedule_txn_retry(QName, txn_send(TxnId, undefined, Cmd, State)), []}.
+
+schedule_txn_retry(QName, #state{txn_retry = undefined} = State) ->
+    Ref = make_ref(),
+    erlang:send_after(?COMMAND_RETRY_INTERVAL, self(),
+                      {'$gen_cast', {queue_event, QName, {pick_server(State), {retry_txn, Ref}}}}),
+    State#state{txn_retry = Ref};
+schedule_txn_retry(_QName, State) ->
+    State.
+
+has_pending_discharge(#state{pending = Pending, txn = Txn}) ->
+    Held = case Txn of
+               {draining, _, Commands} -> queue:to_list(Commands);
+               _ -> []
+           end,
+    lists:any(fun({_Corr, Cmd}) ->
+                      case rabbit_fifo:txn_command(Cmd) of
+                          {discharge, _} -> true;
+                          _ -> false
+                      end
+              end, maps:values(Pending) ++ Held).
+
+next_server(From, #state{cfg = #cfg{servers = [First | _] = Servers}}) ->
+    case lists:dropwhile(fun(Server) -> Server =/= From end, Servers) of
+        [From, Next | _] -> Next;
+        _ -> First
+    end.
+
+%% @doc Detaches the pending work of a prepared XA branch from its owner,
+%% so that the owner can start the next transaction. We return a
+%% `txn_prepared' action once the queue has done so.
+-spec prepare_txn(rabbit_amqqueue:name(), rabbit_txn_log:txn_id(), state()) ->
+    {state(), rabbit_queue_type:actions()}.
+prepare_txn(_QName, TxnId, State) ->
+    Cmd = rabbit_fifo:make_tx_prepare(TxnId),
+    {txn_send(TxnId, undefined, Cmd, State), []}.
+
+%% A queue ignores transactional commands until it runs machine version 10,
+%% which it switches to once every member supports it, for example at the
+%% end of a rolling upgrade. The machine version never decreases, so we
+%% only ask until the queue supports transactional commands.
+txn_supported(#state{cfg = #cfg{servers = Servers,
+                                timeout = Timeout}} = State) ->
+    Query = {?MODULE, query_machine_version, [], [with_context]},
+    case ra:leader_query(Servers, Query, Timeout) of
+        {ok, {_IdxTerm, Vsn}, Leader} when Vsn >= ?TXN_MACHINE_VERSION ->
+            {true, State#state{txn_supported = true,
+                               leader = Leader}};
+        {ok, {_IdxTerm, _Vsn}, _Leader} ->
+            {txn_not_supported, State};
+        {error, undef} ->
+            %% The leader runs a version of this module without the query.
+            {txn_not_supported, State};
+        _ ->
+            {down, State}
+    end.
+
+%% @doc Whether the queue holds pending work of the transaction. Ra does not
+%% catch errors in consistent queries, so we only run the query on a queue
+%% that supports transactional commands.
+%%
+%% The version comes from a leader query, which a deposed leader can answer.
+%% We therefore only answer `false' from the consistent query.
+-spec txn_pending(ra:server_id(), rabbit_txn_log:txn_id(), timeout()) ->
+    boolean() | {error, term()}.
+txn_pending(ServerId, TxnId, Timeout) ->
+    case txn_query(ServerId, query_txn_pending, TxnId, Timeout) of
+        {ok, Pending} ->
+            Pending;
+        {error, _} = Err ->
+            Err
+    end.
+
+%% @doc The work that the queue holds for the transaction, see
+%% txn_pending/3.
+-spec txn_info(ra:server_id(), rabbit_txn_log:txn_id(), timeout()) ->
+    {ok, map()} | {error, term()}.
+txn_info(ServerId, TxnId, Timeout) ->
+    txn_query(ServerId, query_txn_info, TxnId, Timeout).
+
+txn_query(ServerId, Fun, TxnId, Timeout) ->
+    Query = {?MODULE, query_machine_version, [], [with_context]},
+    case ra:leader_query(ServerId, Query, Timeout) of
+        {ok, {_IdxTerm, Vsn}, _Leader} when Vsn >= ?TXN_MACHINE_VERSION ->
+            case ra:consistent_query(ServerId, {rabbit_fifo, Fun, [TxnId]}, Timeout) of
+                {ok, Result, _} ->
+                    {ok, Result};
+                {error, _} = Err ->
+                    Err;
+                {timeout, _} ->
+                    {error, timeout}
+            end;
+        {ok, {_IdxTerm, _Vsn}, _Leader} ->
+            {error, txn_not_supported};
+        {error, undef} ->
+            {error, txn_not_supported};
+        {error, _} = Err ->
+            Err;
+        {timeout, _} ->
+            {error, timeout}
+    end.
+
+-spec query_machine_version(ra:query_ctx(), term()) -> ra_machine:version().
+query_machine_version(#{machine_version := Vsn}, _MachineState) ->
+    Vsn.
+
+%% The first publish, register an enqueuer for this process.
+%% TODO: we _only_ need to pre-register an enqueuer to discover if the
+%% queue overflow is `reject_publish` and the queue can accept new messages
+%% if the queue does not have `reject_publish` set we can skip this step
+register_enqueuer(QName, #state{cfg = #cfg{servers = Servers,
+                                           timeout = Timeout}} = State0) ->
     Reg = rabbit_fifo:make_register_enqueuer(self()),
     case ra:process_command(Servers, Reg, Timeout) of
         {ok, reject_publish, Leader} ->
             {reject_publish, State0#state{leader = Leader,
                                           queue_status = reject_publish}};
         {ok, ok, Leader} ->
-            enqueue(QName, Correlation, Msg, State0#state{leader = Leader,
-                                                          queue_status = go});
+            {go, State0#state{leader = Leader,
+                              queue_status = go}};
         {error, {no_more_servers_to_try, _Errs}} ->
             %% if we are not able to process the register command
             %% it is safe to reject the message as we never attempted
@@ -154,32 +403,6 @@ enqueue(QName, Correlation, Msg,
             ?LOG_DEBUG("~ts: QQ ~ts error when registering enqueuer ~p",
                        [?MODULE, rabbit_misc:rs(QName), Err]),
             exit(Err)
-    end;
-enqueue(_QName, _Correlation, _Msg,
-        #state{queue_status = reject_publish,
-               cfg = #cfg{}} = State) ->
-    {reject_publish, State};
-enqueue(_QName, Correlation, Msg,
-        #state{slow = WasSlow,
-               pending = Pending,
-               queue_status = go,
-               next_seq = Seq,
-               next_enqueue_seq = EnqueueSeq,
-               cfg = #cfg{soft_limit = SftLmt}} = State0) ->
-    ServerId = pick_server(State0),
-    % by default there is no correlation id
-    Cmd = rabbit_fifo:make_enqueue(self(), EnqueueSeq, Msg),
-    ok = ra:pipeline_command(ServerId, Cmd, Seq, low),
-    IsSlow = map_size(Pending) >= SftLmt,
-    State = State0#state{pending = Pending#{Seq => {Correlation, Cmd}},
-                         next_seq = Seq + 1,
-                         next_enqueue_seq = EnqueueSeq + 1,
-                         slow = IsSlow},
-
-    if IsSlow andalso not WasSlow ->
-           {ok, State, [{block, cluster_name(State)}]};
-       true ->
-           {ok, State, []}
     end.
 
 %% @doc Enqueues a message.
@@ -683,7 +906,7 @@ update_machine_state(Server, Conf) ->
 %%
 %% `{protocol_error, Type, Reason, Args}' if the event could not be handled.
 -spec handle_ra_event(rabbit_amqqueue:name(), ra:server_id(),
-                      ra_server_proc:ra_event_body(), state()) ->
+                      ra_server_proc:ra_event_body() | {retry_txn, reference()}, state()) ->
     {ok, state(), rabbit_queue_type:actions()} |
     {eol, rabbit_queue_type:actions()} |
     {protocol_error, Type :: atom(), Reason :: string(), Args :: term()}.
@@ -691,13 +914,15 @@ handle_ra_event(QName, Leader, {applied, Seqs},
                 #state{leader = OldLeader,
                        cfg = #cfg{soft_limit = SftLmt}} = State0) ->
 
-    {Corrs, ActionsRev, State1} = lists:foldl(fun seq_applied/2,
+    {Corrs, ActionsRev, State1} = lists:foldl(fun(S, Acc) ->
+                                                      seq_applied(QName, S, Acc)
+                                              end,
                                               {[], [], State0#state{leader = Leader}},
                                               Seqs),
 
     %% if the leader has changed we need to resend any pending commands remaining
     %% after the applied processing
-    State2 = if OldLeader =/= Leader ->
+    State2a = if OldLeader =/= Leader ->
                     %% double check before resending as applied notifications
                     %% can arrive from old leaders in any order
                     case ra:members(Leader) of
@@ -716,6 +941,7 @@ handle_ra_event(QName, Leader, {applied, Seqs},
                 true ->
                     State1
              end,
+    State2 = maybe_activate_txn(State2a),
 
     Actions0 = lists:reverse(ActionsRev),
     Actions = case Corrs of
@@ -776,6 +1002,21 @@ handle_ra_event(QName, Leader, {machine, leader_change},
                 Leader, maps:size(Pending)]),
     State = resend_all_pending(State0#state{leader = Leader}),
     {ok, State, []};
+handle_ra_event(QName, From, {retry_txn, Ref}, #state{txn_retry = Ref} = State0) ->
+    State = State0#state{txn_retry = undefined},
+    %% XA recovery sessions do not receive the queue's leader-change events.
+    case has_pending_discharge(State) of
+        true ->
+            Server = next_server(From, State),
+            Retried = resend_all_pending(State#state{leader = Server}),
+            {ok, schedule_txn_retry(QName, Retried), []};
+        false ->
+            {ok, State, []}
+    end;
+handle_ra_event(_QName, _From, {retry_txn, _Ref}, State) ->
+    {ok, State, []};
+handle_ra_event(_QName, _From, {rejected, {not_leader, undefined, _Seq}}, State) ->
+    {ok, State, []};
 handle_ra_event(_QName, _From, {rejected, {not_leader, Leader, _Seq}},
                 #state{leader = Leader} = State) ->
     {ok, State, []};
@@ -788,10 +1029,6 @@ handle_ra_event(QName, _From, {rejected, {not_leader, Leader, _Seq}},
                 Leader, maps:size(Pending)]),
     State = resend_all_pending(State0#state{leader = Leader}),
     {ok, State, []};
-handle_ra_event(_QName, _From,
-                {rejected, {not_leader, _UndefinedMaybe, _Seq}}, State0) ->
-    % TODO: how should these be handled? re-sent on timer or try random
-    {ok, State0, []};
 handle_ra_event(QName, Leader, close_cached_segments,
                 #state{cached_segments = CachedSegments} = State) ->
     {ok,
@@ -865,7 +1102,7 @@ try_process_command([Server | Rem], Cmd,
             try_process_command(Rem, Cmd, State)
     end.
 
-seq_applied({Seq, Response},
+seq_applied(QName, {Seq, Response},
             {Corrs, Actions0, #state{} = State0}) ->
     %% sequences aren't guaranteed to be applied in order as enqueues are
     %% low priority commands and may be overtaken by others with a normal priority.
@@ -874,21 +1111,128 @@ seq_applied({Seq, Response},
     %% command for a later resend
     {Actions, State} = maybe_add_action(Response, Actions0, State0),
     case maps:take(Seq, State#state.pending) of
-        {{undefined, _}, Pending}
+        {{Corr, Cmd}, Pending}
           when Response =/= not_enqueued ->
-            {Corrs, Actions, State#state{pending = Pending}};
-        {{Corr, _}, Pending}
-          when Response =/= not_enqueued ->
-            {[Corr | Corrs], Actions, State#state{pending = Pending}};
+            State1 = State#state{pending = Pending},
+            case rabbit_fifo:txn_command(Cmd) of
+                undefined when Corr =:= undefined ->
+                    {Corrs, Actions, State1};
+                undefined ->
+                    {[Corr | Corrs], Actions, State1};
+                {enqueue, _TxnId} when Corr =:= undefined ->
+                    {Corrs, Actions, State1};
+                {enqueue, _TxnId} ->
+                    case Response of
+                        {txn_rejected, Reason} ->
+                            {Corrs, [{rejected, QName, Reason, [Corr]} | Actions], State1};
+                        _ ->
+                            {[Corr | Corrs], Actions, State1}
+                    end;
+                {settle, _TxnId} ->
+                    case Response of
+                        {txn_rejected, Reason} ->
+                            {Corrs, [{txn_rejected, QName, Reason, [Corr]} | Actions], State1};
+                        _ ->
+                            {Corrs, [{txn_settled, QName, [Corr]} | Actions], State1}
+                    end;
+                {discharge, TxnId} ->
+                    {Corrs1, State2} = drop_txn(TxnId, Corrs, State1),
+                    {Corrs1, [{txn_discharged, QName, TxnId} | Actions], State2};
+                {prepare, TxnId} ->
+                    {Corrs1, State2} = drop_txn(TxnId, Corrs, State1),
+                    {Corrs1, [{txn_prepared, QName, TxnId} | Actions], State2}
+            end;
         _ ->
             {Corrs, Actions, State}
     end;
-seq_applied(_Seq, Acc) ->
+seq_applied(_QName, _Seq, Acc) ->
     Acc.
+
+%% Sends a command while a transaction is open, see #state.txn.
+txn_send(Corr, Cmd, #state{txn = {active, _}} = State) ->
+    send_command(pick_server(State), Corr, Cmd, normal, State);
+txn_send(Corr, Cmd, #state{txn = {draining, TxnId, Held}} = State) ->
+    State#state{txn = {draining, TxnId, queue:in({Corr, Cmd}, Held)}}.
+
+txn_send(TxnId, Corr, Cmd, #state{txn = none} = State) ->
+    maybe_activate_txn(State#state{txn = {draining, TxnId,
+                                          queue:from_list([{Corr, Cmd}])}});
+txn_send(TxnId, Corr, Cmd, #state{txn = {active, _}} = State0) ->
+    State = send_command(pick_server(State0), Corr, Cmd, normal, State0),
+    State#state{txn = {active, TxnId}};
+txn_send(TxnId, Corr, Cmd, #state{txn = {draining, _, Held}} = State) ->
+    State#state{txn = {draining, TxnId, queue:in({Corr, Cmd}, Held)}}.
+
+%% Sends the held back commands once no low priority enqueue is pending,
+%% because a normal priority command can overtake a low priority one.
+maybe_activate_txn(#state{txn = {draining, TxnId, Held},
+                          pending = Pending} = State0) ->
+    case has_pending_enqueue(maps:iterator(Pending)) of
+        true ->
+            State0;
+        false ->
+            ServerId = pick_server(State0),
+            lists:foldl(fun({Corr, Cmd}, S) ->
+                                send_command(ServerId, Corr, Cmd, normal, S)
+                        end, State0#state{txn = {active, TxnId}},
+                        queue:to_list(Held))
+    end;
+maybe_activate_txn(State) ->
+    State.
+
+has_pending_enqueue(Iter0) ->
+    case maps:next(Iter0) of
+        {_Seq, {_Corr, Cmd}, Iter} ->
+            rabbit_fifo:is_enqueue(Cmd) orelse has_pending_enqueue(Iter);
+        none ->
+            false
+    end.
+
+%% The queue has applied the discharge. Commands of the transaction that are
+%% still pending were lost, refused as `not_enqueued', or their confirmation
+%% was lost. We confirm the enqueues, because the publisher waits for it.
+%%
+%% The enqueues stay pending, because the queue expects their sequence
+%% numbers before later enqueues. Their resend creates pending work again, so
+%% an abort follows them, which is sent only with the resends.
+drop_txn(TxnId, Corrs0, #state{pending = Pending0,
+                               next_seq = Seq,
+                               txn = Txn} = State) ->
+    {Pending1, Corrs, Kept} =
+        maps:fold(fun(S, {Corr, Cmd}, {P, C, K}) ->
+                          case rabbit_fifo:txn_command(Cmd) of
+                              {enqueue, TxnId} when Corr =:= undefined ->
+                                  {P, C, true};
+                              {enqueue, TxnId} ->
+                                  {P#{S := {undefined, Cmd}}, [Corr | C], true};
+                              {settle, TxnId} ->
+                                  {maps:remove(S, P), C, K};
+                              _ ->
+                                  {P, C, K}
+                          end
+                  end, {Pending0, Corrs0, false}, Pending0),
+    {Pending, NextSeq} =
+        case Kept of
+            true ->
+                Abort = rabbit_fifo:make_tx_discharge(TxnId, abort),
+                {Pending1#{Seq => {undefined, Abort}}, Seq + 1};
+            false ->
+                {Pending1, Seq}
+        end,
+    Mode = case Txn of
+               {active, TxnId} -> none;
+               _ -> Txn
+           end,
+    {Corrs, State#state{pending = Pending,
+                        next_seq = NextSeq,
+                        txn = Mode}}.
 
 maybe_add_action(ok, Acc, State) ->
     {Acc, State};
 maybe_add_action(not_enqueued, Acc, State) ->
+    {Acc, State};
+maybe_add_action({txn_rejected, _Reason}, Acc, State) ->
+    %% This is handled in seq_applied/3.
     {Acc, State};
 maybe_add_action({multi, Actions}, Acc0, State0) ->
     lists:foldl(fun (Act, {Acc, State}) ->
@@ -899,18 +1243,25 @@ maybe_add_action(Action, Acc, State) ->
     {[Action | Acc], State}.
 
 % resends a command with a new sequence number
-resend(OldSeq, #state{pending = Pending0, leader = Leader} = State) ->
+resend(InTxn, OldSeq, #state{pending = Pending0, leader = Leader} = State) ->
     case maps:take(OldSeq, Pending0) of
         {{Corr, Cmd}, Pending} ->
             %% resends aren't subject to flow control here
-            resend_command(Leader, Corr, Cmd, State#state{pending = Pending});
+            resend_command(Leader, Corr, Cmd, resend_priority(Cmd, InTxn),
+                           State#state{pending = Pending});
         error ->
             State
     end.
 
-resend_all_pending(#state{pending = Pend} = State) ->
+resend_all_pending(#state{pending = Pend, txn = Txn} = State) ->
     Seqs = lists:sort(maps:keys(Pend)),
-    lists:foldl(fun resend/2, State, Seqs).
+    %% A transaction that has been discharged can have pending
+    %% commands, see `drop_txn/3'.
+    InTxn = Txn =/= none orelse
+            lists:any(fun({_Corr, Cmd}) ->
+                              rabbit_fifo:txn_command(Cmd) =/= undefined
+                      end, maps:values(Pend)),
+    lists:foldl(fun(Seq, S) -> resend(InTxn, Seq, S) end, State, Seqs).
 
 maybe_auto_ack(true, Deliver, State0) ->
     %% manual ack is enabled
@@ -1084,12 +1435,27 @@ send_command(Server, Correlation, Command, Priority,
                 next_seq = Seq + 1,
                 slow = map_size(Pending) >= SftLmt}.
 
-resend_command(ServerId, Correlation, Command,
+resend_command(ServerId, Correlation, Command, Priority,
                #state{pending = Pending,
                       next_seq = Seq} = State) ->
-    ok = ra:pipeline_command(ServerId, Command, Seq),
+    ok = ra:pipeline_command(ServerId, Command, Seq, Priority),
     State#state{pending = Pending#{Seq => {Correlation, Command}},
                 next_seq = Seq + 1}.
+
+%% Resends keep the priority the commands of an open transaction need,
+%% see #state.txn.
+resend_priority(Command, InTxn) ->
+    case rabbit_fifo:txn_command(Command) of
+        undefined when InTxn ->
+            case rabbit_fifo:is_enqueue(Command) of
+                true -> normal;
+                false -> low
+            end;
+        undefined ->
+            low;
+        _ ->
+            normal
+    end.
 
 add_command(_, _, [], Acc) ->
     Acc;

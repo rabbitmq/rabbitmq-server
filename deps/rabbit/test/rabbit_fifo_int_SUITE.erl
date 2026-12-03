@@ -32,6 +32,10 @@ all_tests() ->
      resends_after_lost_applied,
      handles_reject_notification,
      resends_lost_command,
+     resends_lost_txn_enqueue_after_abort,
+     resends_enqueues_in_order_after_abort,
+     txn_pending,
+     txn_pending_on_old_machine_version,
      two_quick_enqueues,
      detects_lost_delivery,
      dequeue,
@@ -345,6 +349,64 @@ resends_lost_command(Config) ->
     rabbit_fifo_client:dequeue(ClusterName, <<"tag">>, settled, undefined, F5),
     {ok, _, {_, _, _, _, msg3}, _F7} =
     rabbit_fifo_client:dequeue(ClusterName, <<"tag">>, settled, undefined, F6),
+    rabbit_quorum_queue:stop_server(ServerId),
+    ok.
+
+%% The enqueues of an aborted transaction that the queue has not applied are
+%% resent, so that the queue gets their sequence numbers.
+resends_lost_txn_enqueue_after_abort(Config) ->
+    ClusterName = ?config(cluster_name, Config),
+    ServerId = ?config(node_id, Config),
+    ok = start_cluster(ClusterName, [ServerId]),
+    TxnId = <<"txn">>,
+    F0 = rabbit_fifo_client:init([ServerId]),
+    {ok, F1, []} = rabbit_fifo_client:enqueue_txn(ClusterName, 1, m1, TxnId, F0),
+    F2 = await_action({settled, ClusterName, [1]}, ClusterName, F1),
+    ok = meck:new(ra, [passthrough]),
+    meck:expect(ra, pipeline_command, fun (_, _, _, _) -> ok end),
+    {ok, F3, []} = rabbit_fifo_client:enqueue_txn(ClusterName, 2, m2, TxnId, F2),
+    meck:unload(ra),
+    {ok, F4, []} = rabbit_fifo_client:enqueue_txn(ClusterName, 3, m3, TxnId, F3),
+    {F5, []} = rabbit_fifo_client:discharge_txn(ClusterName, TxnId, abort, F4),
+    F6 = await_action({txn_discharged, ClusterName, TxnId}, ClusterName, F5),
+    {ok, F7, []} = rabbit_fifo_client:enqueue(ClusterName, 4, m4, F6),
+    {ok, F8, []} = rabbit_fifo_client:handle_ra_event(ClusterName, ServerId,
+                                                      {machine, leader_change}, F7),
+    F9 = await_action({settled, ClusterName, [4]}, ClusterName, F8),
+    {ok, _, {_, _, _, _, m4}, F10} =
+        rabbit_fifo_client:dequeue(ClusterName, <<"tag">>, settled, undefined, F9),
+    {empty, _} = rabbit_fifo_client:dequeue(ClusterName, <<"tag">>, settled, undefined, F10),
+    {ok, {_, #{num_pending_txns := 0}}, _} = ra:local_query(ServerId, fun rabbit_fifo:overview/1),
+    rabbit_quorum_queue:stop_server(ServerId),
+    ok.
+
+%% The resends keep the enqueue order also for the enqueues outside of the
+%% transaction.
+resends_enqueues_in_order_after_abort(Config) ->
+    ClusterName = ?config(cluster_name, Config),
+    ServerId = ?config(node_id, Config),
+    ok = start_cluster(ClusterName, [ServerId]),
+    TxnId = <<"txn">>,
+    F0 = rabbit_fifo_client:init([ServerId]),
+    {ok, F1, []} = rabbit_fifo_client:enqueue_txn(ClusterName, 1, m1, TxnId, F0),
+    F2 = await_action({settled, ClusterName, [1]}, ClusterName, F1),
+    ok = meck:new(ra, [passthrough]),
+    meck:expect(ra, pipeline_command, fun (_, _, _, _) -> ok end),
+    {ok, F3, []} = rabbit_fifo_client:enqueue_txn(ClusterName, 2, m2, TxnId, F2),
+    meck:unload(ra),
+    {ok, F4, []} = rabbit_fifo_client:enqueue(ClusterName, 3, m3, F3),
+    {ok, F5, []} = rabbit_fifo_client:enqueue_txn(ClusterName, 4, m4, TxnId, F4),
+    {F6, []} = rabbit_fifo_client:discharge_txn(ClusterName, TxnId, abort, F5),
+    F7 = await_action({txn_discharged, ClusterName, TxnId}, ClusterName, F6),
+    {ok, F8, []} = rabbit_fifo_client:handle_ra_event(ClusterName, ServerId,
+                                                      {machine, leader_change}, F7),
+    F9 = await_action({settled, ClusterName, [3]}, ClusterName, F8),
+    {ok, F10, []} = rabbit_fifo_client:enqueue(ClusterName, 5, m5, F9),
+    F11 = await_action({settled, ClusterName, [5]}, ClusterName, F10),
+    {ok, _, {_, _, _, _, m3}, F12} =
+        rabbit_fifo_client:dequeue(ClusterName, <<"tag">>, settled, undefined, F11),
+    {ok, _, {_, _, _, _, m5}, _} =
+        rabbit_fifo_client:dequeue(ClusterName, <<"tag">>, settled, undefined, F12),
     rabbit_quorum_queue:stop_server(ServerId),
     ok.
 
@@ -881,6 +943,33 @@ local_query_resolves_pinned_machine_version(MacVer, Config) ->
     rabbit_quorum_queue:stop_server(ServerId),
     ok.
 
+txn_pending(Config) ->
+    ClusterName = ?config(cluster_name, Config),
+    ServerId = ?config(node_id, Config),
+    ok = start_cluster(ClusterName, [ServerId]),
+    TxnId = <<"txn">>,
+    ?assertEqual(false, rabbit_fifo_client:txn_pending(ServerId, TxnId, ?TIMEOUT)),
+    F0 = rabbit_fifo_client:init([ServerId]),
+    {ok, F1, []} = rabbit_fifo_client:enqueue_txn(ClusterName, 1, m1, TxnId, F0),
+    _ = await_action({settled, ClusterName, [1]}, ClusterName, F1),
+    ?assertEqual(true, rabbit_fifo_client:txn_pending(ServerId, TxnId, ?TIMEOUT)),
+    rabbit_quorum_queue:stop_server(ServerId),
+    ok.
+
+%% The query of the transaction would crash the leader of an older machine
+%% version.
+txn_pending_on_old_machine_version(Config) ->
+    ClusterName = ?config(cluster_name, Config),
+    ServerId = ?config(node_id, Config),
+    ok = start_cluster(ClusterName, [ServerId],
+                       #{name => some_name, queue_resource => ClusterName}, 9),
+    Pid = whereis(element(1, ServerId)),
+    ?assertEqual({error, txn_not_supported},
+                 rabbit_fifo_client:txn_pending(ServerId, <<"txn">>, ?TIMEOUT)),
+    ?assertEqual(Pid, whereis(element(1, ServerId))),
+    rabbit_quorum_queue:stop_server(ServerId),
+    ok.
+
 local_query_does_not_retry_on_unrelated_error(_Config) ->
     ok = meck:new(ra, [passthrough]),
     try
@@ -1000,6 +1089,18 @@ receive_deliveries(ClusterName, Num, State0, Acc) ->
     after ?TIMEOUT ->
               flush(),
               exit(await_delivery_timeout)
+    end.
+
+await_action(Action, ClusterName, State0) ->
+    receive
+        {ra_event, _, _} = Evt ->
+            {_, Actions, State} = process_ra_events([Evt], ClusterName, State0),
+            case lists:member(Action, Actions) of
+                true -> State;
+                false -> await_action(Action, ClusterName, State)
+            end
+    after 10_000 ->
+              ct:fail({missing_action, Action})
     end.
 
 %% Flusing the mailbox to later check that deliveries hasn't been received
