@@ -10,7 +10,7 @@
 -export([erase/1, init/1, reset_state/1, recover/4,
          bounds/2, tune_read/2, info/1,
          terminate/3, delete_and_terminate/1,
-         publish/7, ack/2, read/3, delete_empty_write_segment/1,
+         publish/7, ack/2, read/3, delete_empty_write_segment/2,
          sync/1, needs_sync/1]).
 
 %% Recovery. Unlike other functions in this module, these
@@ -124,7 +124,7 @@
     segments = #{} :: #{non_neg_integer() => non_neg_integer()},
 
     %% The segment last created by `publish/7`. Its file is kept with a
-    %% count of 0 until `delete_empty_write_segment/1` is called, because
+    %% count of 0 until `delete_empty_write_segment/2` is called, because
     %% deleting and recreating the same file in a loop leads to `eacces`
     %% on Windows.
     write_segment = undefined :: undefined | non_neg_integer(),
@@ -478,7 +478,18 @@ new_segment_file(Segment, SegmentEntryCount, State0) ->
                         write_segment = Segment,
                         fds = OpenFds#{Segment => Fd} }}.
 
--spec delete_empty_write_segment(State) -> {[non_neg_integer()], State} when State::state().
+%% Also returns the first seq id of the segment after the deleted one,
+%% which the queue may use to avoid recreating a file with the same name.
+-spec delete_empty_write_segment(rabbit_variable_queue:seq_id(), State) ->
+    {[non_neg_integer()], rabbit_variable_queue:seq_id(), State} when State::state().
+
+delete_empty_write_segment(NextSeqId, State0) ->
+    case delete_empty_write_segment(State0) of
+        {[Segment], State} ->
+            {[Segment], max(NextSeqId, (Segment + 1) * segment_entry_count()), State};
+        {[], State} ->
+            {[], NextSeqId, State}
+    end.
 
 delete_empty_write_segment(State = #qi{ write_segment = WriteSegment,
                                         segments = Segments,
