@@ -471,7 +471,7 @@ terminate(Reason, State) ->
                         index_state         = IndexState,
                         store_state         = StoreState,
                         msg_store_clients   = {MSCStateP, MSCStateT} } =
-        purge_pending_ack(true, State),
+        delete_empty_write_segment(purge_pending_ack(true, State)),
     PRef = case MSCStateP of
                undefined -> undefined;
                _         -> ok = maybe_client_terminate(MSCStateP),
@@ -724,7 +724,8 @@ timeout(State) ->
 
 handle_pre_hibernate(State = #vqstate{ msg_store_clients = MSCState0 }) ->
     MSCState = msg_store_pre_hibernate(MSCState0),
-    State1 = sync(State#vqstate{msg_store_clients = MSCState}),
+    State1 = delete_empty_write_segment(
+               sync(State#vqstate{msg_store_clients = MSCState})),
     case depth(State1) of
         0 ->
             Store = rabbit_classic_queue_store_v2:clear_cache(State1#vqstate.store_state),
@@ -1639,17 +1640,28 @@ maybe_write_index_to_disk(Force, MsgStatus = #msg_status {
                                    is_persistent = IsPersistent,
                                    msg_location  = MsgLocation,
                                    msg_props     = MsgProps},
-                          State = #vqstate{index_state = IndexState})
+                          State = #vqstate{index_state = IndexState,
+                                           store_state = StoreState0})
   when Force orelse IsPersistent ->
-    IndexState2 = rabbit_classic_queue_index_v2:publish(
+    {DeletedSegments, IndexState2} = rabbit_classic_queue_index_v2:publish(
                     MsgId, SeqId, MsgLocation, MsgProps, IsPersistent,
                     persist_to(MsgStatus) =:= msg_store,
                     IndexState),
+    StoreState = rabbit_classic_queue_store_v2:delete_segments(DeletedSegments, StoreState0),
     {MsgStatus#msg_status{index_on_disk = true},
-     State#vqstate{index_state = IndexState2}};
+     State#vqstate{index_state = IndexState2,
+                   store_state = StoreState}};
 
 maybe_write_index_to_disk(_Force, MsgStatus, State) ->
     {MsgStatus, State}.
+
+delete_empty_write_segment(State = #vqstate{index_state = IndexState0,
+                                            store_state = StoreState0}) ->
+    {DeletedSegments, IndexState} =
+        rabbit_classic_queue_index_v2:delete_empty_write_segment(IndexState0),
+    StoreState = rabbit_classic_queue_store_v2:delete_segments(DeletedSegments, StoreState0),
+    State#vqstate{index_state = IndexState,
+                  store_state = StoreState}.
 
 maybe_write_to_disk(ForceMsg, ForceIndex, MsgStatus, State) ->
     {MsgStatus1, State1} = maybe_write_msg_to_disk(ForceMsg, MsgStatus, State),
