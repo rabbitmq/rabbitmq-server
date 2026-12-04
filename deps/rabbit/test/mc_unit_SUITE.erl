@@ -68,6 +68,7 @@ all_tests() ->
      mc_amqpl_is_representable_nested,
      amqp_amqpl_malformed_x_opt_deaths_dropped,
      amqp_to_amqpl_data_body,
+     amqp_to_amqpl_data_body_footer_not_parsed,
      amqp_amqpl_amqp_bodies,
      amqpl_amqp_type_body_shapes,
      amqpl_amqp_type_invalid_payload,
@@ -1271,6 +1272,35 @@ amqp_to_amqpl_data_body(_Config) ->
               ?assertEqual(<<"helloworld">>,
                            iolist_to_binary(PayFrag))
       end, Cases).
+
+amqp_to_amqpl_data_body_footer_not_parsed(_Config) ->
+    Bare = serialize_sections(
+             [#'v1_0.properties'{message_id = {utf8, <<"id">>}},
+              #'v1_0.application_properties'{content = [{{utf8, <<"k">>}, {utf8, <<"v">>}}]},
+              #'v1_0.data'{content = <<"hello">>},
+              #'v1_0.data'{content = <<"world">>}]),
+    %% A map32 holding 0xff, which is not an AMQP type code.
+    Unparsable = <<16#d1, 5:32, 1:32, 16#ff>>,
+    Footers = [<<>> |
+               [<<0, Descriptor/binary, Unparsable/binary>>
+                || Descriptor <- [<<16#53, 16#78>>,
+                                  <<16#80, 16#78:64>>,
+                                  <<16#a3, 15, "amqp:footer:map">>,
+                                  <<16#b3, 15:32, "amqp:footer:map">>]]],
+    lists:foreach(
+      fun(Footer) ->
+              Fresh = mc:init(mc_amqp, <<Bare/binary, Footer/binary>>, #{}),
+              assert_amqpl_bare_message(Fresh),
+              assert_amqpl_bare_message(mc:prepare(store, Fresh))
+      end, Footers).
+
+assert_amqpl_bare_message(Msg) ->
+    #content{properties = #'P_basic'{message_id = MsgId,
+                                     headers = Headers},
+             payload_fragments_rev = PFR} = mc:protocol_state(mc:convert(mc_amqpl, Msg)),
+    ?assertEqual(<<"id">>, MsgId),
+    ?assertEqual({<<"k">>, longstr, <<"v">>}, lists:keyfind(<<"k">>, 1, Headers)),
+    ?assertEqual(<<"helloworld">>, iolist_to_binary(lists:reverse(PFR))).
 
 amqp_amqpl_amqp_bodies(_Config) ->
     Props = #'P_basic'{type = <<"amqp-1.0">>},

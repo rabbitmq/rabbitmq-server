@@ -17,7 +17,8 @@
          prepare/2
         ]).
 
--export([init_from_stream/2]).
+-export([init_from_stream/2,
+         decode_bin_until_footer/1]).
 
 -import(rabbit_misc,
         [maps_put_truthy/3]).
@@ -33,6 +34,7 @@
 -define(DESCRIPTOR_CODE_DATA, 16#75).
 -define(DESCRIPTOR_CODE_AMQP_SEQUENCE, 16#76).
 -define(DESCRIPTOR_CODE_AMQP_VALUE, 16#77).
+-define(DESCRIPTOR_CODE_FOOTER, 16#78).
 
 %% A section that was omitted by the AMQP sender.
 %% We use an empty list as it is cheaper to serialize.
@@ -382,7 +384,7 @@ msg_to_sections(#msg_body_encoded{header = H,
                                    byte_size(BareAndFooter) - BodyPos),
     BodyAndFooter = case BodyCode of
                         ?DESCRIPTOR_CODE_DATA ->
-                            amqp10_framing:decode_bin(BodyAndFooterBin);
+                            decode_bin_until_footer(BodyAndFooterBin);
                         _ ->
                             [{amqp_encoded_body_and_footer, BodyAndFooterBin}]
                     end,
@@ -390,7 +392,7 @@ msg_to_sections(#msg_body_encoded{header = H,
 msg_to_sections(#v1{message_annotations = MAC,
                     bare_and_footer = BareAndFooterBin,
                     body_code = ?DESCRIPTOR_CODE_DATA}) ->
-    BareAndFooter = amqp10_framing:decode_bin(BareAndFooterBin),
+    BareAndFooter = decode_bin_until_footer(BareAndFooterBin),
     to_sections(undefined, MAC, BareAndFooter);
 msg_to_sections(#v1{message_annotations = MAC,
                     bare_and_footer = BareAndFooter,
@@ -407,6 +409,23 @@ msg_to_sections(#v1{message_annotations = MAC,
     to_sections(undefined, MAC, Tail);
 msg_to_sections(#msg{} = Msg) ->
     msg_to_sections(convert_from_3_13_msg(Msg)).
+
+%% The footer is not size limited on publish and the target protocols drop it.
+decode_bin_until_footer(Bin) ->
+    amqp10_framing:decode_bin(binary_part(Bin, 0, footer_pos(Bin, 0))).
+
+footer_pos(<<>>, Pos) ->
+    Pos;
+footer_pos(Bin, Pos) ->
+    case amqp10_binary_parser:peek(Bin) of
+        {{ulong, ?DESCRIPTOR_CODE_FOOTER}, _} ->
+            Pos;
+        {{symbol, <<"amqp:footer:map">>}, _} ->
+            Pos;
+        {_, Size} ->
+            <<_:Size/binary, Rest/binary>> = Bin,
+            footer_pos(Rest, Pos + Size)
+    end.
 
 to_sections(H, MAC, P, APC, Tail) ->
     S0 = case APC of
