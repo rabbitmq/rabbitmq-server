@@ -2887,8 +2887,6 @@ outgoing_content(Mc, State = #ch{cfg = #conf{msg_interceptor_ctx = MsgIcptCtx}})
     Mc2 = mc:convert(mc_amqpl, Mc1),
     writer_content(mc:protocol_state(Mc2), State).
 
-%% Content can wait in the writer's mailbox, where decoded properties take
-%% several times their encoded size. Direct clients decode it anyway.
 writer_content(Content, #ch{pending_replies = untracked}) ->
     Content;
 writer_content(Content, _State) ->
