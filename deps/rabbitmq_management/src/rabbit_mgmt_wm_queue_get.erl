@@ -222,7 +222,7 @@ modify_op(Body) ->
 amqp_msg(Mc0, MsgCount, Redelivered, Enc, Trunc, IcptCtx) ->
     Mc1 = rabbit_msg_interceptor:intercept_outgoing(Mc0, IcptCtx),
     Mc = mc:convert(mc_amqp, Mc1),
-    Sections = amqp10_framing:decode_bin(
+    Sections = mc_amqp:decode_bin_until_footer(
                  iolist_to_binary(mc:protocol_state(Mc))),
     Payload = iolist_to_binary(
                 [body_bytes(S) || S <- Sections, is_body_section(S)]),
