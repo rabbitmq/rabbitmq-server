@@ -1286,7 +1286,10 @@ queue_event(QRef, Evt) ->
 max_age(undefined) ->
     undefined;
 max_age(Bin) when is_binary(Bin) ->
-    rabbit_amqqueue:check_max_age(Bin);
+    case rabbit_amqqueue:check_max_age(Bin) of
+        {error, _} -> undefined;
+        Ms -> Ms
+    end;
 max_age(Age) ->
     Age.
 
