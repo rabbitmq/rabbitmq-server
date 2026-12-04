@@ -86,6 +86,7 @@
 
 -define(INTEGER_ARG_TYPES, [byte, short, signedint, long,
                             unsignedbyte, unsignedshort, unsignedint]).
+-define(MAX_AGE_ARG_BYTES, 255).
 
 -define(IS_CLASSIC(QPid), is_pid(QPid)).
 -define(IS_QUORUM(QPid), is_tuple(QPid)).
@@ -1124,6 +1125,10 @@ check_max_age_arg({longstr, Val}, _Args) ->
 check_max_age_arg({Type,    _}, _Args) ->
     {error, {unacceptable_type, Type}}.
 
+check_max_age(<<"0", Rest/binary>>) ->
+    check_max_age(Rest);
+check_max_age(MaxAge) when byte_size(MaxAge) > ?MAX_AGE_ARG_BYTES ->
+    {error, invalid_max_age};
 check_max_age(MaxAge) ->
     case re:run(MaxAge, "(^[0-9]+)(.*)", [{capture, all_but_first, list}]) of
         {match, [Value, Unit]} ->

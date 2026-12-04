@@ -30,7 +30,8 @@ groups() ->
        check_max_age_no_leading_digits,
        check_max_age_zero_count,
        check_max_age_valid_units,
-       check_max_age_invalid_unit]},
+       check_max_age_invalid_unit,
+       max_age_arg_length]},
      {integration, [parallel],
       [filter_size_lower_bound,
        filter_size_upper_bound,
@@ -120,6 +121,36 @@ check_max_age_invalid_unit(_Config) ->
     ?assertEqual({error, invalid_max_age}, rabbit_amqqueue:check_max_age(<<"1y">>)),
     %% Multiple trailing characters are not a valid unit
     ?assertEqual({error, invalid_max_age}, rabbit_amqqueue:check_max_age(<<"1D2">>)).
+
+max_age_arg_length(_Config) ->
+    Key = <<"x-max-age">>,
+    Padded = <<(binary:copy(<<"0">>, 130000))/binary, "1D">>,
+    AtLimit = <<(binary:copy(<<"9">>, 254))/binary, "D">>,
+    OverLimit = <<"9", AtLimit/binary>>,
+    {Key, Validate} = lists:keyfind(Key, 1, rabbit_amqqueue:declare_args()),
+    ?assertEqual(ok, Validate({longstr, Padded}, [])),
+    ?assertEqual(ok, Validate({longstr, AtLimit}, [])),
+    ?assertEqual({error, invalid_max_age}, Validate({longstr, OverLimit}, [])),
+    ?assertMatch({ok, {timestamp, _}}, rabbit_stream_queue:parse_offset_arg({longstr, Padded})),
+    ?assertEqual({error, invalid_max_age}, rabbit_stream_queue:parse_offset_arg({longstr, OverLimit})),
+
+    PaddedQ = stream_with_args([{Key, longstr, Padded}]),
+    ?assertEqual(ok, rabbit_amqqueue:assert_equivalence(PaddedQ, true, false,
+                                                        [{Key, longstr, <<"24h">>}], none)),
+    {'EXIT', #amqp_error{name = precondition_failed, explanation = Explanation}} =
+        catch rabbit_amqqueue:assert_equivalence(PaddedQ, true, false,
+                                                 [{Key, longstr, <<"2D">>}], none),
+    ?assert(length(Explanation) < 200),
+
+    Stored = [{Key, longstr, OverLimit}],
+    OverLimitQ = stream_with_args(Stored),
+    ?assertEqual(ok, rabbit_amqqueue:assert_equivalence(OverLimitQ, true, false, Stored, none)),
+    ?assertMatch(#{retention := []}, rabbit_stream_queue:update_stream_conf(OverLimitQ, #{})),
+    ?assertMatch({error, _, _}, rabbit_policies:validate_policy([{<<"max-age">>, OverLimit}])).
+
+stream_with_args(Args) ->
+    amqqueue:new(rabbit_misc:r(<<"/">>, queue, <<"stream">>), none, true, false,
+                 none, Args, <<"/">>, #{}, rabbit_stream_queue).
 
 %% -------------------------------------------------------------------
 %% Integration tests: x-stream-filter-size-bytes validation.
