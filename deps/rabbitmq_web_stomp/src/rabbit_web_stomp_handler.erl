@@ -292,27 +292,6 @@ websocket_info({{'DOWN', _QName}, _MRef, process, _Pid, _Reason} = Evt,
 websocket_info({'DOWN', _MRef, process, QPid, _Reason}, State) ->
     rabbit_amqqueue_common:notify_sent_queue_down(QPid),
     {ok, State};
-websocket_info(connection_created, State = #state{proc_state = ProcState}) ->
-    State1 = State#state{connection = self()},
-    Infos = [{pid, self()},
-             {name, rabbit_stomp_processor:adapter_name(ProcState)},
-             {protocol, rabbit_stomp_processor:info(protocol, ProcState)},
-             {peer_host, rabbit_stomp_processor:info(peer_host, ProcState)},
-             {peer_port, rabbit_stomp_processor:info(peer_port, ProcState)},
-             {host, rabbit_stomp_processor:info(host, ProcState)},
-             {port, rabbit_stomp_processor:info(port, ProcState)},
-             {user, rabbit_stomp_processor:info(user, ProcState)},
-             {vhost, rabbit_stomp_processor:info(vhost, ProcState)},
-             {node, node()},
-             {connected_at, rabbit_stomp_processor:info(connected_at, ProcState)}],
-    rabbit_core_metrics:connection_created(self(), Infos),
-    rabbit_event:notify(connection_created, Infos),
-    logger:update_process_metadata(
-      #{connection => rabbit_stomp_processor:adapter_name(ProcState),
-        vhost => rabbit_stomp_processor:info(vhost, ProcState),
-        user => rabbit_stomp_processor:info(user, ProcState)}),
-    {ok, State1};
-
 websocket_info({start_heartbeats, _},
                State = #state{heartbeat_mode = no_heartbeat}) ->
     {ok, State};
@@ -461,12 +440,12 @@ handle_data(Data, State0) ->
     case handle_data1(Data, State0) of
         {ok, State1 = #state{state = blocked}} ->
             {[{set_options, #{idle_timeout => infinity}}, {active, false}], State1};
-        {error, Error0} ->
+        {error, Error0, State1} ->
             %% A WebSocket Close reason is limited to 123 bytes. `~P` without `t`
             %% produces one byte per character.
             Error1 = lists:sublist(rabbit_misc:format("~0P", [Error0, 10]), 123),
             ?LOG_ERROR("STOMP detected framing error '~ts'", [Error1]),
-            stop(State0, 1007, Error1);
+            stop(State1, 1007, Error1);
         Other ->
             Other
     end.
@@ -477,14 +456,13 @@ handle_data1(Bytes, State = #state{proc_state         = ProcState,
                                    parse_state        = ParseState,
                                    parser_config      = ParserConfig,
                                    current_frame_size = FrameSize,
-                                   max_frame_size     = MaxFrameSize,
-                                   connection         = OldConn}) ->
+                                   max_frame_size     = MaxFrameSize}) ->
     case rabbit_stomp_frame:parse(Bytes, ParseState) of
         {more, ParseState1} ->
             FrameSize1 = FrameSize + byte_size(Bytes),
             case frame_size_exceeded(FrameSize1, MaxFrameSize) of
                 true ->
-                    {error, {frame_too_big, {FrameSize1, MaxFrameSize}}};
+                    {error, {frame_too_big, {FrameSize1, MaxFrameSize}}, State};
                 false ->
                     {ok, ensure_stats_timer(
                            State#state{parse_state        = ParseState1,
@@ -494,29 +472,63 @@ handle_data1(Bytes, State = #state{proc_state         = ProcState,
             FrameSize1 = FrameSize + byte_size(Bytes) - byte_size(Rest),
             case frame_size_exceeded(FrameSize1, MaxFrameSize) of
                 true ->
-                    {error, {frame_too_big, {FrameSize1, MaxFrameSize}}};
+                    {error, {frame_too_big, {FrameSize1, MaxFrameSize}}, State};
                 false ->
-                    case rabbit_stomp_processor:process_frame(Frame, ProcState) of
-                        {ok, ProcState1} ->
-                            MaxFrameSize1 = maybe_raise_frame_size_limit(
-                                              OldConn, ProcState1, MaxFrameSize),
+                    Process = fun() -> rabbit_stomp_processor:process_frame(Frame, ProcState) end,
+                    case process_frame(Process, State) of
+                        {ok, State1} ->
                             ParseState1 = rabbit_stomp_frame:initial_state(ParserConfig),
-                            State1 = maybe_block(State, Frame),
-                            handle_data1(
-                              Rest,
-                              State1 #state{ parse_state        = ParseState1,
-                                             proc_state         = ProcState1,
-                                             current_frame_size = 0,
-                                             max_frame_size     = MaxFrameSize1 });
-                        {stop, _Reason, ProcState1} ->
-                            %% do not exit here immediately, because we need to wait for messages eventually enqueued by process_request
+                            State2 = (maybe_block(State1, Frame))#state{
+                                         parse_state = ParseState1, current_frame_size = 0},
+                            handle_data1(Rest, State2);
+                        {stop, State1} ->
+                            %% Wait for messages that `process_request/3` may have enqueued.
                             self() ! close_websocket,
-                            {ok, State#state{ proc_state = ProcState1 }}
+                            {ok, State1};
+                        Close ->
+                            Close
                     end
             end;
-        Other ->
-            Other
+        {error, Reason} ->
+            {error, Reason, State}
     end.
+
+process_frame(Process, State) ->
+    try Process() of
+        {connected, ProcState, _Timeouts, Continue} ->
+            %% Until login, the frame size cap also limits a frame that spans
+            %% several WebSocket messages or expands with permessage-deflate.
+            Connected = State#state{proc_state = ProcState, connection = self(),
+                                    max_frame_size = authenticated_frame_size()},
+            process_frame(fun() ->
+                                  connection_created(Connected),
+                                  self() ! increase_max_frame_size,
+                                  Continue()
+                          end, Connected);
+        {ok, ProcState} ->
+            {ok, State#state{proc_state = ProcState}};
+        {stop, _Reason, ProcState} ->
+            {stop, State#state{proc_state = ProcState}}
+    catch
+        Class:Reason:Stacktrace ->
+            ?LOG_ERROR("Web STOMP frame processing failed: ~p:~0tP ~0tP",
+                       [Class, Reason, 10, Stacktrace, 10]),
+            stop(State, 1011, <<>>)
+    end.
+
+connection_created(#state{proc_state = ProcState}) ->
+    Infos = [{pid, self()},
+             {name, rabbit_stomp_processor:adapter_name(ProcState)},
+             {protocol, rabbit_stomp_processor:info(protocol, ProcState)},
+             {peer_host, rabbit_stomp_processor:info(peer_host, ProcState)},
+             {peer_port, rabbit_stomp_processor:info(peer_port, ProcState)},
+             {host, rabbit_stomp_processor:info(host, ProcState)},
+             {port, rabbit_stomp_processor:info(port, ProcState)},
+             {user, rabbit_stomp_processor:info(user, ProcState)},
+             {vhost, rabbit_stomp_processor:info(vhost, ProcState)},
+             {node, node()},
+             {connected_at, rabbit_stomp_processor:info(connected_at, ProcState)}],
+    rabbit_stomp_processor:connection_created(ProcState, Infos).
 
 -spec frame_size_exceeded(non_neg_integer(), non_neg_integer()) -> boolean().
 frame_size_exceeded(Size, Max) -> Size > Max.
@@ -529,26 +541,6 @@ unauthenticated_frame_size() ->
 -spec authenticated_frame_size() -> non_neg_integer().
 authenticated_frame_size() ->
     application:get_env(rabbitmq_stomp, max_frame_size, ?DEFAULT_MAX_FRAME_SIZE).
-
-%% A STOMP frame may span many WebSocket messages that each stay within the
-%% per-message limit while the parser continuation retains their sum, and
-%% permessage-deflate lets small unauthenticated input expand into a large
-%% continuation. Cap that sum until the client authenticates.
--spec maybe_raise_frame_size_limit(pid() | none | undefined,
-                                   term(),
-                                   non_neg_integer()) ->
-    non_neg_integer().
-maybe_raise_frame_size_limit(OldConn, ProcState, Max)
-  when OldConn =:= none; OldConn =:= undefined ->
-    case rabbit_stomp_processor:info(user, ProcState) of
-        undefined ->
-            Max;
-        _ ->
-            self() ! increase_max_frame_size,
-            authenticated_frame_size()
-    end;
-maybe_raise_frame_size_limit(_, _, Max) ->
-    Max.
 
 maybe_block(State = #state{state = blocking, heartbeat = Heartbeat},
             #stomp_frame{command = 'SEND'}) ->

@@ -11,6 +11,8 @@
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("rabbit_common/include/rabbit.hrl").
+-include_lib("rabbitmq_stomp/include/rabbit_stomp_frame.hrl").
 
 all() ->
     [{group, integration},
@@ -22,6 +24,7 @@ groups() ->
      {integration, [],
         [
             connection_fails,
+            tracked_before_connected,
             pubsub,
             pubsub_binary,
             sub_non_existent,
@@ -105,6 +108,40 @@ connection_fails(Config) ->
     {<<"ERROR">>, _, <<"Access refused for user 'uncorrect_$55'">>} = raw_recv(WS),
     {close, _} = rfc6455_client:close(WS),
     ok.
+
+tracked_before_connected(Config) ->
+    Test = self(),
+    rabbit_ct_broker_helpers:setup_meck(Config, [?MODULE]),
+    Mod = rabbit_stomp_frame,
+    ok = rabbit_ct_broker_helpers:rpc(Config, meck, new, [Mod, [passthrough, no_link]]),
+    Serialize = fun(Frame = #stomp_frame{command = "CONNECTED"}, LF) ->
+                        Tracked = rabbit_connection_tracking:list_of_user(<<"guest">>),
+                        Test ! {connected, lists:keymember(self(), #tracked_connection.pid, Tracked)},
+                        meck:passthrough([Frame, LF]);
+                   (Frame, LF) ->
+                        meck:passthrough([Frame, LF])
+                end,
+    try
+        ok = rabbit_ct_broker_helpers:rpc(Config, meck, expect, [Mod, serialize, Serialize]),
+        stomp_tcp_connect(Config),
+        assert_tracked_at_reply(),
+        connection_with_explicitly_provided_correct_credentials(Config),
+        assert_tracked_at_reply()
+    after
+        ok = rabbit_ct_broker_helpers:rpc(Config, meck, unload, [Mod])
+    end.
+
+stomp_tcp_connect(Config) ->
+    Port = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_stomp),
+    {ok, Sock} = gen_tcp:connect(localhost, Port, [binary, {active, false}]),
+    ok = gen_tcp:send(Sock, stomp:marshal("CONNECT", [{"login", "guest"}, {"passcode", "guest"}])),
+    {ok, _} = gen_tcp:recv(Sock, 0, 5000),
+    ok = gen_tcp:close(Sock).
+
+assert_tracked_at_reply() ->
+    receive {connected, Tracked} -> ?assert(Tracked)
+    after 5000 -> ct:fail(missing_connected)
+    end.
 
 connection_with_explicitly_provided_correct_credentials(Config) ->
     PortStr = rabbit_ws_test_util:get_web_stomp_port_str(Config),
@@ -319,12 +356,28 @@ wss_http2(Config) ->
     {ok, http2} = gun:await_up(ConnPid),
     {notify, settings_changed, #{enable_connect_protocol := true}}
         = gun:await(ConnPid, undefined),
-    StreamRef = gun:ws_upgrade(ConnPid, "/ws", []),
-    {upgrade, [<<"websocket">>], _} = gun:await(ConnPid, StreamRef),
-    gun:ws_send(ConnPid, StreamRef, {text, stomp:marshal("CONNECT", [{"login","guest"}, {"passcode", "guest"}])}),
-    {ws, {text, P}} = gun:await(ConnPid, StreamRef),
-    {<<"CONNECTED">>, _, <<>>} = stomp:unmarshal(P),
-    ok.
+    User = atom_to_binary(?FUNCTION_NAME),
+    ok = rabbit_ct_broker_helpers:add_user(Config, User),
+    try
+        ok = rabbit_ct_broker_helpers:set_full_permissions(Config, User, <<"/">>),
+        Connect = fun() ->
+                          Ref = gun:ws_upgrade(ConnPid, "/ws", []),
+                          {upgrade, [<<"websocket">>], _} = gun:await(ConnPid, Ref),
+                          Frame = stomp:marshal("CONNECT", [{"login", binary_to_list(User)},
+                                                           {"passcode", binary_to_list(User)}]),
+                          gun:ws_send(ConnPid, Ref, {text, Frame}),
+                          {ws, {text, P}} = gun:await(ConnPid, Ref),
+                          {<<"CONNECTED">>, _, <<>>} = stomp:unmarshal(P)
+                  end,
+        Connect(),
+        Connect(),
+        [#tracked_connection{name = Name, pid = A}, #tracked_connection{name = Name, pid = B}] =
+            rabbit_ct_broker_helpers:rpc(Config, rabbit_connection_tracking, list_of_user, [User]),
+        ?assertNotEqual(A, B)
+    after
+        gun:close(ConnPid),
+        ok = rabbit_ct_broker_helpers:delete_user(Config, User)
+    end.
 
 wss_http2_send_buffer_soft_limit(Config) ->
     wss_http2_send_buffer_limit(Config, max_stream_buffer_size, 2000).

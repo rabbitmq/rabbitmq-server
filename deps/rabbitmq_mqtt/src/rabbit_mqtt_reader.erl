@@ -155,12 +155,6 @@ handle_cast(refresh_config, State = #state{proc_state = PState0,
 handle_cast(Msg, State) ->
     {stop, {mqtt_unexpected_cast, Msg}, State}.
 
-handle_info(connection_created, State) ->
-    Infos = infos(?EVENT_KEYS, State),
-    rabbit_core_metrics:connection_created(self(), Infos),
-    rabbit_event:notify(connection_created, Infos),
-    {noreply, State, ?HIBERNATE_AFTER};
-
 handle_info(timeout, State) ->
     rabbit_mqtt_processor:handle_pre_hibernate(),
     {noreply, State, hibernate};
@@ -357,13 +351,18 @@ process_received_bytes(Bytes, State = #state{socket = Socket,
                                      undefined -> Socket;
                                      ProxySocket -> ProxySocket
                                  end,
-                    try rabbit_mqtt_processor:init(Packet, InitSocket, ConnName, SendFun) of
+                    EventInfos = fun(PState) -> infos(?EVENT_KEYS, State#state{proc_state = PState}) end,
+                    try rabbit_mqtt_processor:init(Packet, InitSocket, ConnName, SendFun, EventInfos) of
                         {ok, ProcState1} ->
                             ?LOG_INFO("Accepted MQTT connection ~ts for client ID ~ts",
                                       [ConnName, rabbit_mqtt_processor:info(client_id, ProcState1)]),
                             process_received_bytes(
                               Rest, State#state{parse_state = ParseState1,
                                                 proc_state = ProcState1});
+                        {error, {send_failed, _}, ProcState1} ->
+                            {stop, {shutdown, conn_closed}, {false, pstate(State, ProcState1)}};
+                        {error, registration_failed, ProcState1} ->
+                            {stop, {shutdown, registration_failed}, {false, pstate(State, ProcState1)}};
                         {error, {socket_ends, Reason} = R} ->
                             ?LOG_ERROR("MQTT connection ~ts failed to establish because socket "
                                        "addresses could not be determined: ~tp",
@@ -394,13 +393,21 @@ process_received_bytes(Bytes, State = #state{socket = Socket,
                             {stop, {shutdown, Reason}, pstate(State, ProcState1)};
                         {stop, {disconnect, {client_initiated, SendWill}}, ProcState1} ->
                             {stop, normal, {SendWill, pstate(State, ProcState1)}}
-                    catch throw:{send_failed, Reason} ->
-                              network_error(Reason, State)
+                    catch
+                        throw:{send_failed, Reason} ->
+                            network_error(Reason, State);
+                        Class:Reason:Stacktrace ->
+                            ?LOG_ERROR("MQTT packet processing failed on connection ~ts: ~p:~0tP ~0tP",
+                                       [ConnName, Class, Reason, 10, Stacktrace, 10]),
+                            {stop, {shutdown, packet_processing_failed}, State}
                     end
             end;
         {error, {disconnect_reason_code, ReasonCode} = Reason} ->
-            rabbit_mqtt_processor:send_disconnect(ReasonCode, ProcState),
-            {stop, {shutdown, Reason}, State};
+            try rabbit_mqtt_processor:send_disconnect(ReasonCode, ProcState) of
+                _ -> {stop, {shutdown, Reason}, State}
+            catch throw:{send_failed, SendReason} ->
+                      network_error(SendReason, State)
+            end;
         {error, Error} ->
             ?LOG_ERROR("MQTT detected a packet error on connection ~ts: ~tp", [ConnName, Error]),
             {stop, {shutdown, Error}, State}

@@ -46,7 +46,8 @@ tests() ->
      classic_clean_session_false,
      event_authentication_failure,
      rabbit_mqtt_qos0_queue_overflow,
-     connection_churn
+     connection_churn,
+     failed_login_cleanup
     ].
 
 suite() ->
@@ -374,3 +375,22 @@ connection_churn(Config) ->
     ok = emqtt:disconnect(Open),
     ?awaitMatch({0, []}, Tracked(), 30_000),
     ok = rabbit_ct_broker_helpers:delete_user(Config, User).
+
+failed_login_cleanup(Config) ->
+    rabbit_ct_broker_helpers:setup_meck(Config),
+    login_failure_cleans_up(Config, rabbit_connection_tracking, connection_created, 1, {error, unavailable}),
+    login_failure_cleans_up(Config, rabbit_net, send, 2, {error, closed}).
+
+login_failure_cleans_up(Config, Mod, Fun, Arity, Result) ->
+    Mods = [rabbit_mqtt_processor, Mod],
+    ok = rpc(Config, meck, new, [Mods, [passthrough, no_link]]),
+    try
+        ok = rpc(Config, meck, expect, [Mod, Fun, Arity, Result]),
+        {C, Connect} = util:start_client(atom_to_binary(Fun), Config, 0,
+                                         [{will_topic, <<"failed/login">>}]),
+        unlink(C),
+        ?assertMatch({error, _}, Connect(C)),
+        ok = rpc(Config, meck, wait, [rabbit_mqtt_processor, terminate, [false, '_', '_'], 5000])
+    after
+        ok = rpc(Config, meck, unload, [Mods])
+    end.

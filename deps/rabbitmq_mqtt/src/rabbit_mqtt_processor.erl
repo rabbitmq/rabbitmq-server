@@ -6,7 +6,7 @@
 %%
 -module(rabbit_mqtt_processor).
 
--export([info/2, init/4, process_packet/2,
+-export([info/2, init/5, process_packet/2,
          terminate/3, handle_pre_hibernate/0,
          handle_down/2, handle_queue_event/2,
          proto_version_tuple/1, throttle/2, format_status/1,
@@ -116,15 +116,17 @@
 
 -opaque state() :: #state{}.
 
-%% NB: If init/4 returns an error, it must clean up itself because terminate/3 will not be called.
+%% NB: If init/5 returns `{error, Reason}`, it must clean up itself because terminate/3 will not be called.
 -spec init(ConnectPacket :: mqtt_packet(),
            Socket :: rabbit_net:socket() | rabbit_net:proxy_socket(),
            ConnectionName :: binary(),
-           SendFun :: send_fun()) ->
-    {ok, state()} | {error, {socket_ends, any()} | reason_code()}.
+           SendFun :: send_fun(),
+           EventInfos :: fun((state()) -> rabbit_event:event_props())) ->
+    {ok, state()} | {error, {socket_ends, any()} | reason_code()} |
+    {error, {send_failed, term()} | registration_failed, state()}.
 init(#mqtt_packet{fixed = #mqtt_packet_fixed{type = ?CONNECT},
                   variable = ConnectPacket},
-     Socket, ConnName, SendFun) ->
+     Socket, ConnName, SendFun, EventInfos) ->
     %% Check whether peer closed the connection.
     %% For example, this can happen when connection was blocked because of resource
     %% alarm and client therefore disconnected due to client side CONNACK timeout.
@@ -132,7 +134,7 @@ init(#mqtt_packet{fixed = #mqtt_packet_fixed{type = ?CONNECT},
     %% for the rest of the connection where the raw socket is expected.
     case rabbit_net:socket_ends(Socket, inbound) of
         {ok, SocketEnds} ->
-            process_connect(ConnectPacket, rabbit_net:unwrap_socket(Socket), ConnName, SendFun, SocketEnds);
+            process_connect(ConnectPacket, rabbit_net:unwrap_socket(Socket), ConnName, SendFun, SocketEnds, EventInfos);
         {error, Reason} ->
             {error, {socket_ends, Reason}}
     end.
@@ -147,7 +149,7 @@ process_connect(
      keep_alive = KeepaliveSecs,
      props = ConnectProps,
      will_props = WillProps} = Packet,
-  Socket, ConnName0, SendFun, {PeerIp, PeerPort, Ip, Port}) ->
+  Socket, ConnName0, SendFun, {PeerIp, PeerPort, Ip, Port}, EventInfos) ->
     ?LOG_DEBUG("Received a CONNECT, client ID: ~s, username: ~s, clean start: ~s, "
                "protocol version: ~p, keepalive: ~p, property names: ~p",
                [ClientId0, Username0, CleanStart, ProtoVer, KeepaliveSecs, maps:keys(ConnectProps)]),
@@ -274,8 +276,19 @@ process_connect(
                         _ ->
                             Props0
                     end,
-            send_conn_ack(?RC_SUCCESS, SessPresent, ProtoVer, SendFun, MaxPacketSize, Props),
-            {ok, State};
+            try
+                Infos = lists:keyreplace(timeout, 1, EventInfos(State), {timeout, KeepaliveSecs}),
+                ok = rabbit_connection_tracking:connection_created(Infos),
+                send_conn_ack(?RC_SUCCESS, SessPresent, ProtoVer, SendFun, MaxPacketSize, Props),
+                {ok, State}
+            catch
+                throw:{send_failed, Reason} ->
+                    {error, {send_failed, Reason}, State};
+                Class:Reason:Stacktrace ->
+                    ?LOG_ERROR("MQTT login failed on connection ~ts: ~p:~0tP ~0tP",
+                               [ConnName0, Class, Reason, 10, Stacktrace, 10]),
+                    {error, registration_failed, State}
+            end;
         {error, ConnectReasonCode} = Err
           when is_integer(ConnectReasonCode) ->
             %% If a server sends a CONNACK packet containing a non-zero return
@@ -346,7 +359,6 @@ process_connect(State0) ->
         {ok, SessPresent, State2} ?= handle_clean_start_qos1(QoS0SessPresent, State1),
         {ok, State} ?= init_subscriptions(SessPresent, State2),
         rabbit_networking:register_non_amqp_connection(self()),
-        self() ! connection_created,
         {ok, SessPresent, State}
     else
         {error, _} = Error ->
