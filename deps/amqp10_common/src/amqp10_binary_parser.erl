@@ -46,6 +46,10 @@
 %% Real world descriptors are either a ulong or a short symbol.
 -define(MAX_ARRAY_DESCRIPTOR_SIZE, 64).
 
+%% Maximum nesting of described types, in descriptors and in values,
+%% when skipping a value without parsing it.
+-define(MAX_DESCRIBED_NESTING, 10).
+
 %% Matches the default `frame_max`, which bounds AMQP 0-9-1 headers.
 -define(MAX_PARSED_MSG_SECTION_SIZE, 131_072).
 
@@ -633,15 +637,7 @@ peek(<<>>) ->
 %% Returns the byte size of the AMQP value at the start of the binary
 %% without parsing it (no term construction).
 peek_value_size(<<?DESCRIBED, Rest/binary>>) ->
-    %% "The descriptor portion of a described format code is itself any valid AMQP
-    %% encoded value, including other described values." [§1.2]
-    DescriptorSize = peek_value_size(Rest),
-    case Rest of
-        <<_:DescriptorSize/binary, Value/binary>> ->
-            1 + DescriptorSize + peek_value_size(Value);
-        _ ->
-            throw({insufficient_input, described_type, peek_value_size})
-    end;
+    1 + peek_described_size(Rest, ?MAX_DESCRIBED_NESTING);
 peek_value_size(<<16#40, _/binary>>) -> 1;
 peek_value_size(<<16#41, _/binary>>) -> 1;
 peek_value_size(<<16#42, _/binary>>) -> 1;
@@ -685,3 +681,21 @@ peek_value_size(<<Type, _/binary>>) ->
     throw({primitive_type_unsupported, Type, peek_value_size});
 peek_value_size(<<>>) ->
     throw({insufficient_input, peek_value_size}).
+
+peek_described_size(_Rest, 0) ->
+    throw({described_type_nesting_too_deep, ?MAX_DESCRIBED_NESTING});
+peek_described_size(Rest, Depth) ->
+    %% "The descriptor portion of a described format code is itself any valid AMQP
+    %% encoded value, including other described values." [§1.2]
+    DescriptorSize = peek_nested_size(Rest, Depth - 1),
+    case Rest of
+        <<_:DescriptorSize/binary, Value/binary>> ->
+            DescriptorSize + peek_nested_size(Value, Depth - 1);
+        _ ->
+            throw({insufficient_input, described_type, peek_value_size})
+    end.
+
+peek_nested_size(<<?DESCRIBED, Rest/binary>>, Depth) ->
+    1 + peek_described_size(Rest, Depth);
+peek_nested_size(Bin, _Depth) ->
+    peek_value_size(Bin).
