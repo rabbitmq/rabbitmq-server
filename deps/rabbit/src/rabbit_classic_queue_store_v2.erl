@@ -86,6 +86,11 @@
     write_segment = undefined :: undefined | non_neg_integer(),
     write_offset = ?HEADER_SIZE :: non_neg_integer(),
 
+    %% Kept open across flushes: the queue flushes on every sync
+    %% and reopening the segment file each time is expensive.
+    write_fd_segment = undefined :: undefined | non_neg_integer(),
+    write_fd = undefined :: undefined | file:fd(),
+
     %% We must keep the offset, expected size and message in order
     %% to write the message.
     write_buffer = #{} :: buffer() | buffer_fmt(),
@@ -121,12 +126,16 @@ init(#resource{ virtual_host = VHost } = Name) ->
 
 -spec terminate(State) -> State when State::state().
 
-terminate(State0 = #qs{ read_fd = ReadFd }) ->
+terminate(State0) ->
     ?DEBUG("~0p", [State0]),
-    State = flush_buffer(State0, fun(Fd) -> ok = file:sync(Fd) end),
+    State = #qs{ write_fd = WriteFd,
+                 read_fd = ReadFd } = flush_buffer(State0, fun(Fd) -> ok = file:sync(Fd) end),
+    maybe_close_fd(WriteFd),
     maybe_close_fd(ReadFd),
     State#qs{ write_segment = undefined,
               write_offset = ?HEADER_SIZE,
+              write_fd_segment = undefined,
+              write_fd = undefined,
               cache = #{},
               read_segment = undefined,
               read_fd = undefined }.
@@ -210,33 +219,41 @@ flush_buffer(State0 = #qs{ write_buffer = WriteBuffer }, FsyncFun) ->
     WriteList = lists:sort(maps:to_list(WriteBuffer)),
     Writes = flush_buffer_build(WriteList, CheckCRC32, SegmentEntryCount),
     %% Then we do the writes for each segment.
-    State = lists:foldl(fun({Segment, LocBytes}, FoldState) ->
-        {ok, Fd} = rabbit_file:open_eventually(
-            segment_file(Segment, FoldState),
-            [read, write, raw, binary]),
-        case file:position(Fd, eof) of
-            {ok, 0} ->
-                %% We write the file header if it does not exist.
-                FromSeqId = Segment * SegmentEntryCount,
-                ToSeqId = FromSeqId + SegmentEntryCount,
-                ok = file:write(Fd,
-                    << ?MAGIC:32,
-                       ?VERSION:8,
-                       FromSeqId:64/unsigned,
-                       ToSeqId:64/unsigned,
-                       0:344 >>);
-             _ ->
-                ok
-        end,
+    State = lists:foldl(fun({Segment, LocBytes}, FoldState0) ->
+        {Fd, FoldState} = get_write_fd(Segment, SegmentEntryCount, FoldState0),
         ok = file:pwrite(Fd, lists:sort(LocBytes)),
         FsyncFun(Fd),
-        ok = file:close(Fd),
         FoldState
     end, State0, Writes),
     %% Finally we move the write_buffer to the cache.
     State#qs{ write_buffer = #{},
               write_buffer_size = 0,
               cache = WriteBuffer }.
+
+get_write_fd(Segment, _, State = #qs{ write_fd_segment = Segment,
+                                      write_fd = Fd }) ->
+    {Fd, State};
+get_write_fd(Segment, SegmentEntryCount, State = #qs{ write_fd = OldFd }) ->
+    maybe_close_fd(OldFd),
+    {ok, Fd} = rabbit_file:open_eventually(
+        segment_file(Segment, State),
+        [read, write, raw, binary]),
+    case file:position(Fd, eof) of
+        {ok, 0} ->
+            %% We write the file header if it does not exist.
+            FromSeqId = Segment * SegmentEntryCount,
+            ToSeqId = FromSeqId + SegmentEntryCount,
+            ok = file:write(Fd,
+                << ?MAGIC:32,
+                   ?VERSION:8,
+                   FromSeqId:64/unsigned,
+                   ToSeqId:64/unsigned,
+                   0:344 >>);
+         _ ->
+            ok
+    end,
+    {Fd, State#qs{ write_fd_segment = Segment,
+                   write_fd = Fd }}.
 
 flush_buffer_build(WriteBuffer = [{FirstSeqId, {Offset, _, _}}|_],
                    CheckCRC32, SegmentEntryCount) ->
@@ -518,20 +535,31 @@ delete_segments([], State) ->
     State;
 delete_segments(Segments, State0 = #qs{ write_buffer = WriteBuffer0,
                                         write_buffer_size = WriteBufferSize0,
+                                        write_fd_segment = WriteFdSegment,
+                                        write_fd = WriteFd,
                                         read_segment = ReadSegment,
                                         read_fd = ReadFd }) ->
     ?DEBUG("~0p ~0p", [Segments, State0]),
     %% First we have to close fds for the segments, if any.
     %% 'undefined' is never in Segments so we don't
     %% need to special case it.
+    CloseWrite = lists:member(WriteFdSegment, Segments),
+    State1 = if
+        CloseWrite ->
+            ok = file:close(WriteFd),
+            State0#qs{ write_fd_segment = undefined,
+                       write_fd = undefined };
+        true ->
+            State0
+    end,
     CloseRead = lists:member(ReadSegment, Segments),
     State = if
         CloseRead ->
             ok = file:close(ReadFd),
-            State0#qs{ read_segment = undefined,
+            State1#qs{ read_segment = undefined,
                        read_fd = undefined };
         true ->
-            State0
+            State1
     end,
     %% Then we delete the files.
     _ = [
