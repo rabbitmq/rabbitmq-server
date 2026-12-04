@@ -45,7 +45,7 @@
 -module(rabbit_classic_queue_store_v2).
 
 -export([init/1, terminate/1, info/1,
-         write/4, sync/1, clear_cache/1, read/3, read_many/2, check_msg_on_disk/3,
+         write/4, sync/1, clear_cache/1, close_write_fd/1, read/3, read_many/2, check_msg_on_disk/3,
          remove/2, delete_segments/2, format_state/1]).
 
 -define(SEGMENT_EXTENSION, ".qs").
@@ -203,6 +203,12 @@ sync(State) ->
 -spec clear_cache(state()) -> state().
 clear_cache(State) ->
     State#qs{cache = #{}}.
+
+-spec close_write_fd(state()) -> state().
+close_write_fd(State = #qs{ write_fd = Fd }) ->
+    maybe_close_fd(Fd),
+    State#qs{ write_fd_segment = undefined,
+              write_fd = undefined }.
 
 maybe_flush_buffer(State = #qs{ write_buffer_size = WriteBufferSize }) ->
     case WriteBufferSize >= max_cache_size() of
