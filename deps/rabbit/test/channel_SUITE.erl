@@ -29,7 +29,8 @@ groups() ->
           replies_not_taken_by_writer,
           tx_commit_replies_not_taken_by_writer,
           basic_get_replies_not_taken_by_writer,
-          basic_get_reply_bytes_not_taken_by_writer
+          basic_get_reply_bytes_not_taken_by_writer,
+          basic_get_reply_properties_not_taken_by_writer
         ]}
     ].
 
@@ -269,13 +270,24 @@ basic_get_reply_bytes_not_taken_by_writer(Config) ->
       ?MODULE, basic_get_reply_bytes_not_taken_by_writer1, [Config]).
 
 basic_get_reply_bytes_not_taken_by_writer1(_Config) ->
-    Q = <<"basic_get_reply_bytes_not_taken_by_writer">>,
-    Payload = binary:copy(<<"x">>, 1_048_576),
-    Publish = {#'basic.publish'{routing_key = Q},
-               rabbit_basic:build_content(#'P_basic'{}, Payload)},
+    large_basic_get_replies_not_taken_by_writer(
+      <<"basic_get_reply_bytes_not_taken_by_writer">>,
+      rabbit_basic:build_content(#'P_basic'{}, binary:copy(<<"x">>, 1_048_576))).
+
+basic_get_reply_properties_not_taken_by_writer(Config) ->
+    passed = rabbit_ct_broker_helpers:rpc(Config, 0,
+      ?MODULE, basic_get_reply_properties_not_taken_by_writer1, [Config]).
+
+basic_get_reply_properties_not_taken_by_writer1(_Config) ->
+    Headers = [{<<"h">>, longstr, binary:copy(<<"x">>, 1_048_576)}],
+    large_basic_get_replies_not_taken_by_writer(
+      <<"basic_get_reply_properties_not_taken_by_writer">>,
+      rabbit_basic:build_content(#'P_basic'{headers = Headers}, <<"x">>)).
+
+large_basic_get_replies_not_taken_by_writer(Q, Content) ->
     replies_not_taken_by_writer(
       [{#'queue.declare'{queue = Q, exclusive = true}, none}
-       | lists:duplicate(40, Publish)],
+       | lists:duplicate(40, {#'basic.publish'{routing_key = Q}, Content})],
       #'basic.get'{queue = Q, no_ack = true}, 100).
 
 replies_not_taken_by_writer(SetupMethods, Method) ->
@@ -304,6 +316,11 @@ replies_not_taken_by_writer(SetupMethods, Method, N) ->
     after ?TIMEOUT ->
         throw(channel_did_not_terminate)
     end,
+    {messages, Replies} = erlang:process_info(Writer, messages),
+    Contents = [C || {send_command_and_ack, #'basic.get_ok'{}, C, _} <- Replies],
+    ?assertEqual(is_record(Method, 'basic.get'), Contents =/= []),
+    [?assertMatch(#content{properties = none, properties_bin = <<_/binary>>}, C)
+     || C <- Contents],
     exit(Writer, kill),
     unlink(Collector),
     exit(Collector, kill),
