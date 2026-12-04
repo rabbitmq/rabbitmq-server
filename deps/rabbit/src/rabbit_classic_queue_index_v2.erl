@@ -10,7 +10,7 @@
 -export([erase/1, init/1, reset_state/1, recover/4,
          bounds/2, tune_read/2, info/1,
          terminate/3, delete_and_terminate/1,
-         publish/7, ack/2, read/3,
+         publish/7, ack/2, read/3, delete_empty_write_segment/1,
          sync/1, needs_sync/1]).
 
 %% Recovery. Unlike other functions in this module, these
@@ -119,23 +119,15 @@
     %%
     %% We keep an accurate count of messages that are
     %% alive in the segment file. The segment file gets
-    %% deleted when the number of messages gets to 0.
-    %% The segment file might be recreated (and reallocated)
-    %% when a new message comes in.
-    %%
-    %% This is OK because lazy queues will always write
-    %% to the index and so there is only a possible loss
-    %% in performance (extra file operations) when the
-    %% queue is processing few messages.
-    %%
-    %% Non-lazy queues will only write to the index when
-    %% messages are either persistent or there is memory
-    %% pressure. Here again the possible loss of performance
-    %% is expected when few messages get written to the index.
-    %%
-    %% Finally, because we are not using fsync, the file
-    %% operations may never hit the disk to begin with.
-    segments = #{} :: #{non_neg_integer() => pos_integer()},
+    %% deleted when the number of messages gets to 0,
+    %% unless it is the `write_segment`.
+    segments = #{} :: #{non_neg_integer() => non_neg_integer()},
+
+    %% The segment last created by `publish/7`. Its file is kept with a
+    %% count of 0 until `delete_empty_write_segment/1` is called, because
+    %% deleting and recreating the same file in a loop leads to `eacces`
+    %% on Windows.
+    write_segment = undefined :: undefined | non_neg_integer(),
 
     %% File descriptors. We will keep up to 4 FDs
     %% at a time. See comments in reduce_fd_usage/2.
@@ -216,7 +208,8 @@ recover(#resource{ virtual_host = VHost, name = QueueName } = Name, Terms,
         true ->
             State = case proplists:get_value(v2_index_state, Terms, undefined) of
                 {?VERSION, Segments} ->
-                    State0#qi{ segments = Segments }
+                    State0#qi{ segments = Segments,
+                               write_segment = newest_segment(Segments) }
             end,
             %% The queue has stored the count/bytes values inside
             %% Terms so we don't need to provide them again.
@@ -225,7 +218,9 @@ recover(#resource{ virtual_host = VHost, name = QueueName } = Name, Terms,
              State};
         false ->
             CountersRef = counters:new(?RECOVER_COUNTER_SIZE, []),
-            State = recover_segments(State0, ContainsCheckFun, CountersRef),
+            State1 = #qi{ segments = Segments } =
+                recover_segments(State0, ContainsCheckFun, CountersRef),
+            State = State1#qi{ write_segment = newest_segment(Segments) },
             ?LOG_WARNING("Queue ~ts in vhost ~ts dropped ~b/~b/~b persistent messages "
                                "and ~b transient messages after unclean shutdown",
                                [QueueName, VHost,
@@ -433,7 +428,7 @@ info(#qi{ write_buffer = WriteBuffer, write_buffer_updates = NumUpdates }) ->
 -spec publish(rabbit_types:msg_id(), rabbit_variable_queue:seq_id(),
               rabbit_variable_queue:msg_location(),
               rabbit_types:message_properties(), boolean(),
-              boolean(), State) -> State when State::state().
+              boolean(), State) -> {[non_neg_integer()], State} when State::state().
 
 %% Because we always persist to the msg_store, the Msg(Or)Id argument
 %% here is always a binary, never a record.
@@ -448,16 +443,19 @@ publish(MsgId, SeqId, Location, Props, IsPersistent, ShouldConfirm,
     %% and update our segments state.
     SegmentEntryCount = segment_entry_count(),
     ThisSegment = SeqId div SegmentEntryCount,
-    State2 = case maps:get(ThisSegment, Segments, undefined) of
-        undefined -> new_segment_file(ThisSegment, SegmentEntryCount, State1);
-        ThisSegmentCount -> State1#qi{ segments = Segments#{ ThisSegment => ThisSegmentCount + 1 }}
+    {Deletes, State2} = case maps:get(ThisSegment, Segments, undefined) of
+        undefined ->
+            new_segment_file(ThisSegment, SegmentEntryCount, State1);
+        ThisSegmentCount ->
+            {[], State1#qi{ segments = Segments#{ ThisSegment => ThisSegmentCount + 1 }}}
     end,
     %% When publisher confirms have been requested for this
     %% message we mark the message as unconfirmed.
     State = maybe_mark_unconfirmed(MsgId, Props, ShouldConfirm, State2),
-    maybe_flush_buffer(State, SegmentEntryCount).
+    {Deletes, maybe_flush_buffer(State, SegmentEntryCount)}.
 
-new_segment_file(Segment, SegmentEntryCount, State = #qi{ segments = Segments }) ->
+new_segment_file(Segment, SegmentEntryCount, State0) ->
+    {Deletes, State = #qi{ segments = Segments }} = delete_empty_write_segment(State0),
     #qi{ fds = OpenFds } = reduce_fd_usage(Segment, State),
     false = maps:is_key(Segment, OpenFds), %% assert
     {ok, Fd} = rabbit_file:open_eventually(
@@ -476,8 +474,36 @@ new_segment_file(Segment, SegmentEntryCount, State = #qi{ segments = Segments })
                            ToSeqId:64/unsigned,
                            0:344 >>),
     %% Keep the file open.
-    State#qi{ segments = Segments#{Segment => 1},
-              fds = OpenFds#{Segment => Fd} }.
+    {Deletes, State#qi{ segments = Segments#{Segment => 1},
+                        write_segment = Segment,
+                        fds = OpenFds#{Segment => Fd} }}.
+
+-spec delete_empty_write_segment(State) -> {[non_neg_integer()], State} when State::state().
+
+delete_empty_write_segment(State = #qi{ write_segment = WriteSegment,
+                                        segments = Segments,
+                                        write_buffer = WriteBuffer0 }) ->
+    case Segments of
+        #{WriteSegment := 0} ->
+            Deletes = [WriteSegment],
+            {WriteBuffer, NumUpdates, _, _} = maps:fold(
+                fun ack_delete_fold_fun/3,
+                {#{}, 0, Deletes, segment_entry_count()},
+                WriteBuffer0),
+            {Deletes,
+             delete_segment(WriteSegment,
+                            State#qi{ segments = maps:remove(WriteSegment, Segments),
+                                      write_segment = undefined,
+                                      write_buffer = WriteBuffer,
+                                      write_buffer_updates = NumUpdates })};
+        _ ->
+            {[], State}
+    end.
+
+newest_segment(Segments) when Segments =:= #{} ->
+    undefined;
+newest_segment(Segments) ->
+    lists:max(maps:keys(Segments)).
 
 %% We try to keep the number of FDs open at 4 at a maximum.
 %% Under normal circumstances we will end up with 1 or 2
@@ -694,15 +720,18 @@ ack(SeqIds, State0 = #qi{ write_buffer = WriteBuffer0,
                                            cache = Cache },
                                  SegmentEntryCount)}.
 
-update_ack_state(SeqIds, SegmentEntryCount, State = #qi{ segments = Segments0 }) ->
+update_ack_state(SeqIds, SegmentEntryCount, State = #qi{ segments = Segments0,
+                                                          write_segment = WriteSegment }) ->
     {Delete, Segments} = lists:foldl(fun(SeqId, {DeleteAcc, Segments1}) ->
         Segment = SeqId div SegmentEntryCount,
         case Segments1 of
+            #{Segment := 1} when Segment =:= WriteSegment ->
+                {DeleteAcc, Segments1#{Segment => 0}};
             #{Segment := 1} ->
                 %% We remove the segment information immediately.
                 %% The file itself will be removed after we return.
                 {[Segment|DeleteAcc], maps:remove(Segment, Segments1)};
-            #{Segment := Unacked} ->
+            #{Segment := Unacked} when Unacked > 1 ->
                 {DeleteAcc, Segments1#{Segment => Unacked - 1}}
         end
     end, {[], Segments0}, SeqIds),
@@ -1049,8 +1078,9 @@ stop(VHost) ->
 -spec bounds(State, non_neg_integer() | undefined) ->
                        {non_neg_integer(), non_neg_integer(), State}
                        when State::state().
-bounds(State = #qi{ segments = Segments }, NextSeqIdHint) ->
+bounds(State = #qi{ segments = Segments0 }, NextSeqIdHint) ->
     ?DEBUG("~0p", [State]),
+    Segments = maps:filter(fun(_, Count) -> Count > 0 end, Segments0),
     %% We must special case when we are empty to make tests happy.
     if
         Segments =:= #{} andalso is_integer(NextSeqIdHint) ->
