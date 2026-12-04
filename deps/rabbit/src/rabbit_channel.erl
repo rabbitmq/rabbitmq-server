@@ -878,7 +878,7 @@ send_reply(Reply, Content, State = #ch{cfg = #conf{writer_pid = WriterPid},
                                        pending_replies = {Count, Bytes}}) ->
     ok = rabbit_writer:send_command_and_ack(WriterPid, Reply, Content),
     State#ch{pending_replies = {Count + 1,
-                                Bytes + rabbit_writer:msg_size(Content)}}.
+                                Bytes + rabbit_writer:reply_size(Content)}}.
 
 check_pending_replies(#ch{pending_replies = {Count, Bytes}})
   when Count >= ?MAX_PENDING_REPLIES ->
@@ -2323,7 +2323,7 @@ process_routing_mandatory(_Mandatory = true,
                           State) ->
     rabbit_global_counters:messages_unroutable_returned(amqp091, 1),
     ?INCR_STATS(exchange_stats, XName, 1, return_unroutable, State),
-    Content = mc:protocol_state(Msg),
+    Content = writer_content(mc:protocol_state(Msg), State),
     [RoutingKey | _] = mc:routing_keys(Msg),
     ok = basic_return(Content, RoutingKey, XName#resource.name, State, no_route);
 process_routing_mandatory(_Mandatory = false,
@@ -2847,13 +2847,12 @@ handle_deliver(CTag, Ack, Msgs, State) ->
 handle_deliver0(ConsumerTag, AckRequired,
                 {QName, QPid, _MsgId, Redelivered, Mc} = Msg,
                State = #ch{cfg = #conf{writer_pid = WriterPid,
-                                       writer_gc_threshold = GCThreshold,
-                                       msg_interceptor_ctx = MsgIcptCtx},
+                                       writer_gc_threshold = GCThreshold},
                            next_tag   = DeliveryTag,
                            queue_states = Qs}) ->
     Exchange = mc:exchange(Mc),
     [RoutingKey | _] = mc:routing_keys(Mc),
-    Content = outgoing_content(Mc, MsgIcptCtx),
+    Content = outgoing_content(Mc, State),
     Deliver = #'basic.deliver'{consumer_tag = ConsumerTag,
                                delivery_tag = DeliveryTag,
                                redelivered  = Redelivered,
@@ -2878,7 +2877,7 @@ handle_basic_get(DeliveryTag, NoAck, MessageCount,
                  QueueType, State) ->
     Exchange = mc:exchange(Mc),
     [RoutingKey | _] = mc:routing_keys(Mc),
-    Content = outgoing_content(Mc, State#ch.cfg#conf.msg_interceptor_ctx),
+    Content = outgoing_content(Mc, State),
     State1 = send_reply(#'basic.get_ok'{delivery_tag  = DeliveryTag,
                                         redelivered   = Redelivered,
                                         exchange      = Exchange,
@@ -2887,10 +2886,17 @@ handle_basic_get(DeliveryTag, NoAck, MessageCount,
                         Content, State),
     {noreply, record_sent(get, QueueType, DeliveryTag, not(NoAck), Msg0, State1)}.
 
-outgoing_content(Mc, MsgIcptCtx) ->
+outgoing_content(Mc, State = #ch{cfg = #conf{msg_interceptor_ctx = MsgIcptCtx}}) ->
     Mc1 = rabbit_msg_interceptor:intercept_outgoing(Mc, MsgIcptCtx),
     Mc2 = mc:convert(mc_amqpl, Mc1),
-    mc:protocol_state(Mc2).
+    writer_content(mc:protocol_state(Mc2), State).
+
+%% Content can wait in the writer's mailbox, where decoded properties take
+%% several times their encoded size. Direct clients decode it anyway.
+writer_content(Content, #ch{pending_replies = untracked}) ->
+    Content;
+writer_content(Content, _State) ->
+    mc_amqpl:prepare(store, Content).
 
 init_tick_timer(State = #ch{tick_timer = undefined}) ->
     {ok, Interval} = application:get_env(rabbit, channel_tick_interval),
