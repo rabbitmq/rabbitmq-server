@@ -50,6 +50,10 @@
 %% when skipping a value without parsing it.
 -define(MAX_DESCRIBED_NESTING, 10).
 
+%% Maximum number of values, nested ones included, in the message-annotations
+%% section.
+-define(MAX_MSG_ANNOTATIONS_VALUES, 1_000).
+
 %% Matches the default `frame_max`, which bounds AMQP 0-9-1 headers.
 -define(MAX_PARSED_MSG_SECTION_SIZE, 131_072).
 
@@ -308,7 +312,9 @@ parse_many(Binary, Opts) ->
     case lists:keyfind(server_mode, 1, Opts) of
         {server_mode, Validate} ->
             Validate andalso validate_msg_sections(Binary),
-            pm(Binary, true, 0);
+            Sections = pm(Binary, true, 0),
+            Validate andalso check_message_annotations(Sections),
+            Sections;
         false ->
             pm(Binary, false, 0)
     end.
@@ -438,6 +444,36 @@ pm(<<16#94, V:16/binary, R/binary>>, O, B) ->
     [{as_is, 16#94, V} | pm(R, O, B+17)];
 pm(<<Type, _Bin/binary>>, _O, B) ->
     throw({primitive_type_unsupported, Type, {position, B}}).
+
+check_message_annotations([{described, {ulong, ?DESCRIPTOR_CODE_MESSAGE_ANNOTATIONS}, Value} | _]) ->
+    count_values(Value, ?MAX_MSG_ANNOTATIONS_VALUES);
+check_message_annotations([{described, {symbol, <<"amqp:message-annotations:map">>}, Value} | _]) ->
+    count_values(Value, ?MAX_MSG_ANNOTATIONS_VALUES);
+check_message_annotations([_ | Rest]) ->
+    check_message_annotations(Rest);
+check_message_annotations([]) ->
+    ok.
+
+count_values(Value, Left) ->
+    case count(Value, Left) of
+        Left1 when Left1 >= 0 ->
+            ok;
+        _ ->
+            throw({message_annotations_too_large, ?MAX_MSG_ANNOTATIONS_VALUES})
+    end.
+
+count(_, Left) when Left < 0 ->
+    Left;
+count({map, Pairs}, Left) ->
+    lists:foldl(fun({K, V}, L) -> count(V, count(K, L)) end, Left - 1, Pairs);
+count({list, List}, Left) ->
+    lists:foldl(fun count/2, Left - 1, List);
+count({array, _Type, List}, Left) ->
+    lists:foldl(fun count/2, Left - 1, List);
+count({described, _Descriptor, Value}, Left) ->
+    count(Value, Left - 1);
+count(_, Left) ->
+    Left - 1.
 
 pm_described(_Pos, [Descriptor, Value | Rest]) ->
     [{described, Descriptor, Value} | Rest];
