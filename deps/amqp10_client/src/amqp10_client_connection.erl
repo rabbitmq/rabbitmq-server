@@ -363,10 +363,17 @@ open_sent(info, {'DOWN', MRef, process, _, _},
 open_sent(_EvtType, {'EXIT', _, _} = Exit, State) ->
     unexpected_during_handshake(open_sent, Exit, State).
 
-opened(_EvtType, heartbeat, State = #state{idle_time_out = T}) ->
-    ok = send_heartbeat(State),
-    {ok, Tmr} = start_heartbeat_timer(T),
-    {keep_state, State#state{heartbeat_timer = Tmr}};
+opened(_EvtType, heartbeat, State = #state{idle_time_out = T,
+                                            config = Config}) ->
+    case send_heartbeat(State) of
+        ok ->
+            {ok, Tmr} = start_heartbeat_timer(T),
+            {keep_state, State#state{heartbeat_timer = Tmr}};
+        {error, _} ->
+            %% The socket closed before the reader's 'DOWN' reached us.
+            ok = notify_closed(Config, shutdown),
+            {stop, normal, State}
+    end;
 opened(_EvtType, {close, Reason}, State) ->
     %% TODO: stop all sessions writing
     %% We could still accept incoming frames (See: 2.4.6)
@@ -734,4 +741,15 @@ open_invalid_max_frame_size_test_() ->
     [?_assertEqual({error, {invalid_max_frame_size, Size}},
                    open(#{max_frame_size => Size}))
      || Size <- [511, 0, -1, 16_777_217, 4_294_967_295, infinity, <<"1024">>]].
+
+opened_heartbeat_socket_closed_test() ->
+    {ok, LSock} = gen_tcp:listen(0, [binary]),
+    {ok, Port} = inet:port(LSock),
+    {ok, Sock} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary]),
+    ok = gen_tcp:close(Sock),
+    ok = gen_tcp:close(LSock),
+    State = #state{socket = {tcp, Sock}, config = #{notify => self()}},
+    ?assertMatch({stop, normal, _}, opened(cast, heartbeat, State)),
+    ?assertEqual({amqp10_event, {connection, self(), {closed, shutdown}}},
+                 receive Msg -> Msg after 0 -> none end).
 -endif.
