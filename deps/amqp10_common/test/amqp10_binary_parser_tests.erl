@@ -37,3 +37,37 @@ peek_value_size_variable_test() ->
     ?assertEqual(7, peek_value_size(<<16#a3, 5, "hello">>)),
     %% List: 0xc0 + size byte -> 2 + Size
     ?assertEqual(4, peek_value_size(<<16#c0, 2, 0, 16#40>>)).
+
+peek_value_size_nested_descriptors_test() ->
+    Max = 10,
+    Nested = fun(N) ->
+                     <<(binary:copy(<<0>>, N))/binary,
+                       (binary:copy(<<16#40>>, N + 1))/binary>>
+             end,
+    ?assertEqual(2 * Max + 1, peek_value_size(Nested(Max))),
+    ?assertThrow({described_type_nesting_too_deep, Max},
+                 peek_value_size(Nested(Max + 1))),
+    ?assertThrow({described_type_nesting_too_deep, Max},
+                 peek_value_size(binary:copy(<<0>>, 1_000_000))).
+
+peek_value_size_nested_values_test() ->
+    Max = 10,
+    Nested = fun(N) ->
+                     iolist_to_binary([lists:duplicate(N, <<0, 16#40>>), <<16#40>>])
+             end,
+    ?assertEqual(2 * Max - 1, peek_value_size(Nested(Max - 1))),
+    ?assertThrow({described_type_nesting_too_deep, Max},
+                 peek_value_size(Nested(Max + 1))),
+    ?assertThrow({described_type_nesting_too_deep, Max},
+                 peek_value_size(Nested(100_000))).
+
+validate_nested_described_amqp_value_test() ->
+    Section = fun(Value) -> <<0, 16#53, 16#77, Value/binary>> end,
+    Parse = fun(Bin) ->
+                    amqp10_binary_parser:parse_many(Bin, [{server_mode, true}])
+            end,
+    ?assertMatch([{{pos, 0}, {body, _}}], Parse(Section(<<0, 16#40, 16#40>>))),
+    ?assertThrow({described_type_nesting_too_deep, _},
+                 Parse(Section(binary:copy(<<0>>, 1_000_000)))),
+    ?assertThrow({described_type_nesting_too_deep, _},
+                 Parse(Section(<<(binary:copy(<<0, 16#40>>, 1_000_000))/binary, 16#40>>))).
