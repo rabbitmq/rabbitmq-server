@@ -3121,9 +3121,11 @@ v2_keep_write_segment_file_completely_acked1(_Config) ->
               {[], Qi7} = IndexMod:ack([SegmentSize], Qi6),
               Path1 = IndexMod:segment_file(1, Qi7),
               true = filelib:is_file(Path1),
-              {[1], Qi8} = IndexMod:delete_empty_write_segment(Qi7),
+              NextSegmentSeqId = 2 * SegmentSize,
+              {[1], NextSegmentSeqId, Qi8} =
+                  IndexMod:delete_empty_write_segment(SegmentSize + 1, Qi7),
               false = filelib:is_file(Path1),
-              {[], Qi9} = IndexMod:delete_empty_write_segment(Qi8),
+              {[], 10, Qi9} = IndexMod:delete_empty_write_segment(10, Qi8),
               Qi9
       end),
 
@@ -3159,20 +3161,34 @@ v2_variable_queue_empty_write_segment_files2(VQ0, QName = #resource{virtual_host
     VQ2 = rabbit_variable_queue:handle_pre_hibernate(VQ1),
     {false, false} = Exist(0),
 
-    VQ3 = PublishSyncAck(SegmentSize - 10, VQ2),
-    {true, true} = Exist(0),
-    VQ4 = PublishSyncAck(1, VQ3),
+    VQ3 = PublishSyncAck(1, VQ2),
     {false, false} = Exist(0),
     {true, true} = Exist(1),
-
-    _ = rabbit_variable_queue:terminate(shutdown, VQ4),
+    VQ4 = PublishSyncAck(SegmentSize - 1, VQ3),
+    {true, true} = Exist(1),
+    VQ5 = PublishSyncAck(1, VQ4),
     {false, false} = Exist(1),
+    {true, true} = Exist(2),
+
+    {VQ6, HeldAckTags} = variable_queue_fetch(
+                            1, true, false, 1, variable_queue_publish(true, 1, VQ5)),
+    VQ7 = PublishSyncAck(SegmentSize, VQ6),
+    VQ8 = rabbit_variable_queue:handle_pre_hibernate(VQ7),
+    {true, true} = Exist(2),
+    {true, true} = Exist(3),
+    {_, VQ9} = rabbit_variable_queue:ack(HeldAckTags, VQ8),
+    {false, false} = Exist(2),
+
+    _ = rabbit_variable_queue:terminate(shutdown, VQ9),
+    {false, false} = Exist(3),
     Terms = variable_queue_read_terms(QName),
     {2, Segments} = proplists:get_value(v2_index_state, Terms),
     0 = map_size(Segments),
-    VQ5 = variable_queue_init(test_amqqueue(QName, true), Terms),
-    true = rabbit_variable_queue:is_empty(VQ5),
-    VQ5.
+    NextSeqId = 4 * SegmentSize,
+    NextSeqId = proplists:get_value(next_seq_id, Terms),
+    VQ10 = variable_queue_init(test_amqqueue(QName, true), Terms),
+    true = rabbit_variable_queue:is_empty(VQ10),
+    VQ10.
 
 v2_reset_state_no_slash_accumulation(Config) ->
     passed = rabbit_ct_broker_helpers:rpc(Config, 0,
