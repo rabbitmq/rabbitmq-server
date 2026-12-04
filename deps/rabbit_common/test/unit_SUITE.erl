@@ -78,7 +78,13 @@ groups() ->
             hexify,
             getstat_or_zero_on_live_socket,
             getstat_or_zero_on_closed_socket,
+<<<<<<< HEAD
             ssl_options_check_file
+=======
+            ssl_options_check_file,
+            ssl_options_fix_keeps_verify_fun,
+            ssl_options_fix_for_server
+>>>>>>> 50e33c9 (TLS: disable client renegotiation for TLS versions before 1.3)
         ]},
         {sequential_tests, [], [
             data_coercion_to_existing_atom_does_not_create_atoms
@@ -726,6 +732,41 @@ getstat_or_zero_on_closed_socket(_) ->
     ?assertEqual(0, rabbit_net:getstat_or_zero(LSock, send_oct)),
     ok.
 
+<<<<<<< HEAD
+=======
+ssl_options_fix_keeps_verify_fun(_Config) ->
+    Fun3 = fun(_, _, St) -> {valid, St} end,
+    Fun4 = fun(_, _, _, St) -> {valid, St} end,
+    [?assertEqual({Fun, continue},
+                  proplists:get_value(verify_fun,
+                                      rabbit_ssl_options:fix([{verify_fun, {Fun, continue}}])))
+     || Fun <- [Fun3, Fun4]],
+    passed.
+
+ssl_options_fix_for_server(_Config) ->
+    Key = client_renegotiation,
+    Tls12 = ['tlsv1.2', 'tlsv1.3'],
+    ?assertEqual(false, proplists:get_value(Key, rabbit_ssl_options:fix_for_server([]))),
+    ?assertEqual(false,
+                 proplists:get_value(Key, rabbit_ssl_options:fix_for_server([{versions, Tls12}]))),
+    ?assertEqual(false,
+                 proplists:get_value(Key, rabbit_ssl_options:fix_for_server([{versions, ['tlsv1.2']}]))),
+    ?assertEqual([true],
+                 [V || {K, V} <- rabbit_ssl_options:fix_for_server([{Key, true}]), K =:= Key]),
+    ?assertEqual([false],
+                 [V || {K, V} <- rabbit_ssl_options:fix_for_server([{Key, false}]), K =:= Key]),
+    ?assertNot(proplists:is_defined(
+                 Key, rabbit_ssl_options:fix_for_server([{versions, ['tlsv1.3']}]))),
+    ?assertNot(proplists:is_defined(Key, rabbit_ssl_options:fix([]))),
+    ?assertNot(proplists:is_defined(Key, rabbit_ssl_options:fix([{versions, Tls12}]))),
+    ?assertNot(proplists:is_defined(Key, rabbit_ssl_options:fix_client([]))),
+    ?assertEqual(lists:sort(rabbit_ssl_options:fix([{versions, Tls12}])),
+                 lists:sort(lists:keydelete(
+                              Key, 1,
+                              rabbit_ssl_options:fix_for_server([{versions, Tls12}])))),
+    passed.
+
+>>>>>>> 50e33c9 (TLS: disable client renegotiation for TLS versions before 1.3)
 ssl_options_check_file(Config) ->
     Dir = ?config(priv_dir, Config),
     Small = filename:join(Dir, "small.pem"),

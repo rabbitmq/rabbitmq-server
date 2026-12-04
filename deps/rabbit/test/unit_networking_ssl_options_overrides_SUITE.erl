@@ -27,7 +27,10 @@ groups() ->
           listener_value_is_preserved_when_not_overridden,
           bare_atom_socket_option_is_preserved,
           override_replaces_every_duplicate_listener_value,
-          keyfile_password_is_wrapped
+          keyfile_password_is_wrapped,
+          client_renegotiation_is_disabled_by_default,
+          client_renegotiation_override_wins,
+          client_renegotiation_is_not_added_for_tls13_only_override
         ]}
     ].
 
@@ -80,3 +83,17 @@ keyfile_password_is_wrapped(_Config) ->
     Password = proplists:get_value(password, Fixed),
     ?assert(is_function(Password, 0)),
     ?assertEqual("hunter2", Password()).
+
+client_renegotiation_is_disabled_by_default(_Config) ->
+    Fixed = rabbit_networking:fix_ssl_options([{port, 15676}]),
+    ?assertEqual(false, proplists:get_value(client_renegotiation, Fixed)).
+
+client_renegotiation_override_wins(_Config) ->
+    ok = application:set_env(rabbit, ssl_options_overrides, [{client_renegotiation, true}]),
+    Fixed = rabbit_networking:fix_ssl_options([{client_renegotiation, false}]),
+    ?assertEqual([true], [V || {client_renegotiation, V} <- Fixed]).
+
+client_renegotiation_is_not_added_for_tls13_only_override(_Config) ->
+    ok = application:set_env(rabbit, ssl_options_overrides, [{versions, ['tlsv1.3']}]),
+    Fixed = rabbit_networking:fix_ssl_options([{port, 15676}]),
+    ?assertNot(proplists:is_defined(client_renegotiation, Fixed)).
