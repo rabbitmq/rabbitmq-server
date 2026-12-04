@@ -18,9 +18,13 @@
 %% AMQP 1.0 §2.6.7
 -spec link_credit_snd(sequence_no(), uint(), sequence_no()) -> uint().
 link_credit_snd(DeliveryCountRcv, LinkCreditRcv, DeliveryCountSnd) ->
-    LinkCreditSnd = serial_number:diff(
-                      serial_number:add(DeliveryCountRcv, LinkCreditRcv),
-                      DeliveryCountSnd),
+    LinkCreditSnd = try serial_number:diff(
+                          serial_number:add(DeliveryCountRcv, LinkCreditRcv),
+                          DeliveryCountSnd)
+                    catch exit:{undefined_serial_diff, _, _} ->
+                              %% A client can send a delivery-count exactly 2^31 apart.
+                              0
+                    end,
     %% LinkCreditSnd can be negative when receiver decreases credits
     %% while messages are in flight. Maintain a floor of zero.
     max(0, LinkCreditSnd).

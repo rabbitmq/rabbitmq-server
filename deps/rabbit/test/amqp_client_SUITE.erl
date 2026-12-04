@@ -121,6 +121,7 @@ groups() ->
        resource_alarm_send_many,
        max_message_size_client_to_server,
        max_message_size_server_to_client,
+       reused_link_handle_stale_credit_reply,
        multi_transfer_empty_fragments,
        multi_transfer_max_message_size_exceeded,
        global_counters,
@@ -4858,6 +4859,53 @@ max_message_size_server_to_client(Config) ->
     #'queue.delete_ok'{} = amqp_channel:call(Ch, #'queue.delete'{queue = QName}),
     ok = rabbit_ct_client_helpers:close_connection_and_channel(Conn, Ch).
 
+reused_link_handle_stale_credit_reply(Config) ->
+    EmptyQ = <<"empty classic queue">>,
+    QuorumQ = <<"quorum queue">>,
+    {_, Session, LinkPair} = Init = init(Config),
+    {ok, #{type := <<"classic">>}} = rabbitmq_amqp_client:declare_queue(
+                                       LinkPair, EmptyQ, #{}),
+    {ok, #{type := <<"quorum">>}} = rabbitmq_amqp_client:declare_queue(
+                                      LinkPair, QuorumQ,
+                                      #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>}}}),
+    {ok, Sender} = amqp10_client:attach_sender_link(
+                     Session, <<"sender">>, rabbitmq_amqp_address:queue(QuorumQ)),
+    ok = wait_for_credit(Sender),
+    [ok = amqp10_client:send_msg(Sender, amqp10_msg:new(<<"t", N>>, <<"m">>, false))
+     || N <- lists:seq(1, 10)],
+    ok = wait_for_accepts(10),
+    ok = amqp10_client:detach_link(Sender),
+
+    Handle = 5,
+    Sock = raw_open_session(Config),
+    ok = gen_tcp:send(Sock, raw_receiver_attach(Handle, <<"r1">>, EmptyQ)),
+    ?assertMatch(#'v1_0.attach'{}, raw_recv_until(Sock, 'v1_0.attach')),
+    ok = gen_tcp:send(Sock, raw_flow(Handle, 0, 200, true)),
+    ?assertMatch(#'v1_0.flow'{delivery_count = {uint, 200}},
+                 raw_recv_until(Sock, 'v1_0.flow')),
+
+    %% The credit reply of the empty queue to the drain is still in the
+    %% session mailbox when the link on the same handle is attached to another queue.
+    ok = gen_tcp:send(Sock, [raw_flow(Handle, 200, 100, true),
+                             raw_frame(#'v1_0.detach'{handle = {uint, Handle},
+                                                      closed = true}),
+                             raw_receiver_attach(Handle, <<"r2">>, QuorumQ)]),
+    ?assertMatch(#'v1_0.detach'{}, raw_recv_until(Sock, 'v1_0.detach')),
+    ?assertMatch(#'v1_0.attach'{}, raw_recv_until(Sock, 'v1_0.attach')),
+    ?awaitMatch([<<"5.1">>],
+                [proplists:get_value(consumer_tag, Consumer)
+                 || Consumer <- rpc(Config, rabbit_amqqueue, consumers_all, [<<"/">>]),
+                    {resource, <<"/">>, queue, QuorumQ} =:= proplists:get_value(queue_name, Consumer)],
+                30_000),
+
+    ok = gen_tcp:send(Sock, raw_flow(Handle, 0, 1, false)),
+    ?assertEqual(1, raw_count_transfers(Sock, 1000)),
+
+    ok = gen_tcp:close(Sock),
+    ?assertMatch({ok, _}, rabbitmq_amqp_client:delete_queue(LinkPair, EmptyQ)),
+    ?assertMatch({ok, _}, rabbitmq_amqp_client:delete_queue(LinkPair, QuorumQ)),
+    ok = close(Init).
+
 multi_transfer_empty_fragments(Config) ->
     QName = atom_to_binary(?FUNCTION_NAME),
     {Conn, Ch} = rabbit_ct_client_helpers:open_connection_and_channel(Config),
@@ -9033,6 +9081,18 @@ assert_active_notification(_, _, <<"classic">>, _) ->
 
 %% A sender link on a plain socket, for frames that `amqp10_client` does not send.
 raw_attach_sender(Config, Address) ->
+    Sock = raw_open_session(Config),
+    ok = gen_tcp:send(Sock, raw_frame(#'v1_0.attach'{name = {utf8, <<"sender">>},
+                                                     handle = {uint, 0},
+                                                     role = false,
+                                                     source = #'v1_0.source'{},
+                                                     target = #'v1_0.target'{
+                                                                 address = {utf8, Address}},
+                                                     initial_delivery_count = {uint, 0}})),
+    #'v1_0.attach'{} = raw_recv(Sock),
+    Sock.
+
+raw_open_session(Config) ->
     Port = get_node_config(Config, 0, tcp_port_amqp),
     {ok, Sock} = gen_tcp:connect("localhost", Port, [binary, {active, false}]),
     ok = gen_tcp:send(Sock, <<"AMQP", 3, 1, 0, 0>>),
@@ -9051,15 +9111,42 @@ raw_attach_sender(Config, Address) ->
                                                     incoming_window = {uint, 1000},
                                                     outgoing_window = {uint, 1000}})),
     #'v1_0.begin'{} = raw_recv(Sock),
-    ok = gen_tcp:send(Sock, raw_frame(#'v1_0.attach'{name = {utf8, <<"sender">>},
-                                                     handle = {uint, 0},
-                                                     role = false,
-                                                     source = #'v1_0.source'{},
-                                                     target = #'v1_0.target'{
-                                                                 address = {utf8, Address}},
-                                                     initial_delivery_count = {uint, 0}})),
-    #'v1_0.attach'{} = raw_recv(Sock),
     Sock.
+
+raw_receiver_attach(Handle, Name, QueueName) ->
+    raw_frame(#'v1_0.attach'{name = {utf8, Name},
+                             handle = {uint, Handle},
+                             role = true,
+                             snd_settle_mode = ?V_1_0_SENDER_SETTLE_MODE_SETTLED,
+                             source = #'v1_0.source'{
+                                         address = {utf8, rabbitmq_amqp_address:queue(QueueName)}},
+                             target = #'v1_0.target'{}}).
+
+raw_flow(Handle, DeliveryCount, LinkCredit, Drain) ->
+    raw_frame(#'v1_0.flow'{next_incoming_id = {uint, 0},
+                           incoming_window = {uint, 1000},
+                           next_outgoing_id = {uint, 0},
+                           outgoing_window = {uint, 1000},
+                           handle = {uint, Handle},
+                           delivery_count = {uint, DeliveryCount},
+                           link_credit = {uint, LinkCredit},
+                           drain = Drain}).
+
+raw_count_transfers(Sock, Timeout) ->
+    raw_count_transfers(Sock, Timeout, 0).
+
+raw_count_transfers(Sock, Timeout, Count) ->
+    case gen_tcp:recv(Sock, 8, Timeout) of
+        {ok, <<Size:32, DOff:8, _Type:8, _Channel:16>>} ->
+            {ok, <<_:(DOff * 4 - 8)/binary, Body/binary>>} = gen_tcp:recv(Sock, Size - 8, Timeout),
+            case amqp10_framing:decode_bin(Body) of
+                [#'v1_0.transfer'{} | _] -> raw_count_transfers(Sock, Timeout, Count + 1);
+                [#'v1_0.end'{} = End | _] -> ct:fail({session_ended, End});
+                _ -> raw_count_transfers(Sock, Timeout, Count)
+            end;
+        {error, timeout} ->
+            Count
+    end.
 
 raw_frame(Performative) ->
     raw_frame(Performative, <<>>).

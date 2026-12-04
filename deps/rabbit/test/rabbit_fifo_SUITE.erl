@@ -388,6 +388,16 @@ credit_with_drained_test(Config) ->
                  Effects).
 
 
+credit_with_undefined_serial_difference_test(Config) ->
+    Cid = {?FUNCTION_NAME, self()},
+    State0 = test_init(test),
+    {State1, #{key := CKey}, _} = checkout(Config, ?LINE, Cid, {auto, {credited, 0}}, State0),
+    {State, _} = credit(Config, CKey, ?LINE, 256, 16#80000000 - 256, false, State1),
+    ?assertMatch(#rabbit_fifo{consumers = #{CKey := #consumer{credit = 0,
+                                                             delivery_count = 0}}},
+                 State).
+
+
 credit_and_drain_test(Config) ->
     Ctag = ?FUNCTION_NAME_B,
     Cid = {Ctag, self()},
