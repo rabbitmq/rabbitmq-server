@@ -45,6 +45,7 @@
 
 -define(QUEUE, lqueue).
 -define(MAX_PERMISSION_CACHE_SIZE, 12).
+-define(DEFAULT_MAX_PREFETCH_COUNT, 4000).
 -define(MAX_TRANSACTIONS, 16).
 -define(MAX_TRANSACTION_ACTIONS, 1024).
 -define(MAX_TRANSACTION_BODY_BYTES, 128 * 1024 * 1024).
@@ -894,15 +895,28 @@ server_header() ->
     {ok, Version} = application:get_key(rabbit, vsn),
     rabbit_misc:format("~ts/~ts", [Product, Version]).
 
-do_subscribe(Destination, DestHdr, Frame,
-             State0 = #state{subscriptions = Subs,
-                             cfg = #cfg{default_topic_exchange = DfltTopicEx},
-                             queue_consumers = QCons}) ->
+do_subscribe(Destination, DestHdr, Frame, State0) ->
     check_subscription_access(Destination, State0),
 
     {ok, {_Global, DefaultPrefetch}} = application:get_env(rabbit, default_consumer_prefetch),
-    Prefetch =
-        rabbit_stomp_frame:integer_header(Frame, ?HEADER_PREFETCH_COUNT, DefaultPrefetch),
+    MaxPrefetch = application:get_env(rabbitmq_stomp, max_prefetch_count,
+                                      ?DEFAULT_MAX_PREFETCH_COUNT),
+    case rabbit_stomp_frame:integer_header(Frame, ?HEADER_PREFETCH_COUNT) of
+        {ok, Prefetch} when Prefetch > MaxPrefetch ->
+            error("Invalid header",
+                  "~ts must not exceed ~b, got ~b",
+                  [?HEADER_PREFETCH_COUNT, MaxPrefetch, Prefetch],
+                  State0);
+        {ok, Prefetch} ->
+            do_subscribe(Destination, DestHdr, Frame, Prefetch, State0);
+        not_found ->
+            do_subscribe(Destination, DestHdr, Frame, DefaultPrefetch, State0)
+    end.
+
+do_subscribe(Destination, DestHdr, Frame, Prefetch,
+             State0 = #state{subscriptions = Subs,
+                             cfg = #cfg{default_topic_exchange = DfltTopicEx},
+                             queue_consumers = QCons}) ->
     %% io:format("Prefetch: ~p~n", [Prefetch]),
     {AckMode, IsMulti} = rabbit_stomp_util:ack_mode(Frame),
     Arguments = subscribe_arguments(Frame),
