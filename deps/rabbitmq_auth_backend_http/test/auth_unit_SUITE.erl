@@ -173,7 +173,7 @@ start_pool() ->
 stop_pool() ->
     Pid = whereis(http_auth_pool_sup),
     MRef = erlang:monitor(process, Pid),
-    exit(Pid, shutdown),
+    exit(Pid, kill),
     receive {'DOWN', MRef, process, Pid, _} -> ok end.
 
 start_http_auth_server(Port, Path, Users) ->
