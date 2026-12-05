@@ -207,6 +207,8 @@ create_super_stream_binding_keys_limit(Config) ->
                      || N <- lists:seq(0, 1000)])),
     http_put(Config, "/stream/super-streams/%2F/too-many-binding-keys",
              #{'binding-keys' => OverLimit}, ?BAD_REQUEST),
+    http_put(Config, "/stream/super-streams/%2F/max-binding-keys",
+             #{'binding-keys' => <<"1,2,3,4,5,6,7,8,9,10">>}, {group, '2xx'}),
     ok.
 
 stream_tracking_requires_vhost_access(Config) ->
