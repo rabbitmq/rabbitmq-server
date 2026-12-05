@@ -11,6 +11,8 @@ define PROJECT_ENV
 	    {vhost_path,    "http://localhost:8000/auth/vhost"},
 	    {resource_path, "http://localhost:8000/auth/resource"},
 	    {topic_path,    "http://localhost:8000/auth/topic"},
+	    {pool_size,          64},
+	    {max_get_query_size, 8192},
 	    {authorization_failure_disclosure, false}
 	  ]
 endef
