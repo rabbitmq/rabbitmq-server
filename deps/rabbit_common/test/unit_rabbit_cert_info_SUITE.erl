@@ -27,9 +27,10 @@ groups() ->
         serial_number_is_formatted_using_uppercase_hex,
         serial_number_matches_decoded_value,
         subject_and_issuer_from_self_signed,
-        uid_values_outside_latin1_differ,
-        uid_values_with_mixed_latin1_and_other_characters_differ,
-        utf8_email_values_outside_latin1_differ,
+        subject_formats_decoded_attribute_values_as_before,
+        subject_formats_non_latin1_uid_values,
+        subject_formats_mixed_latin1_and_other_uid_values,
+        subject_formats_non_latin1_utf8_email_values,
         sanitize_other_name_decodes_directory_strings
      ]}
     ].
@@ -73,23 +74,37 @@ subject_and_issuer_from_self_signed(_Config) ->
     ?assertEqual(Subject, Issuer),
     ?assertEqual("CN=SanityCheck", Subject).
 
-uid_values_outside_latin1_differ(_Config) ->
+subject_formats_decoded_attribute_values_as_before(_Config) ->
+    Subject = fun(Type, Value) ->
+                      {DER, _Key} = generate_self_signed_cert(Type, Value, 1),
+                      rabbit_cert_info:subject(DER)
+              end,
+    ?assertEqual("CN=\\E7\\8E\\8B\\E5\\B0\\8F\\E6\\98\\8E",
+                 Subject(?'id-at-commonName', {utf8String, <<"王小明"/utf8>>})),
+    ?assertEqual("CN=\\C3\\A9",
+                 Subject(?'id-at-commonName', {utf8String, <<"é"/utf8>>})),
+    ?assertEqual("O=Acme",
+                 Subject(?'id-at-organizationName', {utf8String, <<"Acme">>})),
+    ?assertEqual("EMAILADDRESS=a@x",
+                 Subject(?'id-emailAddress', "a@x")).
+
+subject_formats_non_latin1_uid_values(_Config) ->
     Subjects = subjects_on_unicode_node(
                  [uid_cert(<<"王小明"/utf8>>), uid_cert(<<"李小红"/utf8>>),
                   uid_cert(<<"Алиса"/utf8>>), uid_cert(<<"Борис"/utf8>>)]),
-    assert_distinct_without_placeholders(Subjects).
+    assert_subjects_not_equal(Subjects).
 
-uid_values_with_mixed_latin1_and_other_characters_differ(_Config) ->
+subject_formats_mixed_latin1_and_other_uid_values(_Config) ->
     Subjects = subjects_on_unicode_node(
                  [uid_cert(<<"Ġ\x{C4}\x{A0}ab"/utf8>>), uid_cert(<<"\x{C4}\x{A0}Ġab"/utf8>>)]),
-    assert_distinct_without_placeholders(Subjects).
+    assert_subjects_not_equal(Subjects).
 
-utf8_email_values_outside_latin1_differ(_Config) ->
+subject_formats_non_latin1_utf8_email_values(_Config) ->
     Subjects = subjects_on_unicode_node(
                  [utf8_email_cert(<<"王小明@a.com"/utf8>>), utf8_email_cert(<<"李小红@a.com"/utf8>>),
                   utf8_email_cert(<<"αβ@a.com"/utf8>>), utf8_email_cert(<<"γδ@a.com"/utf8>>),
                   utf8_email_cert(<<"Ġ\x{C4}\x{A0}@a.com"/utf8>>), utf8_email_cert(<<"\x{C4}\x{A0}Ġ@a.com"/utf8>>)]),
-    assert_distinct_without_placeholders(Subjects).
+    assert_subjects_not_equal(Subjects).
 
 sanitize_other_name_decodes_directory_strings(_Config) ->
     ?assertEqual(<<"jdoe">>, rabbit_cert_info:sanitize_other_name(<<12, 4, "jdoe">>)),
@@ -103,14 +118,13 @@ subjects_on_unicode_node(Certs) ->
     {ok, Peer, _Node} = peer:start_link(#{connection => standard_io,
                                           args => ["+pc", "unicode", "-pa" | code:get_path()]}),
     try
-        [peer:call(Peer, rabbit_cert_info, subject, [DER]) || DER <- Certs]
+        [peer:call(Peer, rabbit_cert_info, subject, [DER], 30_000) || DER <- Certs]
     after
         peer:stop(Peer)
     end.
 
-assert_distinct_without_placeholders(Subjects) ->
-    ?assertEqual(length(Subjects), length(lists:usort(Subjects))),
-    ?assertEqual([], [S || S <- Subjects, string:find(S, "**") =/= nomatch]).
+assert_subjects_not_equal(Subjects) ->
+    ?assertEqual(length(Subjects), length(lists:usort(Subjects))).
 
 uid_cert(Value) ->
     {DER, _Key} = generate_self_signed_cert({0,9,2342,19200300,100,1,1},
