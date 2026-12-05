@@ -26,7 +26,10 @@ groups() ->
         max_serial_number_length,
         serial_number_is_formatted_using_uppercase_hex,
         serial_number_matches_decoded_value,
-        subject_and_issuer_from_self_signed
+        subject_and_issuer_from_self_signed,
+        uid_values_outside_latin1_differ,
+        uid_values_with_mixed_latin1_and_other_characters_differ,
+        utf8_email_values_outside_latin1_differ
      ]}
     ].
 
@@ -69,15 +72,69 @@ subject_and_issuer_from_self_signed(_Config) ->
     ?assertEqual(Subject, Issuer),
     ?assertEqual("CN=SanityCheck", Subject).
 
+uid_values_outside_latin1_differ(_Config) ->
+    Subjects = subjects_on_unicode_node(
+                 [uid_cert(<<"王小明"/utf8>>), uid_cert(<<"李小红"/utf8>>),
+                  uid_cert(<<"Алиса"/utf8>>), uid_cert(<<"Борис"/utf8>>)]),
+    assert_distinct_without_placeholders(Subjects).
+
+uid_values_with_mixed_latin1_and_other_characters_differ(_Config) ->
+    Subjects = subjects_on_unicode_node(
+                 [uid_cert(<<"Ġ\x{C4}\x{A0}ab"/utf8>>), uid_cert(<<"\x{C4}\x{A0}Ġab"/utf8>>)]),
+    assert_distinct_without_placeholders(Subjects).
+
+utf8_email_values_outside_latin1_differ(_Config) ->
+    Subjects = subjects_on_unicode_node(
+                 [utf8_email_cert(<<"王小明@a.com"/utf8>>), utf8_email_cert(<<"李小红@a.com"/utf8>>),
+                  utf8_email_cert(<<"αβ@a.com"/utf8>>), utf8_email_cert(<<"γδ@a.com"/utf8>>),
+                  utf8_email_cert(<<"Ġ\x{C4}\x{A0}@a.com"/utf8>>), utf8_email_cert(<<"\x{C4}\x{A0}Ġ@a.com"/utf8>>)]),
+    assert_distinct_without_placeholders(Subjects).
+
 %% ------------------------------------------------------------------
 %% Helpers
 %% ------------------------------------------------------------------
 
+subjects_on_unicode_node(Certs) ->
+    {ok, Peer, _Node} = peer:start_link(#{connection => standard_io,
+                                          args => ["+pc", "unicode", "-pa" | code:get_path()]}),
+    try
+        [peer:call(Peer, rabbit_cert_info, subject, [DER]) || DER <- Certs]
+    after
+        peer:stop(Peer)
+    end.
+
+assert_distinct_without_placeholders(Subjects) ->
+    ?assertEqual(length(Subjects), length(lists:usort(Subjects))),
+    ?assertEqual([], [S || S <- Subjects, string:find(S, "**") =/= nomatch]).
+
+uid_cert(Value) ->
+    {DER, _Key} = generate_self_signed_cert({0,9,2342,19200300,100,1,1},
+                                            open_type(<<12, (byte_size(Value)), Value/binary>>),
+                                            1),
+    DER.
+
+utf8_email_cert(Value) ->
+    Len = byte_size(Value),
+    Placeholder = binary:copy(<<"x">>, Len),
+    {DER, _Key} = generate_self_signed_cert(?'id-emailAddress', binary_to_list(Placeholder), 1),
+    binary:replace(DER, <<22, Len, Placeholder/binary>>, <<12, Len, Value/binary>>, [global]).
+
+-if(?OTP_RELEASE >= 28).
+open_type(DER) -> {asn1_OPENTYPE, DER}.
+-else.
+open_type(DER) -> DER.
+-endif.
+
 generate_self_signed_cert(SubjectStr, Serial) ->
+    generate_self_signed_cert(?'id-at-commonName',
+                              {utf8String, list_to_binary(SubjectStr)},
+                              Serial).
+
+generate_self_signed_cert(Type, Value, Serial) ->
     Key = public_key:generate_key({namedCurve, secp256r1}),
     Subject = {rdnSequence, [[#'AttributeTypeAndValue'{
-                                  type = ?'id-at-commonName',
-                                  value = {utf8String, list_to_binary(SubjectStr)}}]]},
+                                  type = Type,
+                                  value = Value}]]},
     TBS = #'OTPTBSCertificate'{
         version = v3,
         serialNumber = Serial,
