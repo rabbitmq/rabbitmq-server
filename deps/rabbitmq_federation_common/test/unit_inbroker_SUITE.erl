@@ -30,7 +30,8 @@ groups() ->
           get_connection_name,
           ack_nack_unknown_delivery_tag,
           upstream_validation,
-          upstream_set_validation
+          upstream_set_validation,
+          start_conn_ch_closes_connections_on_setup_failure
         ]}
     ].
 
@@ -111,6 +112,30 @@ remove_credentials(Config) ->
     Test(<<"amqp://">>,  <<"localhost:5672/foo">>),
     Test(<<"amqps://">>, <<"localhost:5672/%2f">>),
     ok.
+
+start_conn_ch_closes_connections_on_setup_failure(Config) ->
+    ok = rabbit_ct_broker_helpers:rpc(
+           Config, 0, ?MODULE,
+           start_conn_ch_closes_connections_on_setup_failure1, []).
+
+start_conn_ch_closes_connections_on_setup_failure1() ->
+    Params = #amqp_params_direct{},
+    Upstream = #upstream{uris = [], ack_mode = 'on-confirm'},
+    UParams = #upstream_params{params = Params},
+    XName = rabbit_misc:r(<<"/">>, exchange, <<"fed.downstream">>),
+    Before = length(rabbit_direct:list()),
+    Fun = fun(_Conn, _Ch, _DConn, _DCh) ->
+                  {ok, _} = undefined_value()
+          end,
+    ?assertError(
+       {badmatch, undefined},
+       rabbit_federation_link_util:start_conn_ch(
+         Fun, Upstream, UParams, XName, undefined)),
+    ok = rabbit_ct_helpers:await_condition(
+           fun() -> length(rabbit_direct:list()) =:= Before end, 5000).
+
+undefined_value() ->
+    undefined.
 
 get_connection_name(Config) ->
     Amqqueue = rabbit_ct_broker_helpers:rpc(
