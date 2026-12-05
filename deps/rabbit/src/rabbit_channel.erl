@@ -864,7 +864,7 @@ send_reply(Reply, Content, State = #ch{cfg = #conf{writer_pid = WriterPid},
                                        pending_replies = {Count, Bytes}}) ->
     ok = rabbit_writer:send_command_and_ack(WriterPid, Reply, Content),
     State#ch{pending_replies = {Count + 1,
-                                Bytes + rabbit_writer:reply_size(Content)}}.
+                                Bytes + rabbit_writer:content_size(Content)}}.
 
 check_pending_replies(#ch{pending_replies = {Count, Bytes}})
   when Count >= ?MAX_PENDING_REPLIES ->
