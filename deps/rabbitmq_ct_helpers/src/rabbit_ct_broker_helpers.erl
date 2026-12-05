@@ -2291,7 +2291,7 @@ test_writer(Pid) ->
         {send_command_and_ack, Method, Content, Sender} ->
                                       Pid ! Method,
                                       Sender ! {writer_acks, self(), 1,
-                                                rabbit_writer:msg_size(Content)},
+                                                rabbit_writer:content_size(Content)},
                                       test_writer(Pid);
         shutdown                   -> ok
     end.
