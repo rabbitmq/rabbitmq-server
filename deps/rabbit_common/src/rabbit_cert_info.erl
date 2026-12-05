@@ -120,7 +120,7 @@ find_by_type(Type, {rdnSequence, RDNs}) ->
 
 
 -if (?OTP_RELEASE >= 28).
--define(M, 'PKIXAlgs-2009').
+-define(M, 'PKIX1Explicit-2009').
 -else.
 -define(M, 'OTP-PUB-KEY').
 -endif.
@@ -129,7 +129,7 @@ sanitize_other_name(Bin) when is_binary(Bin) ->
     %% We make a wild assumption about the types here
     %% but ASN.1 decoding functions in OTP only offer so much and SAN values
     %% are expected to be "string-like" by RabbitMQ
-    case ?M:decode('DirectoryString', Bin) of
+    case ?M:decode('X520name', Bin) of
         {ok, {_, Val}} -> Val;
         Other          -> Other
     end.

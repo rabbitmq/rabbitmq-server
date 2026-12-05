@@ -29,7 +29,8 @@ groups() ->
         subject_and_issuer_from_self_signed,
         uid_values_outside_latin1_differ,
         uid_values_with_mixed_latin1_and_other_characters_differ,
-        utf8_email_values_outside_latin1_differ
+        utf8_email_values_outside_latin1_differ,
+        sanitize_other_name_decodes_directory_strings
      ]}
     ].
 
@@ -89,6 +90,10 @@ utf8_email_values_outside_latin1_differ(_Config) ->
                   utf8_email_cert(<<"αβ@a.com"/utf8>>), utf8_email_cert(<<"γδ@a.com"/utf8>>),
                   utf8_email_cert(<<"Ġ\x{C4}\x{A0}@a.com"/utf8>>), utf8_email_cert(<<"\x{C4}\x{A0}Ġ@a.com"/utf8>>)]),
     assert_distinct_without_placeholders(Subjects).
+
+sanitize_other_name_decodes_directory_strings(_Config) ->
+    ?assertEqual(<<"jdoe">>, rabbit_cert_info:sanitize_other_name(<<12, 4, "jdoe">>)),
+    ?assertEqual("jdoe", rabbit_cert_info:sanitize_other_name(<<19, 4, "jdoe">>)).
 
 %% ------------------------------------------------------------------
 %% Helpers
