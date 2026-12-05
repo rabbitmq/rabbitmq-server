@@ -27,6 +27,13 @@
 
 -define(APP, rabbitmq_auth_backend_http).
 
+-define(POOL, http_auth_pool).
+
+-define(QS_SAFE(C), ((C >= $a andalso C =< $z) orelse
+                     (C >= $A andalso C =< $Z) orelse
+                     (C >= $0 andalso C =< $9) orelse
+                     C =:= $. orelse C =:= $- orelse C =:= $~ orelse C =:= $_)).
+
 %%--------------------------------------------------------------------
 
 description() ->
@@ -202,7 +209,7 @@ http_req(Path, Query) ->
     http_req(Path, Query, ?RETRY_ON_KEEPALIVE_CLOSED).
 
 http_req(Path, Query, Retry) ->
-    case do_http_req(Path, Query) of
+    case worker_pool:submit(?POOL, fun() -> do_http_req(Path, Query) end, reuse) of
         {error, socket_closed_remotely} ->
             %% HTTP keepalive connection can no longer be used. Retry the request.
             case Retry > 0 of
@@ -213,6 +220,18 @@ http_req(Path, Query, Retry) ->
     end.
 
 do_http_req(Path0, Query) ->
+    case application:get_env(?APP, http_method) of
+        {ok, get} ->
+            {ok, MaxSize} = application:get_env(?APP, max_get_query_size),
+            case byte_size(Query) > MaxSize of
+                true  -> {error, {query_too_long, byte_size(Query)}};
+                false -> do_http_req1(Path0, Query)
+            end;
+        _ ->
+            do_http_req1(Path0, Query)
+    end.
+
+do_http_req1(Path0, Query) ->
     URI = uri_parser:parse(Path0, [{port, 80}]),
     {host, Host} = lists:keyfind(host, 1, URI),
     {port, Port} = lists:keyfind(port, 1, URI),
@@ -220,7 +239,7 @@ do_http_req(Path0, Query) ->
     {ok, Method} = application:get_env(?APP, http_method),
     Request = case rabbit_data_coercion:to_atom(Method) of
         get  ->
-            Path = Path0 ++ "?" ++ Query,
+            Path = Path0 ++ "?" ++ binary_to_list(Query),
             %% Intentionally logs the full URL including credentials to aid HTTP service authors in debugging.
             ?LOG_DEBUG("auth_backend_http: GET ~ts", [Path]),
             {Path, [{"Host", HostHdr}]};
@@ -277,14 +296,29 @@ p(PathName) ->
     {ok, Path} = application:get_env(?APP, PathName),
     Path.
 
+-spec q([{atom() | binary(), term()}]) -> binary().
 q(Args) ->
-    string:join([escape(K, V) || {K, V} <- Args, not is_function(V)], "&").
+    iolist_to_binary(lists:join($&, [escape(K, V) || {K, V} <- Args, not is_function(V)])).
 
 escape(K, Map) when is_map(Map) ->
-    string:join([escape(rabbit_data_coercion:to_list(K) ++ "." ++ rabbit_data_coercion:to_list(Key), Value)
-        || {Key, Value} <- maps:to_list(Map), not is_function(Value)], "&");
+    lists:join($&, [escape(<<(rabbit_data_coercion:to_binary(K))/binary, $.,
+                             (rabbit_data_coercion:to_binary(Key))/binary>>, Value)
+                    || {Key, Value} <- maps:to_list(Map), not is_function(Value)]);
 escape(K, V) ->
-    rabbit_data_coercion:to_list(K) ++ "=" ++ rabbit_http_util:quote_plus(V).
+    [rabbit_data_coercion:to_binary(K), $=, quote_plus(V)].
+
+quote_plus(Bin) when is_binary(Bin) ->
+    << <<(quote_byte(C))/binary>> || <<C>> <= Bin >>;
+quote_plus(V) ->
+    list_to_binary(rabbit_http_util:quote_plus(V)).
+
+quote_byte(C) when ?QS_SAFE(C) -> <<C>>;
+quote_byte($\s)                -> <<$+>>;
+quote_byte(C) ->
+    <<$%, (hexdigit(C bsr 4)), (hexdigit(C band 16#0f))>>.
+
+hexdigit(N) when N < 10 -> $0 + N;
+hexdigit(N)             -> $A + N - 10.
 
 join_tags([])   -> "";
 join_tags(Tags) ->

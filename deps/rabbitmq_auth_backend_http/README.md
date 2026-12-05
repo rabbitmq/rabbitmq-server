@@ -184,6 +184,22 @@ In the [`advanced.config` format](https://www.rabbitmq.com/configure.html#advanc
 ]}
 ```
 
+## Limiting Request Size and Concurrency
+
+At most `pool_size` requests are sent to the HTTP service at the same time (64 by default),
+the rest wait for a free worker.
+
+With the `GET` method, credentials are part of the request URL. A request whose encoded query
+is larger than `max_get_query_size` bytes (8192 by default) is not sent and the operation is refused.
+The `POST` method is not subject to this limit.
+
+In `rabbitmq.conf`:
+
+```
+auth_http.pool_size = 64
+auth_http.max_get_query_size = 8192
+```
+
 ## Debugging
 
 [Enable debug logging](https://rabbitmq.com/logging.html#debug-logging) to see what the backend service receives.

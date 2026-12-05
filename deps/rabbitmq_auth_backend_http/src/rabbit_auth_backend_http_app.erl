@@ -22,4 +22,9 @@ stop(_State) ->
 %%----------------------------------------------------------------------------
 
 init([]) ->
-    {ok, {{one_for_one,3,10},[]}}.
+    {ok, PoolSize} = application:get_env(rabbitmq_auth_backend_http, pool_size),
+    Pool = #{id => http_auth_pool_sup,
+             start => {worker_pool_sup, start_link, [PoolSize, http_auth_pool]},
+             type => supervisor,
+             modules => [worker_pool_sup]},
+    {ok, {{one_for_one,3,10}, [Pool]}}.
