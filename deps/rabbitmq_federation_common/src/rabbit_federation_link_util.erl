@@ -42,14 +42,6 @@ start_conn_ch(Fun, OUpstream, OUParams,
     ConnName = get_connection_name(Upstream, UParams),
     case open_monitor(#amqp_params_direct{virtual_host = DownVHost}, ConnName) of
         {ok, DConn, DCh} ->
-            case Upstream#upstream.ack_mode of
-                'on-confirm' ->
-                    #'confirm.select_ok'{} =
-                        amqp_channel:call(DCh, #'confirm.select'{}),
-                    amqp_channel:register_confirm_handler(DCh, self());
-                _ ->
-                    ok
-            end,
             case open_monitor(UParams#upstream_params.params, ConnName) of
                 {ok, Conn, Ch} ->
                     %% Don't trap exits until we have established
@@ -57,6 +49,14 @@ start_conn_ch(Fun, OUpstream, OUParams,
                     %% that supervisor shutdown can terminate this
                     %% process immediately if it blocks during setup.
                     try
+                        case Upstream#upstream.ack_mode of
+                            'on-confirm' ->
+                                #'confirm.select_ok'{} =
+                                    amqp_channel:call(DCh, #'confirm.select'{}),
+                                amqp_channel:register_confirm_handler(DCh, self());
+                            _ ->
+                                ok
+                        end,
                         R = Fun(Conn, Ch, DConn, DCh),
                         ?LOG_INFO("Federation ~ts connected to ~ts",
                                   [rabbit_misc:rs(XorQName),
@@ -66,13 +66,18 @@ start_conn_ch(Fun, OUpstream, OUParams,
                           OUpstream, OUParams, XorQName, {running, Name}),
                         process_flag(trap_exit, true),
                         R
-                    catch exit:E ->
+                    catch Class:E:Stacktrace ->
                             %% terminate/2 will not get this, as we
                             %% have not put them in our state yet
                             ensure_connection_closed(DConn),
                             ensure_connection_closed(Conn),
-                            connection_error(remote_start, E,
-                                             OUpstream, OUParams, XorQName, State)
+                            case Class of
+                                exit ->
+                                    connection_error(remote_start, E,
+                                                     OUpstream, OUParams, XorQName, State);
+                                _ ->
+                                    erlang:raise(Class, E, Stacktrace)
+                            end
                     end;
                 E ->
                     ensure_connection_closed(DConn),
