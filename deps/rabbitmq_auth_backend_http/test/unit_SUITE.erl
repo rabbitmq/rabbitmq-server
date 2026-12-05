@@ -21,6 +21,7 @@ groups() ->
     [
         {parallel_tests, [], [
             query,
+            query_encoding,
             join_tags
         ]}
     ].
@@ -29,7 +30,7 @@ init_per_group(_, Config) -> Config.
 end_per_group(_, Config) -> Config.
 
 query(_Config) ->
-    ?assertEqual("username=guest&vhost=%2F&resource=topic&name=amp.topic&permission=write",
+    ?assertEqual(<<"username=guest&vhost=%2F&resource=topic&name=amp.topic&permission=write">>,
             rabbit_auth_backend_http:q([
                 {username,   <<"guest">>},
                 {vhost,      <<"/">>},
@@ -37,13 +38,19 @@ query(_Config) ->
                 {name,       <<"amp.topic">>},
                 {permission, write}])),
 
-    ?assertEqual("username=guest&routing_key=a.b.c&variable_map.username=guest&variable_map.vhost=other-vhost",
+    ?assertEqual(<<"username=guest&routing_key=a.b.c&variable_map.username=guest&variable_map.vhost=other-vhost">>,
         rabbit_auth_backend_http:q([
             {username,   <<"guest">>},
             {routing_key,<<"a.b.c">>},
             {variable_map, #{<<"username">> => <<"guest">>,
                              <<"vhost">>    => <<"other-vhost">>}
             }])).
+
+query_encoding(_Config) ->
+    Raw = list_to_binary(lists:seq(0, 255)),
+    Expected = list_to_binary(rabbit_http_util:quote_plus(Raw)),
+    ?assertEqual(<<"password=", Expected/binary>>,
+                 rabbit_auth_backend_http:q([{password, Raw}])).
 
 join_tags(_Config) ->
   ?assertEqual("management administrator custom",

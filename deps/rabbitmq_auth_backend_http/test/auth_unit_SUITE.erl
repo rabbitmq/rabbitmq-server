@@ -50,7 +50,8 @@ shared() ->
         grants_access_to_user_skipping_internal_authprops,
         grants_access_to_user_with_credentials_in_rabbit_auth_backend_http,
         grants_access_to_user_with_credentials_in_rabbit_auth_backend_cache,
-        grants_access_to_ssl_user_without_a_password
+        grants_access_to_ssl_user_without_a_password,
+        refuses_oversized_get_query
     ].
 
 init_per_suite(Config) ->
@@ -61,6 +62,7 @@ init_per_suite(Config) ->
         {denied_user, ?DENIED_USER}].
 
 init_per_group(over_http, Config) ->
+    start_pool(),
     configure_http_auth_backend("http", Config),
     {User1, Tuple1} = extractUserTuple(?ALLOWED_USER),
     {User2, Tuple2} = extractUserTuple(?ALLOWED_USER_WITH_EXTRA_CREDENTIALS),
@@ -68,6 +70,7 @@ init_per_group(over_http, Config) ->
     Config;
 
 init_per_group(over_https, Config) ->
+    start_pool(),
     configure_http_auth_backend("https", Config),
     {User1, Tuple1} = extractUserTuple(?ALLOWED_USER),
     {User2, Tuple2} = extractUserTuple(?ALLOWED_USER_2),    
@@ -92,9 +95,11 @@ end_per_suite(Config) ->
 
 end_per_group(over_http, Config) ->
     undo_configure_http_auth_backend("http", Config),
+    stop_pool(),
     stop_http_auth_server();
 end_per_group(over_https, Config) ->
     undo_configure_http_auth_backend("https", Config),
+    stop_pool(),
     stop_http_auth_server().
 
 grants_access_to_user(Config) ->
@@ -118,6 +123,12 @@ denies_access_to_user(Config) ->
     #{username := U, password := P} = ?config(denied_user, Config),
     ?assertMatch({refused, "Denied by the backing HTTP service", []},
                  rabbit_auth_backend_http:user_login_authentication(U, [{password, P}])).
+
+refuses_oversized_get_query(Config) ->
+    #{username := U} = ?config(allowed_user, Config),
+    Password = binary:copy(<<"x">>, 2048),
+    ?assertMatch({error, {query_too_long, _}},
+                 rabbit_auth_backend_http:user_login_authentication(U, [{password, Password}])).
 
 grants_access_to_user_passing_additional_required_authprops(Config) ->
     #{username := U, password := P, tags := T, client_id := ClientId} = ?config(allowed_user_with_extra_credentials, Config),
@@ -154,6 +165,17 @@ configure_http_auth_backend(Scheme, Config) ->
 undo_configure_http_auth_backend(Scheme, Config) ->
     [application:unset_env(rabbitmq_auth_backend_http, K) || {K, _V} <- generate_backend_config(Scheme, Config)].
 
+start_pool() ->
+    {ok, Pid} = worker_pool_sup:start_link(4, http_auth_pool),
+    unlink(Pid),
+    ok.
+
+stop_pool() ->
+    Pid = whereis(http_auth_pool_sup),
+    MRef = erlang:monitor(process, Pid),
+    exit(Pid, kill),
+    receive {'DOWN', MRef, process, Pid, _} -> ok end.
+
 start_http_auth_server(Port, Path, Users) ->
     {ok, _} = application:ensure_all_started(inets),
     {ok, _} = application:ensure_all_started(cowboy),
@@ -177,6 +199,7 @@ stop_http_auth_server() ->
 
 generate_backend_config(Scheme, Config) ->
     Config0 = [{http_method, get},
+               {max_get_query_size, 1024},
                {user_path, Scheme ++ "://localhost:" ++ integer_to_list(?AUTH_PORT) ++ ?USER_PATH},
                {vhost_path, Scheme ++ "://localhost:" ++ integer_to_list(?AUTH_PORT) ++ "/auth/vhost"},
                {resource_path, Scheme ++ "://localhost:" ++ integer_to_list(?AUTH_PORT) ++ "/auth/resource"},

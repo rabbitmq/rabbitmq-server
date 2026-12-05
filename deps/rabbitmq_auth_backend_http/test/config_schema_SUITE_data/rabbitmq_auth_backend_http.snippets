@@ -24,6 +24,21 @@
      {vhost_path,"http://some-server/auth/vhost"},
      {resource_path,"http://some-server/auth/resource"}]}],
   [rabbitmq_auth_backend_http]},
+ {pool_and_query_limits,
+  "auth_backends.1        = http
+   auth_http.user_path     = http://some-server/auth/user
+   auth_http.vhost_path    = http://some-server/auth/vhost
+   auth_http.resource_path = http://some-server/auth/resource
+   auth_http.pool_size = 16
+   auth_http.max_get_query_size = 4096",
+  [{rabbit,[{auth_backends,[rabbit_auth_backend_http]}]},
+   {rabbitmq_auth_backend_http,
+    [{user_path,"http://some-server/auth/user"},
+     {vhost_path,"http://some-server/auth/vhost"},
+     {resource_path,"http://some-server/auth/resource"},
+     {pool_size, 16},
+     {max_get_query_size, 4096}]}],
+  [rabbitmq_auth_backend_http]},
  {timeouts,
   "auth_backends.1        = http
    auth_http.user_path     = http://some-server/auth/user
