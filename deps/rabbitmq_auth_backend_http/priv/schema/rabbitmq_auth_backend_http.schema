@@ -23,6 +23,12 @@
 {mapping, "auth_http.connection_timeout", "rabbitmq_auth_backend_http.connection_timeout",
     [{datatype, integer}]}.
 
+{mapping, "auth_http.pool_size", "rabbitmq_auth_backend_http.pool_size",
+    [{datatype, integer}, {validators, ["non_zero_positive_integer"]}]}.
+
+{mapping, "auth_http.max_get_query_size", "rabbitmq_auth_backend_http.max_get_query_size",
+    [{datatype, integer}, {validators, ["non_zero_positive_integer"]}]}.
+
 {mapping, "auth_http.authorization_failure_disclosure", "rabbitmq_auth_backend_http.authorization_failure_disclosure", [
     {datatype, boolean}]}.
 
@@ -91,3 +97,6 @@ end}.
 %% names; this preserves the original accept-all behaviour.
 {validator, "uri", "URI string (no additional validation)",
  fun(_Uri) -> true end}.
+
+{validator, "non_zero_positive_integer", "number should be greater than zero",
+ fun(Int) when is_integer(Int) -> Int >= 1 end}.
