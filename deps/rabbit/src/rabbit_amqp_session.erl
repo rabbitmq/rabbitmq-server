@@ -3845,7 +3845,12 @@ new_consumer_tag(Handle, CtagsCreated) ->
 ctag_to_handle(Ctag) ->
     ctag_to_handle(Ctag, 0).
 
-<<<<<<< HEAD
+ctag_to_handle(<<$., _/binary>>, Handle) ->
+    Handle;
+ctag_to_handle(<<Digit, Rest/binary>>, Acc)
+  when Digit >= $0 andalso Digit =< $9 ->
+    ctag_to_handle(Rest, Acc * 10 + Digit - $0).
+
 queue_is_durable(?V_1_0_TERMINUS_DURABILITY_NONE) ->
     false;
 queue_is_durable(?V_1_0_TERMINUS_DURABILITY_CONFIGURATION) ->
@@ -3857,16 +3862,7 @@ queue_is_durable(undefined) ->
     %% [3.5.3]
     queue_is_durable(?V_1_0_TERMINUS_DURABILITY_NONE).
 
--spec remove_outgoing_link(link_handle() | rabbit_types:ctag(), Map, queue:queue()) ->
-=======
-ctag_to_handle(<<$., _/binary>>, Handle) ->
-    Handle;
-ctag_to_handle(<<Digit, Rest/binary>>, Acc)
-  when Digit >= $0 andalso Digit =< $9 ->
-    ctag_to_handle(Rest, Acc * 10 + Digit - $0).
-
 -spec remove_outgoing_link(rabbit_types:ctag(), Map, queue:queue()) ->
->>>>>>> ad13734 (Make AMQP consumer tags unique within a session)
     {Map, queue:queue()}
       when Map :: #{delivery_number() => #outgoing_unsettled{}}.
 remove_outgoing_link(Ctag, OutgoingUnsettledMap0, OutgoingPending0) ->
