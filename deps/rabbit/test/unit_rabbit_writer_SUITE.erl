@@ -8,6 +8,7 @@
 -module(unit_rabbit_writer_SUITE).
 
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("rabbit_common/include/rabbit.hrl").
 -include_lib("rabbit_common/include/rabbit_framing.hrl").
 
 -compile([export_all, nowarn_export_all]).
@@ -25,6 +26,7 @@ groups() ->
                           commands_are_acked_in_batches,
                           commands_with_content_are_acked_in_batches,
                           large_content_is_acked_immediately,
+                          encoded_properties_are_acked,
                           acks_go_to_the_sender_of_the_commands
                          ]}
     ].
@@ -65,6 +67,20 @@ large_content_is_acked_immediately(_Config) ->
     Content = rabbit_basic:build_content(#'P_basic'{}, Payload),
     ok = rabbit_writer:send_command_and_ack(Writer, Method, Content),
     ?assertEqual({1, byte_size(Payload)}, receive_acks(Writer)),
+    stop_writer(Writer, Client).
+
+encoded_properties_are_acked(_Config) ->
+    {Writer, Client} = start_writer(),
+    Method = #'basic.get_ok'{delivery_tag = 1, redelivered = false,
+                             exchange = <<>>, routing_key = <<"rk">>,
+                             message_count = 0},
+    Headers = [{<<"h">>, longstr, binary:copy(<<"x">>, 1_048_576)}],
+    Content = #content{properties_bin = PropsBin} =
+        rabbit_binary_generator:ensure_content_encoded(
+          rabbit_basic:build_content(#'P_basic'{headers = Headers}, <<"payload">>)),
+    ok = rabbit_writer:send_command_and_ack(Writer, Method, Content),
+    ?assertEqual({1, byte_size(PropsBin) + byte_size(<<"payload">>)},
+                 receive_acks(Writer)),
     stop_writer(Writer, Client).
 
 acks_go_to_the_sender_of_the_commands(_Config) ->
