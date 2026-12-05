@@ -120,7 +120,7 @@ find_by_type(Type, {rdnSequence, RDNs}) ->
 
 
 -if (?OTP_RELEASE >= 28).
--define(M, 'PKIXAlgs-2009').
+-define(M, 'PKIX1Explicit-2009').
 -else.
 -define(M, 'OTP-PUB-KEY').
 -endif.
@@ -129,7 +129,7 @@ sanitize_other_name(Bin) when is_binary(Bin) ->
     %% We make a wild assumption about the types here
     %% but ASN.1 decoding functions in OTP only offer so much and SAN values
     %% are expected to be "string-like" by RabbitMQ
-    case ?M:decode('DirectoryString', Bin) of
+    case ?M:decode('X520name', Bin) of
         {ok, {_, Val}} -> Val;
         Other          -> Other
     end.
@@ -213,7 +213,7 @@ format_asn1_value({generalTime,
 %% We appear to get an untagged value back for an ia5string
 %% (e.g. domainComponent).
 format_asn1_value(V) when is_list(V) ->
-    V;
+    binary_to_list(unicode:characters_to_binary(V));
 format_asn1_value(V) when is_binary(V) ->
     %% OTP does not decode some values when combined with an unknown
     %% type. That's probably wrong, so as a last ditch effort let's
@@ -224,10 +224,10 @@ format_asn1_value(V) when is_binary(V) ->
         {ST, S} = public_key:der_decode('DirectoryString', V),
         format_directory_string(ST, S)
     catch _:_ ->
-            rabbit_misc:format("~tp", [V])
+            rabbit_misc:format("~p", [V])
     end;
 format_asn1_value(V) ->
-    rabbit_misc:format("~tp", [V]).
+    rabbit_misc:format("~p", [V]).
 
 %% DirectoryString { INTEGER : maxSize } ::= CHOICE {
 %%     teletexString     TeletexString (SIZE (1..maxSize)),
