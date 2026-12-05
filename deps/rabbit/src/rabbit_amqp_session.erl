@@ -16,6 +16,7 @@
 -include_lib("amqp10_common/include/amqp10_filter.hrl").
 -include("rabbit_amqp.hrl").
 -include("rabbit_queue_type.hrl").
+-include("rabbit_global_counters.hrl").
 -include("mc.hrl").
 
 -rabbit_deprecated_feature(
@@ -70,6 +71,21 @@
 %% inflate both.
 -define(MAX_DEFERRAL_TOKEN_SIZE, 256).
 -define(MAX_MANAGEMENT_LINK_CREDIT, 8).
+-define(MAX_CONTROL_LINK_CREDIT, 8).
+-define(DEFAULT_TXN_MAX_OPERATIONS, 10_000).
+-define(DEFAULT_TXN_APPLY_TIMEOUT, 30_000).
+-define(TXN_COMMIT_ATTEMPTS, 3).
+-define(XA_CAPABILITY, {symbol, <<"rabbitmq:xa">>}).
+-define(XA_XID, <<"rabbitmq:xid">>).
+-define(XA_ANN_XIDS, {symbol, <<"x-opt-rabbitmq-xids">>}).
+-define(XA_ANN_MORE, {symbol, <<"x-opt-rabbitmq-more">>}).
+-define(XA_ERROR_DUPLICATE_ID, {symbol, <<"rabbitmq:xa:duplicate-id">>}).
+-define(XA_ERROR_PROTOCOL_ERROR, {symbol, <<"rabbitmq:xa:protocol-error">>}).
+-define(XA_ERROR_HEURISTIC_ROLLBACK, {symbol, <<"rabbitmq:xa:heuristic-rollback">>}).
+-define(XA_ERROR_HEURISTIC_COMMIT, {symbol, <<"rabbitmq:xa:heuristic-commit">>}).
+-define(XA_RECOVER_PAGE_SIZE, 100).
+%% A key in the process dictionary, see commit_txn/1.
+-define(TXN_COMMIT_ATTEMPTED, txn_commit_attempted).
 -define(MANAGEMENT_NODE_ADDRESS, <<"/management">>).
 -define(UINT_OUTGOING_WINDOW, {uint, ?UINT_MAX}).
 %% "The next-outgoing-id MAY be initialized to an arbitrary value" [2.5.6]
@@ -142,6 +158,9 @@
 -type transfer_frame_body() :: [Performative :: #'v1_0.transfer'{} |
                                 Payload :: iolist()].
 
+-type outcome() :: #'v1_0.accepted'{} | #'v1_0.rejected'{} |
+                   #'v1_0.released'{} | #'v1_0.modified'{}.
+
 -export_type([permission_cache/0,
               topic_permission_cache/0]).
 
@@ -150,7 +169,8 @@
           payload_fragments_rev :: [binary(),...],
           payload_size :: non_neg_integer(),
           delivery_id :: delivery_number(),
-          settled :: boolean()
+          settled :: boolean(),
+          txn_id :: undefined | rabbit_txn_log:txn_id()
          }).
 
 %% For AMQP management operations, we require a link pair as described in
@@ -198,7 +218,8 @@
           incoming_unconfirmed_map = #{} :: #{delivery_number() =>
                                               {#{rabbit_amqqueue:name() := ok},
                                                IsTransferSettled :: boolean(),
-                                               AtLeastOneQueueConfirmed :: boolean()}},
+                                               AtLeastOneQueueConfirmed :: boolean(),
+                                               undefined | rabbit_txn_log:txn_id()}},
           multi_transfer_msg :: undefined | #multi_transfer_msg{}
          }).
 
@@ -287,6 +308,74 @@
           link_name :: binary(),
           %% A large message can be split into multiple transfer frames.
           frames :: [transfer_frame_body(), ...]
+         }).
+
+%% Link from the transaction controller (client) to our coordinator [4.2].
+-record(control_link, {
+          handle :: link_handle(),
+          name :: binary(),
+          delivery_count :: sequence_no(),
+          credit :: rabbit_queue_type:credit(),
+          %% Whether errors can be sent with the rejected outcome.
+          %% Otherwise, the control link must be detached [4.2].
+          rejected_outcome :: boolean(),
+          %% The delivery ID of a declare received after the previous
+          %% transaction was discharged but before it had finished.
+          held_declare :: undefined | {delivery_number(),
+                                       undefined | rabbit_txn_log:xid()},
+          xa = false :: boolean()
+         }).
+
+%% Completion of an XA branch by Xid, which can arrive on any session, or of a
+%% transaction of this session that committed and outlived the apply timeout.
+-record(xa_completion, {
+          %% undefined once the reply has been sent.
+          delivery_id :: undefined | delivery_number(),
+          outcome :: commit | abort,
+          discharging :: #{rabbit_amqqueue:name() => ok},
+          %% false if a participant was not found. Our view of the metadata
+          %% store can lag behind, so the sweep of the log decides instead.
+          forget :: boolean(),
+          timer :: reference()
+         }).
+
+-record(txn, {
+          id :: rabbit_txn_log:txn_id(),
+          %% A transaction is:
+          %% * committing once it has been discharged with fail = false
+          %% * committed once the commit record has been written
+          %% * aborting while the participants apply the abort.
+          %% An XA branch is `preparing` after `xa-prepare`, and
+          %% `preparing_queues` while its participants prepare.
+          status = open :: open | rollback_only | committing | committed | aborting |
+                           preparing | preparing_queues,
+          %% Set for an XA branch.
+          xid :: undefined | rabbit_txn_log:xid(),
+          rollback_reason :: undefined | #'v1_0.error'{},
+          %% Queues that have been sent transactional work.
+          participants = #{} :: #{rabbit_amqqueue:name() => ok},
+          %% Transactional work that not all queues have confirmed yet. A
+          %% settlement maps to its queue.
+          unconfirmed = #{} :: #{{link_handle(), delivery_number()} => ok,
+                                 {settle, rabbit_types:ctag(), integer()} =>
+                                     rabbit_amqqueue:name()},
+          %% Participants that have not applied the outcome yet.
+          discharging = #{} :: #{rabbit_amqqueue:name() => ok},
+          %% false if a participant went down after the commit record, so that
+          %% the sweep of the log decides whether it has applied the commit.
+          forget = true :: boolean(),
+          num_ops = 0 :: non_neg_integer(),
+          %% Deliveries retired in this transaction. They are removed from
+          %% outgoing_unsettled_map until the outcome is decided.
+          retired = #{} :: #{delivery_number() =>
+                             {#outgoing_unsettled{},
+                              ClientSettled :: boolean(),
+                              outcome()}},
+          discharged = false :: boolean(),
+          %% Delivery ID of the discharge transfer on the control link
+          %% until we have replied to the discharge.
+          discharge_id :: undefined | delivery_number(),
+          timer :: reference()
          }).
 
 -record(cfg, {
@@ -400,6 +489,10 @@
           incoming_management_links = #{} :: #{link_handle() => #management_link{}},
           outgoing_management_links = #{} :: #{link_handle() => #management_link{}},
 
+          %% At most one control link and one transaction per session.
+          control_link :: undefined | #control_link{},
+          txn :: undefined | #txn{},
+
           %% TRANSFER delivery IDs published to consuming clients but not yet acknowledged by clients.
           outgoing_unsettled_map = #{} :: #{delivery_number() => #outgoing_unsettled{}},
 
@@ -408,8 +501,10 @@
           stashed_rejected = [] :: [{rejected,
                                      rabbit_amqqueue:name(),
                                      rabbit_queue_type:reject_reason(),
-                                     [delivery_number(),...]}],
-          stashed_settled = [] :: [{settled, rabbit_amqqueue:name(), [delivery_number(),...]}],
+                                     [{link_handle(), delivery_number()},...]}],
+          stashed_settled = [] :: [{settled,
+                                    rabbit_amqqueue:name(),
+                                    [{link_handle(), delivery_number()},...]}],
           %% Classic queues that are down.
           stashed_down = []:: [rabbit_amqqueue:name()],
           %% Queues that got deleted.
@@ -419,6 +514,7 @@
                                                rabbit_amqqueue:msg_id()} => true},
 
           queue_states = rabbit_queue_type:init() :: rabbit_queue_type:state(),
+          xa_completions = #{} :: #{rabbit_txn_log:txn_id() => #xa_completion{}},
           permission_cache = [] :: permission_cache(),
           topic_permission_cache = [] :: topic_permission_cache()
          }).
@@ -532,7 +628,8 @@ init({ReaderPid, WriterPid, ChannelNum, MaxFrameSize, User, Vhost, ContainerId, 
 terminate(_Reason, #state{incoming_links = IncomingLinks,
                           outgoing_links = OutgoingLinks,
                           queue_states = QStates,
-                          cfg = Cfg}) ->
+                          cfg = Cfg} = State) ->
+    ok = abort_txn_on_terminate(State),
     maps:foreach(
       fun (_, Link) ->
               rabbit_global_counters:publisher_deleted(?PROTOCOL),
@@ -578,6 +675,18 @@ handle_info(timeout, State) ->
 handle_info({bump_credit, Msg}, State) ->
     %% We are receiving credit from the writer proc.
     credit_flow:handle_bump_msg(Msg),
+    noreply(State);
+handle_info({txn_timeout, TxnId}, State0) ->
+    {Frames, State} = handle_txn_timeout(TxnId, State0),
+    send_frames(Frames, State),
+    noreply(State);
+handle_info({txn_apply_timeout, TxnId}, State0) ->
+    {Frames, State} = handle_txn_apply_timeout(TxnId, State0),
+    send_frames(Frames, State),
+    noreply(State);
+handle_info({xa_apply_timeout, TxnId}, State0) ->
+    {Frames, State} = handle_xa_apply_timeout(TxnId, State0),
+    send_frames(Frames, State),
     noreply(State);
 handle_info({{'DOWN', QName}, _MRef, process, QPid, Reason},
             #state{queue_states = QStates0,
@@ -714,15 +823,24 @@ noreply_coalesce(#state{outgoing_pending = Pending} = State) ->
     end.
 
 noreply(State0) ->
-    State = send_buffered(State0),
-    {noreply, State}.
+    try send_buffered(State0) of
+        State ->
+            {noreply, State}
+    catch exit:#'v1_0.error'{} = Error ->
+              log_error_and_close_session(Error, State0)
+    end.
 
 reply(Reply, State0) ->
-    State = send_buffered(State0),
-    {reply, Reply, State}.
+    try send_buffered(State0) of
+        State ->
+            {reply, Reply, State}
+    catch exit:#'v1_0.error'{} = Error ->
+              log_error_and_close_session(Error, State0)
+    end.
 
 send_buffered(State0) ->
-    State = send_delivery_state_changes(State0),
+    State1 = send_delivery_state_changes(State0),
+    State = send_txn_frames(State1),
     send_pending(State).
 
 send_delivery_state_changes(#state{stashed_rejected = [],
@@ -737,27 +855,29 @@ send_delivery_state_changes(State0 = #state{cfg = #cfg{writer_pid = Writer,
                                                        max_link_credit = MaxLinkCredit}}) ->
     %% Order is important:
     %% 1. Process queue rejections.
-    {RejectedIds, GrantCredits0, State1} = handle_stashed_rejected(State0),
+    {RejectedIds, TxnDone0, GrantCredits0, State1} = handle_stashed_rejected(State0),
     maps:foreach(fun({QNameBin, Reason}, Ids) ->
                          Rejected = rejected(QNameBin, Reason),
                          send_dispositions(Ids, Rejected, ?AMQP_ROLE_RECEIVER,
                                            true, Writer, ChannelNum)
                  end, RejectedIds),
     %% 2. Process queue confirmations.
-    {AcceptedIds0, GrantCredits1, State2} = handle_stashed_settled(GrantCredits0, State1),
+    {AcceptedIds0, TxnDone1, GrantCredits1, State2} =
+        handle_stashed_settled(GrantCredits0, TxnDone0, State1),
     %% 3. Process unavailable classic queues.
     {DetachFrames0, State3} = handle_stashed_down(State2),
     %% 4. Process queue deletions.
-    {ReleasedIds, AcceptedIds1, DetachFrames, GrantCredits,
-     State4} = handle_stashed_eol(DetachFrames0, GrantCredits1, State3),
+    {ReleasedIds, AcceptedIds1, TxnDone, DetachFrames, GrantCredits,
+     State4} = handle_stashed_eol(DetachFrames0, GrantCredits1, TxnDone1, State3),
     send_dispositions(ReleasedIds, #'v1_0.released'{}, ?AMQP_ROLE_RECEIVER,
                       true, Writer, ChannelNum),
     AcceptedIds = AcceptedIds1 ++ AcceptedIds0,
     send_dispositions(AcceptedIds, #'v1_0.accepted'{}, ?AMQP_ROLE_RECEIVER,
                       true, Writer, ChannelNum),
     rabbit_global_counters:messages_confirmed(?PROTOCOL, length(AcceptedIds)),
+    State5 = txn_work_done(TxnDone, State4),
     %% 5. Process consumer timeouts
-    {TimeoutReleasedIds, State} = handle_stashed_consumer_timeout(State4),
+    {TimeoutReleasedIds, State} = handle_stashed_consumer_timeout(State5),
     send_dispositions(TimeoutReleasedIds, #'v1_0.released'{}, ?AMQP_ROLE_SENDER,
                       false, Writer, ChannelNum),
     %% Send DETACH frames after DISPOSITION frames such that
@@ -773,34 +893,38 @@ send_delivery_state_changes(State0 = #state{cfg = #cfg{writer_pid = Writer,
     State.
 
 handle_stashed_rejected(#state{stashed_rejected = []} = State) ->
-    {#{}, #{}, State};
+    {#{}, [], #{}, State};
 handle_stashed_rejected(#state{cfg = #cfg{max_link_credit = MaxLinkCredit},
                                stashed_rejected = Actions,
                                incoming_links = Links} = State0) ->
-    {Ids, GrantCredits, Ls} =
+    {Ids, TxnDone, GrantCredits, Ls} =
     lists:foldl(
       fun({rejected, #resource{name = QNameBin}, Reason, Correlations}, Accum) ->
               lists:foldl(
-                fun({HandleInt, DeliveryId}, {Ids0, GrantCreds0, Links0} = Acc) ->
+                fun({HandleInt, DeliveryId}, {Ids0, TxnDone0, GrantCreds0, Links0} = Acc) ->
                         case Links0 of
                             #{HandleInt := Link0 = #incoming_link{incoming_unconfirmed_map = U0}} ->
                                 case maps:take(DeliveryId, U0) of
-                                    {{_, Settled, _}, U} ->
-                                        Ids1 = case Settled of
-                                                   true ->
-                                                       Ids0;
-                                                   false ->
-                                                       maps:update_with(
-                                                         {QNameBin, Reason},
-                                                         fun(L) -> [DeliveryId | L] end,
-                                                         [DeliveryId],
-                                                         Ids0)
-                                               end,
+                                    {{_, Settled, _, TxnId}, U} ->
+                                        {Ids1, TxnDone1} =
+                                        case TxnId of
+                                            undefined when Settled ->
+                                                {Ids0, TxnDone0};
+                                            undefined ->
+                                                {maps:update_with(
+                                                   {QNameBin, Reason},
+                                                   fun(L) -> [DeliveryId | L] end,
+                                                   [DeliveryId],
+                                                   Ids0), TxnDone0};
+                                            _ ->
+                                                {Ids0, [{TxnId, {HandleInt, DeliveryId}, Settled,
+                                                         {rejected, QNameBin, Reason}} | TxnDone0]}
+                                        end,
                                         Link1 = Link0#incoming_link{incoming_unconfirmed_map = U},
                                         {Link, GrantCreds} = maybe_grant_link_credit(
                                                                MaxLinkCredit, HandleInt,
                                                                Link1, GrantCreds0),
-                                        {Ids1, GrantCreds, maps:update(HandleInt, Link, Links0)};
+                                        {Ids1, TxnDone1, GrantCreds, maps:update(HandleInt, Link, Links0)};
                                     error ->
                                         Acc
                                 end;
@@ -808,47 +932,54 @@ handle_stashed_rejected(#state{cfg = #cfg{max_link_credit = MaxLinkCredit},
                                 Acc
                         end
                 end, Accum, Correlations)
-      end, {#{}, #{}, Links}, Actions),
+      end, {#{}, [], #{}, Links}, Actions),
 
     State = State0#state{stashed_rejected = [],
                          incoming_links = Ls},
-    {Ids, GrantCredits, State}.
+    {Ids, TxnDone, GrantCredits, State}.
 
-handle_stashed_settled(GrantCredits, #state{stashed_settled = []} = State) ->
-    {[], GrantCredits, State};
-handle_stashed_settled(GrantCredits0, #state{cfg = #cfg{max_link_credit = MaxLinkCredit},
-                                             stashed_settled = Actions,
-                                             incoming_links = Links} = State0) ->
-    {Ids, GrantCredits, Ls} =
+handle_stashed_settled(GrantCredits, TxnDone, #state{stashed_settled = []} = State) ->
+    {[], TxnDone, GrantCredits, State};
+handle_stashed_settled(GrantCredits0, TxnDone0,
+                       #state{cfg = #cfg{max_link_credit = MaxLinkCredit},
+                              stashed_settled = Actions,
+                              incoming_links = Links} = State0) ->
+    {Ids, TxnDone, GrantCredits, Ls} =
     lists:foldl(
       fun({settled, QName, Correlations}, Accum) ->
               lists:foldl(
-                fun({HandleInt, DeliveryId}, {Ids0, GrantCreds0, Links0} = Acc) ->
+                fun({HandleInt, DeliveryId}, {Ids0, TxnDone1, GrantCreds0, Links0} = Acc) ->
                         case Links0 of
                             #{HandleInt := Link0 = #incoming_link{incoming_unconfirmed_map = U0}} ->
                                 case maps:take(DeliveryId, U0) of
-                                    {{#{QName := _} = Qs, Settled, _}, U1} ->
+                                    {{#{QName := _} = Qs, Settled, _, TxnId}, U1} ->
                                         UnconfirmedQs = map_size(Qs),
-                                        {Ids2, U} =
+                                        {Ids2, TxnDone2, U} =
                                         if UnconfirmedQs =:= 1 ->
                                                %% last queue confirmed
-                                               Ids1 = case Settled of
-                                                          true -> Ids0;
-                                                          false -> [DeliveryId | Ids0]
-                                                      end,
-                                               {Ids1, U1};
+                                               case TxnId of
+                                                   undefined when Settled ->
+                                                       {Ids0, TxnDone1, U1};
+                                                   undefined ->
+                                                       {[DeliveryId | Ids0], TxnDone1, U1};
+                                                   _ ->
+                                                       {Ids0,
+                                                        [{TxnId, {HandleInt, DeliveryId}, Settled, accepted}
+                                                         | TxnDone1],
+                                                        U1}
+                                               end;
                                            UnconfirmedQs > 1 ->
                                                U2 = maps:update(
                                                       DeliveryId,
-                                                      {maps:remove(QName, Qs), Settled, true},
+                                                      {maps:remove(QName, Qs), Settled, true, TxnId},
                                                       U0),
-                                               {Ids0, U2}
+                                               {Ids0, TxnDone1, U2}
                                         end,
                                         Link1 = Link0#incoming_link{incoming_unconfirmed_map = U},
                                         {Link, GrantCreds} = maybe_grant_link_credit(
                                                                MaxLinkCredit, HandleInt,
                                                                Link1, GrantCreds0),
-                                        {Ids2, GrantCreds, maps:update(HandleInt, Link, Links0)};
+                                        {Ids2, TxnDone2, GrantCreds, maps:update(HandleInt, Link, Links0)};
                                     _ ->
                                         Acc
                                 end;
@@ -856,11 +987,11 @@ handle_stashed_settled(GrantCredits0, #state{cfg = #cfg{max_link_credit = MaxLin
                                 Acc
                         end
                 end, Accum, Correlations)
-      end, {[], GrantCredits0, Links}, Actions),
+      end, {[], TxnDone0, GrantCredits0, Links}, Actions),
 
     State = State0#state{stashed_settled = [],
                          incoming_links = Ls},
-    {Ids, GrantCredits, State}.
+    {Ids, TxnDone, GrantCredits, State}.
 
 %% When a consumer did not settle in time, the queue releases the messages and notifies us.
 %% We send DISPOSITION(released, settled=false) to the client. When the client settles back
@@ -931,75 +1062,87 @@ handle_stashed_down(#state{stashed_down = QNames,
                                           Accum
                                   end, Acc, OutgoingLinks1)
                 end, {[], OutgoingLinks0}, QNames),
-    State = State0#state{stashed_down = [],
-                         outgoing_links = OutgoingLinks},
-    {DetachFrames, State}.
+    State1 = State0#state{stashed_down = [],
+                          outgoing_links = OutgoingLinks},
+    State = lists:foldl(fun txn_participant_down/2, State1, QNames),
+    {DetachFrames, txn_outgoing_link_removed(State)}.
 
-handle_stashed_eol(DetachFrames, GrantCredits, #state{stashed_eol = []} = State) ->
-    {[], [], DetachFrames, GrantCredits, State};
-handle_stashed_eol(DetachFrames0, GrantCredits0, #state{cfg = #cfg{max_link_credit = MaxLinkCredit},
-                                                        stashed_eol = Eols} = State0) ->
-    {ReleasedIs, AcceptedIds, DetachFrames, GrantCredits, State1} =
-    lists:foldl(fun(QName, {RIds0, AIds0, DetachFrames1, GrantCreds0, S0 = #state{incoming_links = Links0,
-                                                                                  queue_states = QStates0}}) ->
-                        {RIds, AIds, GrantCreds1, Links} = settle_eol(
-                                                             QName, MaxLinkCredit,
-                                                             {RIds0, AIds0, GrantCreds0, Links0}),
+handle_stashed_eol(DetachFrames, GrantCredits, TxnDone, #state{stashed_eol = []} = State) ->
+    {[], [], TxnDone, DetachFrames, GrantCredits, State};
+handle_stashed_eol(DetachFrames0, GrantCredits0, TxnDone0,
+                   #state{cfg = #cfg{max_link_credit = MaxLinkCredit},
+                          stashed_eol = Eols} = State0) ->
+    {ReleasedIs, AcceptedIds, TxnDone, DetachFrames, GrantCredits, State1} =
+    lists:foldl(fun(QName, {RIds0, AIds0, TxnDone1, DetachFrames1, GrantCreds0,
+                            S0 = #state{incoming_links = Links0,
+                                        queue_states = QStates0}}) ->
+                        {RIds, AIds, TxnDone2, GrantCreds1, Links} =
+                            settle_eol(QName, MaxLinkCredit,
+                                       {RIds0, AIds0, TxnDone1, GrantCreds0, Links0}),
                         QStates = rabbit_queue_type:remove(QName, QStates0),
                         S1 = S0#state{incoming_links = Links,
                                       queue_states = QStates},
-                        {DetachFrames2, GrantCreds, S} = destroy_links(QName, DetachFrames1, GrantCreds1, S1),
-                        {RIds, AIds, DetachFrames2, GrantCreds, S}
-                end, {[], [], DetachFrames0, GrantCredits0, State0}, Eols),
+                        S2 = txn_participant_deleted(QName, S1),
+                        {DetachFrames2, GrantCreds, S} = destroy_links(QName, DetachFrames1, GrantCreds1, S2),
+                        {RIds, AIds, TxnDone2, DetachFrames2, GrantCreds, S}
+                end, {[], [], TxnDone0, DetachFrames0, GrantCredits0, State0}, Eols),
 
     State = State1#state{stashed_eol = []},
-    {ReleasedIs, AcceptedIds, DetachFrames, GrantCredits, State}.
+    {ReleasedIs, AcceptedIds, TxnDone, DetachFrames, GrantCredits, State}.
 
-settle_eol(QName, MaxLinkCredit, {_ReleasedIds, _AcceptedIds, _GrantCredits, Links} = Acc) ->
+settle_eol(QName, MaxLinkCredit, {_ReleasedIds, _AcceptedIds, _TxnDone, _GrantCredits, Links} = Acc) ->
     maps:fold(fun(HandleInt,
                   #incoming_link{incoming_unconfirmed_map = U0} = Link0,
-                  {RelIds0, AcceptIds0, GrantCreds0, Links0}) ->
-                      {RelIds, AcceptIds, U} = settle_eol0(QName, {RelIds0, AcceptIds0, U0}),
+                  {RelIds0, AcceptIds0, TxnDone0, GrantCreds0, Links0}) ->
+                      {RelIds, AcceptIds, TxnDone, U} =
+                          settle_eol0(QName, HandleInt, {RelIds0, AcceptIds0, TxnDone0, U0}),
                       Link1 = Link0#incoming_link{incoming_unconfirmed_map = U},
                       {Link, GrantCreds} = maybe_grant_link_credit(
                                              MaxLinkCredit, HandleInt, Link1, GrantCreds0),
                       Links1 = maps:update(HandleInt,
                                            Link,
                                            Links0),
-                      {RelIds, AcceptIds, GrantCreds, Links1}
+                      {RelIds, AcceptIds, TxnDone, GrantCreds, Links1}
               end, Acc, Links).
 
-settle_eol0(QName, {_ReleasedIds, _AcceptedIds, UnconfirmedMap} = Acc) ->
+settle_eol0(QName, HandleInt, {_ReleasedIds, _AcceptedIds, _TxnDone, UnconfirmedMap} = Acc) ->
     maps:fold(
       fun(DeliveryId,
-          {#{QName := _} = Qs, Settled, AtLeastOneQueueConfirmed},
-          {RelIds, AcceptIds, U0}) ->
+          {#{QName := _} = Qs, Settled, AtLeastOneQueueConfirmed, TxnId},
+          {RelIds, AcceptIds, TxnDone, U0}) ->
               UnconfirmedQs = map_size(Qs),
               if UnconfirmedQs =:= 1 ->
                      %% The last queue that this delivery ID was waiting a confirm for got deleted.
                      U = maps:remove(DeliveryId, U0),
-                     case Settled of
-                         true ->
-                             {RelIds, AcceptIds, U};
-                         false ->
+                     case TxnId of
+                         undefined when Settled ->
+                             {RelIds, AcceptIds, TxnDone, U};
+                         undefined ->
                              case AtLeastOneQueueConfirmed of
                                  true ->
                                      %% Since at least one queue confirmed this message, we reply to
                                      %% the client with ACCEPTED. This allows e.g. for large fanout
                                      %% scenarios where temporary target queues are deleted
                                      %% (think about an MQTT subscriber disconnects).
-                                     {RelIds, [DeliveryId | AcceptIds], U};
+                                     {RelIds, [DeliveryId | AcceptIds], TxnDone, U};
                                  false ->
                                      %% Since no queue confirmed this message, we reply to the client
                                      %% with RELEASED. (The client can then re-publish this message.)
-                                     {[DeliveryId | RelIds], AcceptIds, U}
-                             end
+                                     {[DeliveryId | RelIds], AcceptIds, TxnDone, U}
+                             end;
+                         _ ->
+                             Outcome = case AtLeastOneQueueConfirmed of
+                                           true -> accepted;
+                                           false -> released
+                                       end,
+                             {RelIds, AcceptIds,
+                              [{TxnId, {HandleInt, DeliveryId}, Settled, Outcome} | TxnDone], U}
                      end;
                  UnconfirmedQs > 1 ->
                      U = maps:update(DeliveryId,
-                                     {maps:remove(QName, Qs), Settled, AtLeastOneQueueConfirmed},
+                                     {maps:remove(QName, Qs), Settled, AtLeastOneQueueConfirmed, TxnId},
                                      U0),
-                     {RelIds, AcceptIds, U}
+                     {RelIds, AcceptIds, TxnDone, U}
               end;
          (_, _, A) ->
               A
@@ -1028,7 +1171,7 @@ destroy_links(#resource{kind = queue,
                          outgoing_links = OutgoingLinks,
                          outgoing_unsettled_map = Unsettled,
                          outgoing_pending = Pending},
-    {Frames, GrantCredits, State}.
+    {Frames, GrantCredits, txn_outgoing_link_removed(State)}.
 
 destroy_incoming_link(Handle,
                       Link = #incoming_link{queue_name_bin = QNameBin},
@@ -1088,6 +1231,11 @@ disposition(DeliveryState, First, Last, Role, Settled) ->
                         last = Last1}.
 
 handle_frame({Performative = #'v1_0.transfer'{handle = ?UINT(Handle)}, Payload},
+             State0 = #state{control_link = #control_link{handle = Handle}}) ->
+    {Flows, State1} = session_flow_control_received_transfer(State0),
+    {Reply, State} = control_link_transfer(Performative, Payload, State1),
+    reply_frames(Reply ++ Flows, State);
+handle_frame({Performative = #'v1_0.transfer'{handle = ?UINT(Handle)}, Payload},
              State0 = #state{incoming_links = IncomingLinks}) ->
     {Flows, State1} = session_flow_control_received_transfer(State0),
 
@@ -1101,10 +1249,12 @@ handle_frame({Performative = #'v1_0.transfer'{handle = ?UINT(Handle)}, Payload},
                     %% "When an error occurs at a link endpoint, the endpoint MUST be detached
                     %% with appropriate error information supplied in the error field of the
                     %% detach frame. The link endpoint MUST then be destroyed." [2.6.5]
-                    {Reply0, State1#state{incoming_links = maps:remove(Handle, IncomingLinks)}}
+                    State2 = State1#state{incoming_links = maps:remove(Handle, IncomingLinks)},
+                    {Reply0, txn_transfer_failed(Performative, Link0, State2)}
             catch {link_error, Error} ->
                       Detach = detach(Handle, Link0, Error),
-                      {[Detach], State1#state{incoming_links = maps:remove(Handle, IncomingLinks)}}
+                      State2 = State1#state{incoming_links = maps:remove(Handle, IncomingLinks)},
+                      {[Detach], txn_transfer_failed(Performative, Link0, State2)}
             end;
         _ ->
             incoming_mgmt_link_transfer(Performative, Payload, State1)
@@ -1137,13 +1287,15 @@ handle_frame(#'v1_0.flow'{handle = Handle} = Flow,
                 %% for the local link endpoint associated with the given handle." [2.7.4]
                 case OutgoingLinks of
                     #{HandleInt := OutgoingLink} ->
-                        handle_outgoing_link_flow_control(OutgoingLink, Flow, State);
+                        outgoing_link_flow(OutgoingLink, Flow, State);
                     _ ->
+                        IsControlLink = is_control_link(HandleInt, State),
                         case OutgoingMgmtLinks of
                             #{HandleInt := OutgoingMgmtLink} ->
                                 handle_outgoing_mgmt_link_flow_control(OutgoingMgmtLink, Flow, State);
                             _ when is_map_key(HandleInt, IncomingLinks) orelse
-                                   is_map_key(HandleInt, IncomingMgmtLinks) ->
+                                   is_map_key(HandleInt, IncomingMgmtLinks) orelse
+                                   IsControlLink ->
                                 %% We're being told about available messages at the sender.
                                 State;
                             _ ->
@@ -1163,17 +1315,28 @@ handle_frame(#'v1_0.flow'{handle = Handle} = Flow,
 handle_frame(#'v1_0.disposition'{role = ?AMQP_ROLE_RECEIVER,
                                  first = ?UINT(First),
                                  last = Last0,
+                                 state = #'v1_0.transactional_state'{} = TxnState,
+                                 settled = DispositionSettled},
+             State0) ->
+    Last = disposition_last(First, Last0),
+    ClientSettled = default(DispositionSettled, false),
+    State1 = txn_client_settled(First, Last, ClientSettled, State0),
+    case take_unsettled(First, Last, State1#state.outgoing_unsettled_map) of
+        {[], _} ->
+            reply_frames([], State1);
+        {Deliveries, UnsettledMap} ->
+            State2 = State1#state{outgoing_unsettled_map = UnsettledMap},
+            State = txn_retire(TxnState, Deliveries, ClientSettled, State2),
+            reply_frames([], State)
+    end;
+handle_frame(#'v1_0.disposition'{role = ?AMQP_ROLE_RECEIVER,
+                                 first = ?UINT(First),
+                                 last = Last0,
                                  state = Outcome,
                                  settled = DispositionSettled} = Disposition,
              #state{outgoing_unsettled_map = UnsettledMap0,
-                    queue_states = QStates0} = State0) ->
-    Last = case Last0 of
-               ?UINT(L) ->
-                   L;
-               undefined ->
-                   %% "If not set, this is taken to be the same as first." [2.7.6]
-                   First
-           end,
+                    queue_states = QStates0} = State00) ->
+    Last = disposition_last(First, Last0),
     DispositionRangeSize = case range_size(First, Last) of
                                undefined ->
                                    protocol_error(
@@ -1183,6 +1346,7 @@ handle_frame(#'v1_0.disposition'{role = ?AMQP_ROLE_RECEIVER,
                                Size ->
                                    Size
                            end,
+    State0 = txn_client_settled(First, Last, DispositionSettled =:= true, State00),
     UnsettledMapSize = map_size(UnsettledMap0),
     case UnsettledMapSize of
         0 ->
@@ -1297,6 +1461,10 @@ handle_frame(#'v1_0.attach'{name = {utf8, NameBin} = Name,
             {ok, [AttachReply, Detach], State}
     end;
 
+handle_frame(Detach = #'v1_0.detach'{handle = ?UINT(HandleInt)},
+             State0 = #state{control_link = #control_link{handle = HandleInt}}) ->
+    {Frames, State} = remove_control_link(State0),
+    reply_frames(Frames ++ [Detach], State);
 handle_frame(Detach0 = #'v1_0.detach'{handle = ?UINT(HandleInt),
                                       closed = Closed},
              State0 = #state{cfg = Cfg = #cfg{user = User = #user{username = Username}},
@@ -1363,20 +1531,23 @@ handle_frame(Detach0 = #'v1_0.detach'{handle = ?UINT(HandleInt),
         error ->
             {OutgoingLinks0, Unsettled0, Pending0, QStates0, Detach0, PC}
     end,
-    IncomingLinks = case maps:take(HandleInt, IncomingLinks0) of
-                        {IncomingLink, IncomingLinks1} ->
-                            maybe_delete_dynamic_classic_queue(IncomingLink, Cfg),
-                            IncomingLinks1;
-                        error ->
-                            IncomingLinks0
-                    end,
+    {IncomingLinks, RemovedIncomingLink} =
+    case maps:take(HandleInt, IncomingLinks0) of
+        {IncomingLink, IncomingLinks1} ->
+            maybe_delete_dynamic_classic_queue(IncomingLink, Cfg),
+            {IncomingLinks1, IncomingLink};
+        error ->
+            {IncomingLinks0, undefined}
+    end,
     State1 = State0#state{incoming_links = IncomingLinks,
                           outgoing_links = OutgoingLinks,
                           outgoing_unsettled_map = Unsettled,
                           outgoing_pending = Pending,
                           queue_states = QStates,
                           permission_cache = PermCache},
-    State = maybe_detach_mgmt_link(HandleInt, State1),
+    State2 = maybe_detach_mgmt_link(HandleInt, State1),
+    State3 = txn_incoming_link_removed(RemovedIncomingLink, State2),
+    State = txn_outgoing_link_removed(State3),
     Reply = detach_reply(Detach, State, State0),
     publisher_or_consumer_deleted(State, State0),
     reply_frames(Reply, State);
@@ -1524,6 +1695,64 @@ handle_attach(#'v1_0.attach'{
                max_message_size = MaybeMaxMessageSize,
                properties = Properties},
     reply_frames([Reply], State);
+
+handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_SENDER,
+                             target = #'v1_0.coordinator'{}},
+              #state{control_link = #control_link{}}) ->
+    link_error(?V_1_0_AMQP_ERROR_RESOURCE_LIMIT_EXCEEDED,
+               "only one control link per session is supported", []);
+handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_SENDER,
+                             snd_settle_mode = ?V_1_0_SENDER_SETTLE_MODE_SETTLED,
+                             target = #'v1_0.coordinator'{}},
+              _State) ->
+    %% "This message MUST NOT be sent settled" [4.2]
+    link_error(?V_1_0_AMQP_ERROR_PRECONDITION_FAILED,
+               "control link must not use sender settle mode settled", []);
+handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_SENDER,
+                             name = Name = {utf8, LinkName},
+                             handle = Handle = ?UINT(HandleInt),
+                             source = Source,
+                             snd_settle_mode = SndSettleMode,
+                             target = #'v1_0.coordinator'{capabilities = DesiredCaps},
+                             initial_delivery_count = DeliveryCount = ?UINT(DeliveryCountInt)},
+              State) ->
+    Xa = wants_xa(DesiredCaps) andalso
+         supports_rejected_outcome(Source) andalso
+         rabbit_txn_coordinator:supports_xa(),
+    ActualCaps = case Xa of
+                     true ->
+                         {array, symbol, [?V_1_0_TXN_CAPABILITY_LOCAL_TRANSACTIONS,
+                                          ?V_1_0_TXN_CAPABILITY_DISTRIBUTED_TRANSACTIONS,
+                                          ?XA_CAPABILITY]};
+                     false ->
+                         {array, symbol, [?V_1_0_TXN_CAPABILITY_LOCAL_TRANSACTIONS]}
+                 end,
+    Reply = #'v1_0.attach'{
+               name = Name,
+               handle = Handle,
+               role = ?AMQP_ROLE_RECEIVER,
+               snd_settle_mode = SndSettleMode,
+               rcv_settle_mode = ?V_1_0_RECEIVER_SETTLE_MODE_FIRST,
+               source = Source,
+               target = #'v1_0.coordinator'{capabilities = ActualCaps},
+               properties = case Xa of
+                                true ->
+                                    {map, [{{symbol, <<"rabbitmq:transaction-timeout">>},
+                                            {uint, (rabbit_txn_coordinator:timeout() + 999) div 1000}}]};
+                                false ->
+                                    undefined
+                            end,
+               max_message_size = {ulong, persistent_term:get(max_message_size)}},
+    Flow = #'v1_0.flow'{handle = Handle,
+                        delivery_count = DeliveryCount,
+                        link_credit = ?UINT(?MAX_CONTROL_LINK_CREDIT)},
+    Link = #control_link{handle = HandleInt,
+                         name = LinkName,
+                         delivery_count = DeliveryCountInt,
+                         credit = ?MAX_CONTROL_LINK_CREDIT,
+                         rejected_outcome = supports_rejected_outcome(Source),
+                         xa = Xa},
+    reply_frames([Reply, Flow], State#state{control_link = Link});
 
 handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_SENDER,
                              name = LinkName = {utf8, LinkNameBin},
@@ -2256,6 +2485,12 @@ session_flow_control_sent_transfers(
     State#state{remote_incoming_window = RemoteIncomingWindow - NumTransfers,
                 next_outgoing_id = add(NextOutgoingId, NumTransfers)}.
 
+disposition_last(_First, ?UINT(Last)) ->
+    Last;
+disposition_last(First, undefined) ->
+    %% "If not set, this is taken to be the same as first." [2.7.6]
+    First.
+
 settle_delivery_id(Current, {Settled, Unsettled} = Acc) ->
     case maps:take(Current, Unsettled) of
         {#outgoing_unsettled{queue_name = QName,
@@ -2383,9 +2618,9 @@ handle_queue_event({queue_event, QRef, Evt},
 
 handle_queue_actions(Actions, State) ->
     lists:foldl(
-      fun ({settled, _QName, _DelIds} = Action, #state{stashed_settled = As} = S) ->
+      fun ({settled, _QName, _Corrs} = Action, #state{stashed_settled = As} = S) ->
               S#state{stashed_settled = [Action | As]};
-          ({rejected, _QName, _Reason, _DelIds} = Action, #state{stashed_rejected = As} = S) ->
+          ({rejected, _QName, _Reason, _Corrs} = Action, #state{stashed_rejected = As} = S) ->
               S#state{stashed_rejected = [Action | As]};
           ({released, _QName, CTag, MsgIds, timeout}, #state{stashed_consumer_timeout = Map} = S) ->
               L = lists:map(fun(MsgId) ->
@@ -2412,6 +2647,21 @@ handle_queue_actions(Actions, State) ->
               S#state{stashed_down = [QName | L]};
           ({queue_deleted, QName}, #state{stashed_eol = L} = S) ->
               S#state{stashed_eol = [QName | L]};
+          ({txn_discharged, QName, TxnId}, S) ->
+              txn_participant_discharged(QName, TxnId, S);
+          ({txn_prepared, QName, TxnId}, S) ->
+              txn_participant_applied(QName, TxnId, S);
+          ({txn_prepare_failed, QName, TxnId}, S) ->
+              txn_prepare_failed(QName, TxnId, "failed to keep the transaction", S);
+          ({txn_settled, _QName, Correlations}, S) ->
+              txn_work_confirmed(Correlations, S);
+          ({txn_rejected, QName, Reason, Correlations}, S0) ->
+              S = txn_work_confirmed(Correlations, S0),
+              txn_rollback_only(
+                txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                          "~ts rejected a transactional settlement: ~ts",
+                          [rabbit_misc:rs(QName), Reason]),
+                S);
           (_Action, S) ->
               %% Ignore 'block' and 'unblock' queue actions since we rely on our
               %% own mechanism to detect if a client sends to fast into a link:
@@ -2600,15 +2850,1400 @@ incoming_mgmt_link_transfer(
               topic_permission_cache = TopicPermCache},
     {[], State}.
 
+%%%%%%%%%%%%%%%%%%%%
+%%% Transactions %%%
+%%%%%%%%%%%%%%%%%%%%
+
+is_control_link(Handle, #state{control_link = #control_link{handle = Handle}}) ->
+    true;
+is_control_link(_, _) ->
+    false.
+
+wants_xa({array, symbol, Caps}) ->
+    lists:member(?XA_CAPABILITY, Caps);
+wants_xa({symbol, _} = Cap) ->
+    Cap =:= ?XA_CAPABILITY;
+wants_xa(_) ->
+    false.
+
+supports_rejected_outcome(#'v1_0.source'{outcomes = {array, symbol, Outcomes}}) ->
+    lists:member(?V_1_0_SYMBOL_REJECTED, Outcomes);
+supports_rejected_outcome(#'v1_0.source'{default_outcome = #'v1_0.rejected'{}}) ->
+    true;
+supports_rejected_outcome(_) ->
+    false.
+
+control_link_transfer(#'v1_0.transfer'{more = true}, _, State) ->
+    detach_control_link(
+      txn_error(?V_1_0_AMQP_ERROR_NOT_IMPLEMENTED,
+                "multi-transfer messages on the control link are not supported", []),
+      State);
+control_link_transfer(#'v1_0.transfer'{}, _,
+                      #state{control_link = #control_link{credit = Credit}} = State)
+  when Credit =< 0 ->
+    detach_control_link(
+      txn_error(?V_1_0_LINK_ERROR_TRANSFER_LIMIT_EXCEEDED,
+                "insufficient credit on the control link", []),
+      State);
+control_link_transfer(#'v1_0.transfer'{settled = true}, _, State) ->
+    %% "If the coordinator receives a transfer that has been settled by the
+    %% sender, it SHOULD detach with an amqp:illegal-state error." [4.2]
+    detach_control_link(
+      txn_error(?V_1_0_AMQP_ERROR_ILLEGAL_STATE,
+                "transfers on the control link must not be sent settled", []),
+      State);
+control_link_transfer(#'v1_0.transfer'{state = DeliveryState}, _, State)
+  when DeliveryState =/= undefined ->
+    %% "No transactional work is allowed on the control link." [4.1]
+    detach_control_link(
+      txn_error(?V_1_0_AMQP_ERROR_ILLEGAL_STATE,
+                "transfers on the control link must not carry a delivery state", []),
+      State);
+control_link_transfer(#'v1_0.transfer'{delivery_id = ?UINT(DeliveryId)}, Payload,
+                      #state{control_link = Link = #control_link{delivery_count = DeliveryCount,
+                                                                 credit = Credit,
+                                                                 xa = Xa}} = State0) ->
+    State1 = State0#state{control_link = Link#control_link{
+                                           delivery_count = add(DeliveryCount, 1),
+                                           credit = Credit - 1}},
+    {Frames, State} = case decode_control_message(Payload) of
+                          #'v1_0.declare'{global_id = undefined} ->
+                              handle_declare(DeliveryId, undefined, State1);
+                          {declare_xid, Xid} when Xa ->
+                              handle_declare(DeliveryId, Xid, State1);
+                          {declare_xid, _} ->
+                              control_link_error(
+                                DeliveryId,
+                                txn_error(?V_1_0_AMQP_ERROR_NOT_IMPLEMENTED,
+                                          "distributed transactions are not supported", []),
+                                State1);
+                          {xa_prepare, TxnId} when Xa ->
+                              handle_xa_prepare(DeliveryId, TxnId, State1);
+                          {xa_commit, Xid} when Xa ->
+                              handle_xa_complete(commit, DeliveryId, Xid, State1);
+                          {xa_rollback, Xid} when Xa ->
+                              handle_xa_complete(abort, DeliveryId, Xid, State1);
+                          {xa_forget, Xid} when Xa ->
+                              handle_xa_forget(DeliveryId, Xid, State1);
+                          {xa_recover, StartAfter} when Xa ->
+                              handle_xa_recover(DeliveryId, StartAfter, State1);
+                          {invalid_xid, Description} when Xa ->
+                              control_link_error(
+                                DeliveryId,
+                                txn_error(?V_1_0_AMQP_ERROR_INVALID_FIELD, "~ts", [Description]),
+                                State1);
+                          #'v1_0.declare'{} ->
+                              control_link_error(
+                                DeliveryId,
+                                txn_error(?V_1_0_AMQP_ERROR_NOT_IMPLEMENTED,
+                                          "distributed transactions are not supported", []),
+                                State1);
+                          #'v1_0.discharge'{txn_id = {binary, TxnId},
+                                            fail = Fail} ->
+                              handle_discharge(DeliveryId, TxnId, Fail =:= true, State1);
+                          _ ->
+                              control_link_error(
+                                DeliveryId,
+                                txn_error(?V_1_0_AMQP_ERROR_DECODE_ERROR,
+                                          "expected declare or discharge in a single "
+                                          "amqp-value section", []),
+                                State1)
+                      end,
+    maybe_grant_control_link_credit(Frames, State).
+
+decode_control_message(Payload) ->
+    try
+        Sections = amqp10_framing:decode_bin(iolist_to_binary(Payload)),
+        %% "Other standard message sections such as the header
+        %% section SHOULD be ignored." [4.2]
+        case [Content || #'v1_0.amqp_value'{content = Content} <- Sections] of
+            [Content] ->
+                decode_control_content(Content);
+            _ ->
+                undefined
+        end
+    catch _:_ ->
+              undefined
+    end.
+
+%% The XA messages and the Xid are described types that the AMQP framing
+%% does not know.
+decode_control_content({described, Descriptor, {list, [{described, {symbol, ?XA_XID}, XidFields}]}})
+  when Descriptor =:= {ulong, 16#31} orelse
+       Descriptor =:= ?V_1_0_SYMBOL_DECLARE ->
+    with_xid(declare_xid, XidFields);
+decode_control_content({described, {symbol, <<"rabbitmq:xa-prepare">>}, {list, [{binary, TxnId}]}}) ->
+    {xa_prepare, TxnId};
+decode_control_content({described, {symbol, <<"rabbitmq:xa-commit">>}, {list, [{described, {symbol, ?XA_XID}, XidFields}]}}) ->
+    with_xid(xa_commit, XidFields);
+decode_control_content({described, {symbol, <<"rabbitmq:xa-rollback">>}, {list, [{described, {symbol, ?XA_XID}, XidFields}]}}) ->
+    with_xid(xa_rollback, XidFields);
+decode_control_content({described, {symbol, <<"rabbitmq:xa-forget">>}, {list, [{described, {symbol, ?XA_XID}, XidFields}]}}) ->
+    with_xid(xa_forget, XidFields);
+decode_control_content({described, {symbol, <<"rabbitmq:xa-recover">>}, {list, []}}) ->
+    {xa_recover, undefined};
+decode_control_content({described, {symbol, <<"rabbitmq:xa-recover">>}, {list, [null]}}) ->
+    {xa_recover, undefined};
+decode_control_content({described, {symbol, <<"rabbitmq:xa-recover">>}, {list, [{described, {symbol, ?XA_XID}, XidFields}]}}) ->
+    case parse_xid(XidFields) of
+        {ok, Xid} -> {xa_recover, Xid};
+        {error, Description} -> {invalid_xid, Description}
+    end;
+decode_control_content(Content) ->
+    amqp10_framing:decode(Content).
+
+with_xid(Tag, XidFields) ->
+    case parse_xid(XidFields) of
+        {ok, Xid} -> {Tag, Xid};
+        {error, Description} -> {invalid_xid, Description}
+    end.
+
+parse_xid({list, [{int, FormatId}, {binary, GlobalTxId}, {binary, BranchQual}]})
+  when byte_size(GlobalTxId) >= 1 andalso
+       byte_size(GlobalTxId) =< 64 andalso
+       byte_size(BranchQual) =< 64 ->
+    {ok, {FormatId, GlobalTxId, BranchQual}};
+parse_xid(_) ->
+    {error, <<"invalid xid: expected format-id (int), global-transaction-id "
+              "(1 to 64 octets) and branch-qualifier (up to 64 octets)">>}.
+
+xid_to_amqp({FormatId, Gtrid, Bqual}) ->
+    {list, [{int, FormatId}, {binary, Gtrid}, {binary, Bqual}]}.
+
+maybe_grant_control_link_credit(
+  Frames, #state{control_link = Link = #control_link{handle = Handle,
+                                                     delivery_count = DeliveryCount,
+                                                     credit = Credit}} = State)
+  when Credit =< ?MAX_CONTROL_LINK_CREDIT div 2 ->
+    Flow = flow(?UINT(Handle), DeliveryCount, ?MAX_CONTROL_LINK_CREDIT),
+    {Frames ++ [Flow],
+     State#state{control_link = Link#control_link{credit = ?MAX_CONTROL_LINK_CREDIT}}};
+maybe_grant_control_link_credit(Frames, State) ->
+    {Frames, State}.
+
+handle_declare(DeliveryId, Xid, #state{txn = undefined} = State) ->
+    declare_txn(DeliveryId, Xid, State);
+handle_declare(DeliveryId, _Xid, #state{txn = #txn{status = Status,
+                                                   discharged = false}} = State)
+  when Status =:= open orelse
+       Status =:= rollback_only ->
+    control_link_error(
+      DeliveryId,
+      txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                "only one transaction per session is supported, and a "
+                "transaction is already open", []),
+      State);
+handle_declare(DeliveryId, Xid, #state{control_link = Link = #control_link{held_declare = undefined}} = State) ->
+    %% The previous transaction was discharged, but it has not finished yet.
+    %% Hold the declare until it has.
+    {[], State#state{control_link = Link#control_link{held_declare = {DeliveryId, Xid}}}};
+handle_declare(DeliveryId, _Xid, State) ->
+    control_link_error(
+      DeliveryId,
+      txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                "only one transaction per session is supported, and another "
+                "declare is already pending", []),
+      State).
+
+declare_txn(DeliveryId, Xid, #state{cfg = #cfg{vhost = Vhost,
+                                               container_id = ContainerId,
+                                               user = #user{username = Username}}} = State) ->
+    Meta = #{vhost => Vhost,
+             username => Username,
+             container_id => ContainerId},
+    Result = case Xid of
+                 undefined -> rabbit_txn_coordinator:declare(self(), Meta);
+                 _ -> rabbit_txn_coordinator:declare(self(), Meta, Xid)
+             end,
+    case Result of
+        {ok, TxnId} ->
+            ok = txn_counter(?TXN_DECLARED),
+            Timer = erlang:send_after(rabbit_txn_coordinator:timeout(), self(), {txn_timeout, TxnId}),
+            Txn = #txn{id = TxnId,
+                       xid = Xid,
+                       timer = Timer},
+            Disposition = disposition(DeliveryId, #'v1_0.declared'{txn_id = {binary, TxnId}}),
+            {[Disposition], State#state{txn = Txn}};
+        {error, duplicate_xid} ->
+            control_link_error(
+              DeliveryId,
+              txn_error(?XA_ERROR_DUPLICATE_ID, "the xid is already in use", []),
+              State);
+        {error, Reason} ->
+            control_link_error(
+              DeliveryId,
+              txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                        "failed to declare transaction: ~tp", [Reason]),
+              State)
+    end.
+
+handle_discharge(DeliveryId, TxnId, Fail,
+                 #state{txn = #txn{id = TxnId,
+                                   status = Status,
+                                   discharged = false} = Txn} = State)
+  when Status =:= open orelse
+       Status =:= rollback_only ->
+    case has_incomplete_txn_transfer(TxnId, State) of
+        true ->
+            %% "It is an error for the controller to attempt to discharge a
+            %% transaction against which a partial delivery has been posted. If this
+            %% happens, the control link MUST be terminated with the
+            %% transaction-rollback error." [4.4.1]
+            Error = txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                              "discharged while a transactional multi-transfer "
+                              "delivery is incomplete", []),
+            case Fail of
+                true ->
+                    detach_control_link(Error, State);
+                false ->
+                    {Frames0, State1} = abort_txn(failed, State),
+                    {Frames, State2} = detach_control_link(Error, State1),
+                    {Frames0 ++ Frames, State2}
+            end;
+        false when Fail ->
+            abort_txn({accepted, DeliveryId}, State);
+        false ->
+            %% We commit once all target queues have confirmed the transactional work.
+            Txn1 = case Status of
+                       open -> Txn#txn{status = committing};
+                       rollback_only -> Txn
+                   end,
+            {[], State#state{txn = Txn1#txn{discharged = true,
+                                            discharge_id = DeliveryId}}}
+    end;
+handle_discharge(DeliveryId, TxnId, _Fail,
+                 #state{txn = #txn{id = TxnId,
+                                   xid = Xid,
+                                   status = Status}} = State)
+  when Xid =/= undefined andalso
+       (Status =:= preparing orelse Status =:= preparing_queues) ->
+    control_link_error(
+      DeliveryId,
+      txn_error(?XA_ERROR_PROTOCOL_ERROR,
+                "the transaction is being prepared", []),
+      State);
+handle_discharge(DeliveryId, _TxnId, _Fail, State) ->
+    control_link_error(
+      DeliveryId,
+      txn_error(?V_1_0_TRANSACTION_ERROR_UNKNOWN_ID,
+                "unknown transaction ID", []),
+      State).
+
+has_incomplete_txn_transfer(TxnId, #state{incoming_links = Links}) ->
+    lists:any(fun(#incoming_link{multi_transfer_msg = #multi_transfer_msg{txn_id = Id}}) ->
+                      Id =:= TxnId;
+                 (#incoming_link{}) ->
+                      false
+              end, maps:values(Links)).
+
+send_txn_frames(#state{txn = undefined,
+                       xa_completions = Completions} = State)
+  when map_size(Completions) =:= 0 ->
+    State;
+send_txn_frames(State0) ->
+    {Frames0, State1} = progress_xa_completions(State0),
+    {Frames, State} = progress_txn(State1),
+    send_frames(Frames0 ++ Frames, State),
+    State.
+
+send_frames(Frames, #state{cfg = #cfg{writer_pid = Writer,
+                                      channel_num = ChannelNum}} = State) ->
+    lists:foreach(fun(Frame) ->
+                          rabbit_amqp_writer:send_command(Writer, ChannelNum, Frame)
+                  end, session_flow_fields(Frames, State)).
+
+%% Moves the transaction forward once what it waits for has happened.
+progress_txn(#state{txn = #txn{status = committing,
+                               unconfirmed = Unconfirmed}} = State0)
+  when map_size(Unconfirmed) =:= 0 ->
+    {Frames0, State1} = commit_txn(State0),
+    {Frames, State} = progress_txn(State1),
+    {Frames0 ++ Frames, State};
+progress_txn(#state{txn = #txn{status = preparing,
+                               unconfirmed = Unconfirmed}} = State0)
+  when map_size(Unconfirmed) =:= 0 ->
+    progress_txn(prepare_participants(State0));
+progress_txn(#state{txn = #txn{status = preparing_queues,
+                               discharging = Discharging}} = State0)
+  when map_size(Discharging) =:= 0 ->
+    {Frames0, State1} = prepare_txn(State0),
+    {Frames, State} = progress_txn(State1),
+    {Frames0 ++ Frames, State};
+progress_txn(#state{txn = #txn{status = rollback_only,
+                               rollback_reason = Reason,
+                               discharged = true,
+                               discharge_id = DeliveryId}} = State0) ->
+    {Frames0, State1} = abort_txn({rejected, DeliveryId, Reason}, State0),
+    {Frames, State} = progress_txn(State1),
+    {Frames0 ++ Frames, State};
+progress_txn(#state{txn = #txn{status = committed,
+                               id = TxnId,
+                               discharge_id = DeliveryId,
+                               discharging = Discharging,
+                               forget = Forget}} = State0)
+  when map_size(Discharging) =:= 0 ->
+    %% All participants have applied the commit.
+    ok = case Forget of
+             true -> rabbit_txn_coordinator:forget(TxnId);
+             false -> ok
+         end,
+    {Frames0, State1} = reply_discharge({accepted, DeliveryId}, State0),
+    Frames1 = settle_retired(State1),
+    {Frames, State} = finish_txn(State1),
+    {Frames0 ++ Frames1 ++ Frames, State};
+progress_txn(#state{txn = #txn{status = aborting,
+                               discharging = Discharging}} = State)
+  when map_size(Discharging) =:= 0 ->
+    finish_txn(State);
+progress_txn(State) ->
+    {[], State}.
+
+commit_txn(#state{txn = #txn{id = TxnId,
+                             participants = Participants,
+                             discharge_id = DeliveryId}} = State0)
+  when map_size(Participants) =:= 0 ->
+    %% The transaction did not do any work, so there is nothing to commit.
+    ok = rabbit_txn_coordinator:forget(TxnId),
+    ok = txn_counter(?TXN_COMMITTED),
+    {Frames0, State1} = reply_discharge({accepted, DeliveryId}, State0),
+    {Frames, State} = finish_txn(State1),
+    {Frames0 ++ Frames, State};
+commit_txn(#state{txn = #txn{id = TxnId,
+                             participants = Participants,
+                             timer = Timer0} = Txn} = State0) ->
+    %% If we crash in this callback, terminate/2 gets the state from before
+    %% the callback, in which the transaction might still be open.
+    put(?TXN_COMMIT_ATTEMPTED, TxnId),
+    case commit_record(TxnId, maps:keys(Participants), ?TXN_COMMIT_ATTEMPTS) of
+        ok ->
+            %% The transaction is committed.
+            ok = txn_counter(?TXN_COMMITTED),
+            ok = erlang:cancel_timer(Timer0, [{async, true}, {info, false}]),
+            Timer = erlang:send_after(txn_apply_timeout(), self(), {txn_apply_timeout, TxnId}),
+            State = State0#state{txn = Txn#txn{status = committed,
+                                               timer = Timer}},
+            {[], discharge_participants(commit, State)};
+        {error, Reason} ->
+            %% A committed record can be removed before a lost reply is retried.
+            protocol_error(?V_1_0_AMQP_ERROR_INTERNAL_ERROR,
+                           "transaction commit outcome is unknown: ~tp", [Reason])
+    end.
+
+commit_record(TxnId, QNames, Attempts) ->
+    case rabbit_txn_coordinator:commit(TxnId, QNames) of
+        {error, Reason} when Reason =/= unknown_id andalso
+                             Attempts > 1 ->
+            ?LOG_WARNING("Failed to commit transaction, retrying: ~tp", [Reason]),
+            commit_record(TxnId, QNames, Attempts - 1);
+        Result ->
+            Result
+    end.
+
+%% The outcome is decided, so we can reply straight away.
+%% "Note that the coordinator MUST always be able to complete
+%% a discharge where the fail flag is set to true" [4.3]
+abort_txn(Reply, #state{txn = #txn{id = TxnId,
+                                    timer = Timer0} = Txn} = State0) ->
+    ok = rabbit_txn_coordinator:forget(TxnId),
+    ok = case Reply of
+             {rejected, _, _} -> txn_counter(?TXN_FAILED);
+             failed -> txn_counter(?TXN_FAILED);
+             _ -> txn_counter(?TXN_ROLLED_BACK)
+         end,
+    ok = erlang:cancel_timer(Timer0, [{async, true}, {info, false}]),
+    Timer = erlang:send_after(txn_apply_timeout(), self(), {txn_apply_timeout, TxnId}),
+    State1 = State0#state{txn = Txn#txn{status = aborting,
+                                        discharge_id = undefined,
+                                        timer = Timer}},
+    State2 = discharge_participants(abort, State1),
+    {Frames0, State3} = case Txn#txn.xid of
+                            undefined ->
+                                {[], restore_retired(State2)};
+                            _ ->
+                                %% The messages of an XA branch go back to the
+                                %% queue, as they do after a prepared branch
+                                %% rolled back.
+                                return_retired(State2)
+                        end,
+    {Frames, State} = reply_discharge(Reply, State3),
+    {Frames0 ++ Frames, State}.
+
+discharge_participants(Outcome, #state{txn = #txn{id = TxnId,
+                                                  participants = Participants} = Txn,
+                                       queue_states = QStates0} = State0) ->
+    {QStates, Actions} = maps:fold(
+                           fun(QName, ok, {QS0, As0}) ->
+                                   {ok, QS, As} = rabbit_queue_type:discharge_txn(
+                                                    QName, TxnId, Outcome, QS0),
+                                   {QS, As ++ As0}
+                           end, {QStates0, []}, Participants),
+    State = State0#state{txn = Txn#txn{discharging = Participants},
+                         queue_states = QStates},
+    handle_queue_actions(Actions, State).
+
+reply_discharge(_Reply, #state{control_link = undefined} = State) ->
+    {[], State};
+reply_discharge({accepted, DeliveryId}, State)
+  when DeliveryId =/= undefined ->
+    {[disposition(DeliveryId, #'v1_0.accepted'{})], State};
+reply_discharge({rejected, DeliveryId, Error}, State)
+  when DeliveryId =/= undefined ->
+    control_link_error(DeliveryId, Error, State);
+reply_discharge(_, State) ->
+    {[], State}.
+
+%% Drops the transaction and handles the declare that we held back.
+finish_txn(#state{txn = #txn{timer = Timer}} = State0) ->
+    ok = erlang:cancel_timer(Timer, [{async, true}, {info, false}]),
+    _ = erase(?TXN_COMMIT_ATTEMPTED),
+    State = State0#state{txn = undefined},
+    case State of
+        #state{control_link = Link = #control_link{held_declare = {DeliveryId, Xid}}} ->
+            handle_declare(DeliveryId, Xid,
+                           State#state{control_link = Link#control_link{held_declare = undefined}});
+        _ ->
+            {[], State}
+    end.
+
+control_link_error(DeliveryId, Error,
+                   #state{control_link = #control_link{rejected_outcome = true}} = State) ->
+    {[disposition(DeliveryId, #'v1_0.rejected'{error = Error})], State};
+control_link_error(_DeliveryId, Error, State) ->
+    detach_control_link(Error, State).
+
+detach_control_link(Error, #state{control_link = #control_link{handle = Handle}} = State0) ->
+    ?LOG_WARNING("Detaching control link handle ~b due to error: ~tp",
+                 [Handle, Error]),
+    {Frames, State} = remove_control_link(State0),
+    Detach = #'v1_0.detach'{handle = ?UINT(Handle),
+                            closed = true,
+                            error = Error},
+    {Frames ++ [Detach], State}.
+
+remove_control_link(#state{xa_completions = Completions} = State) ->
+    %% As for a discharge, the outcome of a completion is not sent on a
+    %% control link attached later.
+    remove_control_link_txn(
+      State#state{xa_completions = maps:map(fun(_, C) ->
+                                                    C#xa_completion{delivery_id = undefined}
+                                            end, Completions)}).
+
+%% "If the control link is closed while there exist non-discharged
+%% transactions it created, then all such transactions are immediately
+%% rolled back" [4.1]
+remove_control_link_txn(#state{txn = #txn{status = Status,
+                                          discharged = false}} = State0)
+  when Status =:= open orelse
+       Status =:= rollback_only ->
+    State1 = State0#state{control_link = undefined},
+    abort_txn(none, State1);
+remove_control_link_txn(#state{txn = #txn{} = Txn} = State) ->
+    %% A discharged transaction finishes as if the control link was still
+    %% attached. Its outcome is not sent, because a control link attached
+    %% later did not send the discharge.
+    {[], State#state{control_link = undefined,
+                     txn = Txn#txn{discharge_id = undefined}}};
+remove_control_link_txn(State) ->
+    {[], State#state{control_link = undefined}}.
+
+txn_error(Condition, Format, Args) ->
+    Description = unicode:characters_to_binary(lists:flatten(io_lib:format(Format, Args))),
+    #'v1_0.error'{condition = Condition,
+                  description = {utf8, Description}}.
+
+txn_rollback_only(Reason, #state{txn = #txn{status = Status} = Txn} = State)
+  when Status =:= open orelse
+       Status =:= committing orelse
+       Status =:= preparing orelse
+       Status =:= preparing_queues ->
+    State#state{txn = Txn#txn{status = rollback_only,
+                              rollback_reason = Reason}};
+txn_rollback_only(_Reason, State) ->
+    State.
+
+handle_txn_timeout(TxnId, #state{txn = #txn{id = TxnId,
+                                            status = Status}} = State)
+  when Status =:= open orelse
+       Status =:= committing orelse
+       Status =:= preparing orelse
+       Status =:= preparing_queues ->
+    Error = txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_TIMEOUT,
+                      "transaction timed out after ~b ms",
+                      [rabbit_txn_coordinator:timeout()]),
+    {[], txn_rollback_only(Error, State)};
+handle_txn_timeout(_TxnId, State) ->
+    {[], State}.
+
+handle_txn_apply_timeout(TxnId, #state{txn = #txn{id = TxnId,
+                                                  status = committed,
+                                                  discharge_id = DeliveryId,
+                                                  discharging = Discharging,
+                                                  forget = Forget},
+                                       xa_completions = Completions} = State0) ->
+    %% The commit is decided. A queue applies it before any work of the next
+    %% transaction, which can therefore start.
+    ?LOG_WARNING("Accepting discharge of committed transaction although ~b "
+                 "participant(s) have not applied the commit within ~b ms: ~ts",
+                 [map_size(Discharging), txn_apply_timeout(),
+                  lists:join(", ", [rabbit_misc:rs(QName) || QName <- maps:keys(Discharging)])]),
+    Timer = erlang:send_after(txn_apply_timeout(), self(), {xa_apply_timeout, TxnId}),
+    Completion = #xa_completion{outcome = commit,
+                                discharging = Discharging,
+                                forget = Forget,
+                                timer = Timer},
+    State1 = State0#state{xa_completions = Completions#{TxnId => Completion}},
+    {Frames0, State2} = reply_discharge({accepted, DeliveryId}, State1),
+    Frames1 = settle_retired(State2),
+    {Frames, State} = finish_txn(State2),
+    {Frames0 ++ Frames1 ++ Frames, State};
+handle_txn_apply_timeout(TxnId, #state{txn = #txn{id = TxnId,
+                                                  status = aborting,
+                                                  discharging = Discharging}} = State) ->
+    ?LOG_WARNING("Finishing aborted transaction although ~b participant(s) "
+                 "have not applied the abort within ~b ms",
+                 [map_size(Discharging), txn_apply_timeout()]),
+    finish_txn(State);
+handle_txn_apply_timeout(_TxnId, State) ->
+    {[], State}.
+
+txn_counter(Counter) ->
+    rabbit_global_counters:increase_protocol_counter(?PROTOCOL, Counter, 1).
+
+%% A disposition for a retired delivery is ignored until the outcome of the
+%% transaction is decided, but we remember that the client settled it.
+txn_client_settled(First, Last, true, #state{txn = #txn{retired = Retired0} = Txn} = State)
+  when map_size(Retired0) > 0 ->
+    Retired = maps:map(fun(DeliveryId, {Unsettled, false, Outcome} = V) ->
+                               case serial_number:in_range(DeliveryId, First, Last) of
+                                   true -> {Unsettled, true, Outcome};
+                                   false -> V
+                               end;
+                          (_DeliveryId, V) ->
+                               V
+                       end, Retired0),
+    State#state{txn = Txn#txn{retired = Retired}};
+txn_client_settled(_First, _Last, _ClientSettled, State) ->
+    State.
+
+is_small_range(First, Last, MaxSize) ->
+    case range_size(First, Last) of
+        undefined -> false;
+        Size -> Size =< MaxSize
+    end.
+
+take_unsettled(First, Last, UnsettledMap0) ->
+    case is_small_range(First, Last, map_size(UnsettledMap0)) of
+        true ->
+            %% It is cheaper to iterate over the range of delivery IDs.
+            serial_number:foldl(
+              fun(DeliveryId, {Acc, Map} = Acc0) ->
+                      case maps:take(DeliveryId, Map) of
+                          {Unsettled, Map1} ->
+                              {[{DeliveryId, Unsettled} | Acc], Map1};
+                          error ->
+                              Acc0
+                      end
+              end, {[], UnsettledMap0}, First, Last);
+        false ->
+            %% Ordered like the range above, so that the queue applies the
+            %% settlements in delivery order.
+            Iter = maps:iterator(UnsettledMap0,
+                                 fun(D1, D2) -> compare(D1, D2) =/= greater end),
+            maps:fold(
+              fun(DeliveryId, Unsettled, {Acc, Map} = Acc0) ->
+                      case serial_number:in_range(DeliveryId, First, Last) of
+                          true ->
+                              {[{DeliveryId, Unsettled} | Acc], maps:remove(DeliveryId, Map)};
+                          false ->
+                              Acc0
+                      end
+              end, {[], UnsettledMap0}, Iter)
+    end.
+
+txn_retire(#'v1_0.transactional_state'{txn_id = {binary, TxnId},
+                                       outcome = Outcome},
+           Deliveries, ClientSettled,
+           #state{txn = #txn{id = TxnId,
+                             status = Status,
+                             discharged = false,
+                             retired = Retired0} = Txn} = State0)
+  when Status =:= open orelse
+       Status =:= rollback_only ->
+    SettleOp = settle_op_from_outcome(Outcome),
+    {Retired, Groups} =
+    lists:foldl(
+      fun({DeliveryId, #outgoing_unsettled{queue_name = QName,
+                                           consumer_tag = Ctag,
+                                           msg_id = MsgId} = Unsettled}, {R, G}) ->
+              {R#{DeliveryId => {Unsettled, ClientSettled, Outcome}},
+               maps_update_with({QName, Ctag}, fun(Ids) -> [MsgId | Ids] end, [MsgId], G)}
+      end, {Retired0, #{}}, Deliveries),
+    State = State0#state{txn = Txn#txn{retired = Retired}},
+    maps:fold(fun({QName, Ctag}, MsgIds, S) ->
+                      txn_settle(QName, Ctag, SettleOp, MsgIds, S)
+              end, State, Groups);
+txn_retire(_TxnState, _Deliveries, _ClientSettled, _State) ->
+    %% A disposition can cover deliveries on several links,
+    %% so we end the session instead of detaching a link.
+    protocol_error(?V_1_0_TRANSACTION_ERROR_UNKNOWN_ID,
+                   "unknown transaction ID", []).
+
+txn_settle(_QName, _Ctag, _SettleOp, _MsgIds,
+           #state{txn = #txn{status = rollback_only}} = State) ->
+    %% There is no point in storing more work for a transaction that cannot commit.
+    State;
+txn_settle(QName, Ctag, SettleOp, MsgIds,
+           #state{txn = #txn{id = TxnId,
+                             participants = Participants,
+                             unconfirmed = Unconfirmed,
+                             num_ops = NumOps} = Txn,
+                  queue_states = QStates0} = State0) ->
+    MaxOps = txn_max_operations(),
+    NumOps1 = NumOps + length(MsgIds),
+    case rabbit_queue_type:module(QName, QStates0) of
+        {ok, Mod} ->
+            case rabbit_queue_type:supports_transactions(Mod) of
+                true when NumOps1 =< MaxOps ->
+                    Correlation = {settle, Ctag, erlang:unique_integer()},
+                    Op = {txn, TxnId, Correlation, SettleOp},
+                    case rabbit_queue_type:settle(QName, Op, Ctag, MsgIds, QStates0) of
+                        {ok, QStates, Actions} ->
+                            Txn1 = Txn#txn{participants = Participants#{QName => ok},
+                                           unconfirmed = Unconfirmed#{Correlation => QName},
+                                           num_ops = NumOps1},
+                            State = State0#state{txn = Txn1,
+                                                 queue_states = QStates},
+                            handle_queue_actions(Actions, State);
+                        {protocol_error, _ErrorType, Reason, ReasonArgs} ->
+                            protocol_error(?V_1_0_AMQP_ERROR_INTERNAL_ERROR,
+                                           Reason, ReasonArgs)
+                    end;
+                true ->
+                    txn_rollback_only(
+                      txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                                "transaction exceeded the maximum of ~b operations",
+                                [MaxOps]),
+                      State0);
+                false ->
+                    txn_rollback_only(
+                      txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                                "~ts does not support transactions",
+                                [rabbit_misc:rs(QName)]),
+                      State0)
+            end;
+        {error, not_found} ->
+            txn_rollback_only(
+              txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                        "~ts was deleted", [rabbit_misc:rs(QName)]),
+              State0)
+    end.
+
+handle_xa_prepare(DeliveryId, TxnId,
+                  #state{txn = #txn{id = TxnId,
+                                    xid = Xid,
+                                    status = Status,
+                                    discharged = false} = Txn} = State)
+  when Xid =/= undefined andalso
+       (Status =:= open orelse Status =:= rollback_only) ->
+    case has_incomplete_txn_transfer(TxnId, State) of
+        true ->
+            Error = txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                              "prepared while a transactional multi-transfer "
+                              "delivery is incomplete", []),
+            {Frames0, State1} = abort_txn(failed, State),
+            {Frames, State2} = detach_control_link(Error, State1),
+            {Frames0 ++ Frames, State2};
+        false ->
+            Txn1 = case Status of
+                       open -> Txn#txn{status = preparing};
+                       rollback_only -> Txn
+                   end,
+            {[], State#state{txn = Txn1#txn{discharged = true,
+                                            discharge_id = DeliveryId}}}
+    end;
+handle_xa_prepare(DeliveryId, TxnId, #state{txn = #txn{id = TxnId, xid = undefined}} = State) ->
+    control_link_error(
+      DeliveryId,
+      txn_error(?XA_ERROR_PROTOCOL_ERROR,
+                "the transaction was not declared with an xid", []),
+      State);
+handle_xa_prepare(DeliveryId, TxnId, #state{txn = #txn{id = TxnId}} = State) ->
+    control_link_error(
+      DeliveryId,
+      txn_error(?XA_ERROR_PROTOCOL_ERROR,
+                "the transaction has been discharged or prepared already", []),
+      State);
+handle_xa_prepare(DeliveryId, _TxnId, State) ->
+    control_link_error(
+      DeliveryId,
+      txn_error(?V_1_0_TRANSACTION_ERROR_UNKNOWN_ID,
+                "unknown transaction ID", []),
+      State).
+
+prepare_participants(#state{txn = #txn{id = TxnId,
+                                       participants = Participants} = Txn,
+                            queue_states = QStates0} = State0) ->
+    {QStates, Actions} =
+    maps:fold(fun(QName, ok, {QS0, As0}) ->
+                      {ok, QS, As} = rabbit_queue_type:prepare_txn(QName, TxnId, QS0),
+                      {QS, As ++ As0}
+              end, {QStates0, []}, Participants),
+    State = State0#state{txn = Txn#txn{status = preparing_queues,
+                                       discharging = Participants},
+                         queue_states = QStates},
+    handle_queue_actions(Actions, State).
+
+%% Queues must prepare before recovery can find the branch and roll it back.
+prepare_txn(#state{txn = #txn{id = TxnId,
+                              participants = Participants,
+                              discharge_id = DeliveryId}} = State0) ->
+    put(?TXN_COMMIT_ATTEMPTED, TxnId),
+    case prepare_record(TxnId, maps:keys(Participants), ?TXN_COMMIT_ATTEMPTS) of
+        ok ->
+            SettleFrames = settle_retired(State0),
+            {Frames0, State1} = reply_xa_prepared(DeliveryId, State0),
+            {Frames, State} = finish_txn(State1),
+            {SettleFrames ++ Frames0 ++ Frames, State};
+        {error, Reason} ->
+            %% Recovery can complete and forget a branch before prepare is retried.
+            protocol_error(?V_1_0_AMQP_ERROR_INTERNAL_ERROR,
+                           "failed to prepare transaction: ~tp", [Reason])
+    end.
+
+prepare_record(TxnId, QNames, Attempts) ->
+    case rabbit_txn_coordinator:prepare(TxnId, QNames) of
+        {error, Reason} when Reason =/= unknown_id andalso
+                             Reason =/= committed andalso
+                             Attempts > 1 ->
+            ?LOG_WARNING("Failed to prepare transaction, retrying: ~tp", [Reason]),
+            prepare_record(TxnId, QNames, Attempts - 1);
+        Result ->
+            Result
+    end.
+
+%% Every branch is prepared, also one that did no work: the transaction manager
+%% completes it later, and a standard outcome is all that a client library
+%% can decode.
+reply_xa_prepared(DeliveryId, State) ->
+    reply_discharge({accepted, DeliveryId}, State).
+
+xa_scope(#state{cfg = #cfg{vhost = Vhost,
+                           user = #user{username = Username}}}) ->
+    {Vhost, Username}.
+
+handle_xa_complete(Outcome, DeliveryId, Xid,
+                   #state{xa_completions = Completions0,
+                          queue_states = QStates0} = State0) ->
+    Result = case Outcome of
+                 commit -> rabbit_txn_coordinator:xa_commit(xa_scope(State0), Xid);
+                 abort -> rabbit_txn_coordinator:xa_rollback(xa_scope(State0), Xid)
+             end,
+    case Result of
+        {Tag, TxnId, _Participants} when (Tag =:= ok orelse Tag =:= committed) andalso
+                                         is_map_key(TxnId, Completions0) ->
+            control_link_error(
+              DeliveryId,
+              txn_error(?XA_ERROR_PROTOCOL_ERROR,
+                        "the transaction is already being completed", []),
+              State0);
+        {Tag, TxnId, Participants} when Tag =:= ok orelse Tag =:= committed ->
+            {QStates, Actions, Discharging, NotFound} =
+            lists:foldl(
+              fun(QName, {QS0, As0, D, N}) ->
+                      case xa_queue_state(QName, QS0) of
+                          {ok, QS1} ->
+                              {ok, QS, As} = rabbit_queue_type:discharge_txn(QName, TxnId, Outcome, QS1),
+                              {QS, As ++ As0, D#{QName => ok}, N};
+                          {error, not_found} ->
+                              {QS0, As0, D, true}
+                      end
+              end, {QStates0, [], #{}, false}, Participants),
+            Timer = erlang:send_after(txn_apply_timeout(), self(), {xa_apply_timeout, TxnId}),
+            Completion = #xa_completion{delivery_id = DeliveryId,
+                                        outcome = Outcome,
+                                        discharging = Discharging,
+                                        forget = not NotFound,
+                                        timer = Timer},
+            State1 = State0#state{xa_completions = Completions0#{TxnId => Completion},
+                                  queue_states = QStates},
+            State = handle_queue_actions(Actions, State1),
+            case Outcome of
+                abort ->
+                    %% The outcome is decided, so we can reply straight away.
+                    ok = txn_counter(?TXN_ROLLED_BACK),
+                    {Frames, State2} = reply_discharge({accepted, DeliveryId}, State),
+                    {Frames, State2#state{xa_completions = maps:update_with(
+                                                             TxnId,
+                                                             fun(C) -> C#xa_completion{delivery_id = undefined} end,
+                                                             State2#state.xa_completions)}};
+                commit when Tag =:= ok ->
+                    ok = txn_counter(?TXN_COMMITTED),
+                    {[], State};
+                commit ->
+                    {[], State}
+            end;
+        {error, Reason} ->
+            control_link_error(DeliveryId, xa_error(Reason), State0)
+    end.
+
+xa_queue_state(QName, QStates) ->
+    case rabbit_queue_type:module(QName, QStates) of
+        {ok, _Mod} ->
+            {ok, QStates};
+        {error, not_found} ->
+            case rabbit_amqqueue:lookup(QName) of
+                {ok, Q} ->
+                    {ok, rabbit_queue_type:new(Q, QStates)};
+                {error, not_found} ->
+                    {error, not_found}
+            end
+    end.
+
+progress_xa_completions(#state{xa_completions = Completions} = State)
+  when map_size(Completions) =:= 0 ->
+    {[], State};
+progress_xa_completions(#state{xa_completions = Completions0} = State0) ->
+    case maps:filter(fun(_, #xa_completion{discharging = Discharging}) ->
+                             map_size(Discharging) =:= 0
+                     end, Completions0) of
+        Done when map_size(Done) =:= 0 ->
+            {[], State0};
+        Done ->
+            {Accepted, Forget} =
+            maps:fold(
+              fun(TxnId, #xa_completion{delivery_id = DeliveryId,
+                                        outcome = Outcome,
+                                        forget = Forget,
+                                        timer = Timer}, {A, F}) ->
+                      ok = erlang:cancel_timer(Timer, [{async, true}, {info, false}]),
+                      case Outcome of
+                          commit when Forget ->
+                              {[DeliveryId | A], [TxnId | F]};
+                          commit ->
+                              {[DeliveryId | A], F};
+                          abort ->
+                              {A, F}
+                      end
+              end, {[], []}, Done),
+            lists:foreach(fun(TxnId) -> ok = rabbit_txn_coordinator:forget(TxnId) end, Forget),
+            State1 = State0#state{xa_completions = maps:without(maps:keys(Done), Completions0)},
+            lists:foldl(fun(DeliveryId, {Fs, S}) ->
+                                {Fs1, S1} = reply_discharge({accepted, DeliveryId}, S),
+                                {Fs ++ Fs1, S1}
+                        end, {[], State1}, Accepted)
+    end.
+
+handle_xa_apply_timeout(TxnId, #state{xa_completions = Completions} = State0) ->
+    case Completions of
+        #{TxnId := #xa_completion{delivery_id = DeliveryId,
+                                  discharging = Discharging}} ->
+            ?LOG_WARNING("Accepting completion of transaction although ~b "
+                         "participant(s) have not applied the outcome within ~b ms",
+                         [map_size(Discharging), txn_apply_timeout()]),
+            State1 = State0#state{xa_completions = maps:remove(TxnId, Completions)},
+            case DeliveryId of
+                undefined -> {[], State1};
+                _ -> reply_discharge({accepted, DeliveryId}, State1)
+            end;
+        _ ->
+            {[], State0}
+    end.
+
+handle_xa_forget(DeliveryId, Xid, State) ->
+    case rabbit_txn_coordinator:xa_forget(xa_scope(State), Xid) of
+        ok ->
+            reply_discharge({accepted, DeliveryId}, State);
+        {error, Reason} ->
+            control_link_error(DeliveryId, xa_error(Reason), State)
+    end.
+
+handle_xa_recover(DeliveryId, StartAfter, #state{control_link = #control_link{}} = State) ->
+    case rabbit_txn_coordinator:xa_recover(xa_scope(State), StartAfter, ?XA_RECOVER_PAGE_SIZE) of
+        {ok, Xids0, More0} ->
+            {Xids, More} = fit_xids(Xids0, More0, State),
+            %% A standard outcome carries the xids in its annotations, because a
+            %% client library cannot decode a new outcome.
+            Outcome = #'v1_0.modified'{
+                         message_annotations =
+                         {map, [{?XA_ANN_XIDS, {list, [xid_to_amqp(Xid) || Xid <- Xids]}},
+                                {?XA_ANN_MORE, {boolean, More}}]}},
+            {[disposition(DeliveryId, Outcome)], State};
+        {error, Reason} ->
+            control_link_error(DeliveryId, xa_error(Reason), State)
+    end.
+
+%% The reply must fit into a single frame. The client asks again with the last
+%% Xid that it received.
+fit_xids(Xids, More, #state{cfg = #cfg{outgoing_max_frame_size = unlimited}}) ->
+    {Xids, More};
+fit_xids(Xids, More, #state{cfg = #cfg{outgoing_max_frame_size = MaxFrameSize}}) ->
+    %% The performative, the outcome and the list take up some space.
+    Budget = max(0, MaxFrameSize - 256),
+    {Fit, _} = lists:foldl(
+                 fun(Xid, {Acc, Size0}) ->
+                         Size = Size0 + xid_size(Xid),
+                         case Size =< Budget orelse Acc =:= [] of
+                             true -> {[Xid | Acc], Size};
+                             false -> {Acc, Budget + 1}
+                         end
+                 end, {[], 0}, Xids),
+    Page = lists:reverse(Fit),
+    {Page, More orelse length(Page) < length(Xids)}.
+
+xid_size({_FormatId, Gtrid, Bqual}) ->
+    byte_size(Gtrid) + byte_size(Bqual) + 32.
+
+xa_error(unknown_id) ->
+    txn_error(?V_1_0_TRANSACTION_ERROR_UNKNOWN_ID, "unknown xid", []);
+xa_error(unauthorized) ->
+    txn_error(?V_1_0_AMQP_ERROR_UNAUTHORIZED_ACCESS,
+              "the transaction was declared by another user", []);
+xa_error(heuristic_rollback) ->
+    txn_error(?XA_ERROR_HEURISTIC_ROLLBACK,
+              "the transaction was rolled back heuristically", []);
+xa_error(heuristic_commit) ->
+    txn_error(?XA_ERROR_HEURISTIC_COMMIT,
+              "the transaction was committed heuristically", []);
+xa_error(not_prepared) ->
+    txn_error(?XA_ERROR_PROTOCOL_ERROR, "the transaction is not prepared", []);
+xa_error(committed) ->
+    txn_error(?XA_ERROR_PROTOCOL_ERROR, "the transaction is committed", []);
+xa_error(not_heuristic) ->
+    txn_error(?XA_ERROR_PROTOCOL_ERROR,
+              "the transaction was not completed heuristically", []);
+xa_error(Reason) ->
+    txn_error(?V_1_0_AMQP_ERROR_INTERNAL_ERROR, "~tp", [Reason]).
+
+%% The messages of an XA branch that is rolled back before it was prepared go
+%% back to the queue as failed deliveries, whether or not the client settled
+%% them, and we settle the deliveries for the client.
+return_retired(#state{txn = #txn{retired = Retired} = Txn,
+                      queue_states = QStates0} = State0)
+  when map_size(Retired) > 0 ->
+    Outcome = #'v1_0.modified'{delivery_failed = true},
+    {Return, UnsettledIds} =
+    maps:fold(
+      fun(DeliveryId, {#outgoing_unsettled{consumer_tag = Ctag,
+                                           queue_name = QName,
+                                           msg_id = MsgId},
+                       ClientSettled, _Outcome}, {R, U}) ->
+              {maps_update_with({QName, Ctag}, fun(Ids) -> [MsgId | Ids] end, [MsgId], R),
+               case ClientSettled of
+                   false -> [DeliveryId | U];
+                   true -> U
+               end}
+      end, {#{}, []}, Retired),
+    {QStates, Actions} = settle_messages(Outcome, Return, QStates0),
+    Frames = [disposition(Outcome, First, Last, ?AMQP_ROLE_SENDER, true)
+              || {First, Last} <- serial_number:ranges(UnsettledIds)],
+    State = State0#state{txn = Txn#txn{retired = #{}},
+                         queue_states = QStates},
+    {Frames, handle_queue_actions(Actions, State)};
+return_retired(State) ->
+    {[], State}.
+
+%% Once the participants have applied the commit, we settle the retired
+%% deliveries that the client has not settled yet.
+settle_retired(#state{txn = #txn{retired = Retired},
+                      queue_states = QStates}) ->
+    {ByOutcome, Acked} =
+    maps:fold(
+      fun(DeliveryId, {#outgoing_unsettled{queue_name = QName,
+                                           msg_id = MsgId},
+                       ClientSettled, Outcome}, {B, A}) ->
+              B1 = case ClientSettled of
+                       false ->
+                           maps_update_with(Outcome, fun(Ids) -> [DeliveryId | Ids] end,
+                                            [DeliveryId], B);
+                       true ->
+                           B
+                   end,
+              A1 = case Outcome of
+                       #'v1_0.accepted'{} ->
+                           maps_update_with(QName, fun(Ids) -> [MsgId | Ids] end, [MsgId], A);
+                       _ ->
+                           A
+                   end,
+              {B1, A1}
+      end, {#{}, #{}}, Retired),
+    maps:foreach(fun(QName, MsgIds) ->
+                         messages_acknowledged(complete, QName, QStates, MsgIds)
+                 end, Acked),
+    maps:fold(fun(Outcome, DeliveryIds, Frames) ->
+                      [disposition(Outcome, First, Last, ?AMQP_ROLE_SENDER, true)
+                       || {First, Last} <- serial_number:ranges(DeliveryIds)] ++ Frames
+              end, [], ByOutcome).
+
+%% Applies Outcome to messages that were checked out.
+settle_messages(Outcome, MsgIdsByConsumer, QStates0) ->
+    SettleOp = settle_op_from_outcome(Outcome),
+    maps:fold(fun({QName, Ctag}, MsgIds, {QS0, Acts}) ->
+                      case rabbit_queue_type:settle(QName, SettleOp, Ctag, MsgIds, QS0) of
+                          {ok, QS, Acts1} ->
+                              {QS, Acts ++ Acts1};
+                          {protocol_error, _ErrorType, Reason, ReasonArgs} ->
+                              protocol_error(?V_1_0_AMQP_ERROR_INTERNAL_ERROR,
+                                             Reason, ReasonArgs)
+                      end
+              end, {QStates0, []}, MsgIdsByConsumer).
+
+%% On abort, the retired deliveries stay acquired by the client [4.4.2].
+%% We apply the default outcome to the deliveries the client already
+%% settled [4.4.4.2].
+restore_retired(#state{txn = #txn{retired = Retired} = Txn,
+                       outgoing_unsettled_map = UnsettledMap0,
+                       queue_states = QStates0} = State0)
+  when map_size(Retired) > 0 ->
+    {UnsettledMap, Release} =
+    maps:fold(
+      fun(_DeliveryId, {#outgoing_unsettled{consumer_tag = Ctag,
+                                            queue_name = QName,
+                                            msg_id = MsgId},
+                        true, _Outcome}, {U, R}) ->
+              {U, maps_update_with({QName, Ctag}, fun(Ids) -> [MsgId | Ids] end,
+                                   [MsgId], R)};
+         (DeliveryId, {Unsettled, false, _Outcome}, {U, R}) ->
+              {U#{DeliveryId => Unsettled}, R}
+      end, {UnsettledMap0, #{}}, Retired),
+    {QStates, Actions} = settle_messages(?DEFAULT_OUTCOME, Release, QStates0),
+    State = State0#state{txn = Txn#txn{retired = #{}},
+                         outgoing_unsettled_map = UnsettledMap,
+                         queue_states = QStates},
+    handle_queue_actions(Actions, State);
+restore_retired(State) ->
+    State.
+
+%% Decides whether a transfer is delivered to its target queues.
+txn_transfer(undefined, _X, _RoutedQs, _Qs, _Correlation, State) ->
+    {deliver, State};
+txn_transfer(_TxnId, _X, _RoutedQs, [], _Correlation, State) ->
+    %% The transfer gets released, which does not affect the transaction.
+    {deliver, State};
+txn_transfer(_TxnId, _X, _RoutedQs, _Qs, _Correlation,
+             #state{txn = #txn{status = rollback_only,
+                               rollback_reason = Reason}} = State) ->
+    {reject, Reason, State};
+txn_transfer(_TxnId, X, RoutedQs, Qs0, Correlation,
+             #state{txn = #txn{participants = Participants,
+                               unconfirmed = Unconfirmed,
+                               num_ops = NumOps} = Txn} = State) ->
+    MaxOps = txn_max_operations(),
+    case NumOps >= MaxOps of
+        true ->
+            Error = txn_error(?V_1_0_AMQP_ERROR_RESOURCE_LIMIT_EXCEEDED,
+                              "transaction exceeded the maximum of ~b operations", [MaxOps]),
+            Reason = txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                               "transaction exceeded the maximum of ~b operations", [MaxOps]),
+            {reject, Error, txn_rollback_only(Reason, State)};
+        false ->
+            case cannot_participate(X, RoutedQs) of
+                [QName | _] ->
+                    Args = [rabbit_misc:rs(QName)],
+                    Error = txn_error(?V_1_0_AMQP_ERROR_NOT_IMPLEMENTED,
+                                      "~ts does not support transactions", Args),
+                    Reason = txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                                       "~ts does not support transactions", Args),
+                    {reject, Error, txn_rollback_only(Reason, State)};
+                [] ->
+                    %% A queue type that does not support transactions, and a
+                    %% classic queue that does not hold work, get the message
+                    %% straight away, and a rollback does not remove it. The
+                    %% client cannot tell which queues an exchange routes to.
+                    QNames = [amqqueue:get_name(Q)
+                              || Q <- lists:map(fun rabbit_amqqueue:queue/1, Qs0),
+                                 rabbit_queue_type:supports_transactions(Q)],
+                    Txn1 = Txn#txn{participants = maps:merge(Participants,
+                                                             maps:from_keys(QNames, ok)),
+                                   unconfirmed = Unconfirmed#{Correlation => ok},
+                                   num_ops = NumOps + 1},
+                    {deliver, State#state{txn = Txn1}}
+            end
+    end.
+
+%% A client that posts to the default exchange names every target queue.
+%% `extra_bcc` queues are not checked, so that warm standby replication
+%% works with transactions.
+cannot_participate(#exchange{name = #resource{name = ?DEFAULT_EXCHANGE_NAME}}, RoutedQs) ->
+    [amqqueue:get_name(Q) || Q <- lists:map(fun rabbit_amqqueue:queue/1, RoutedQs),
+                             not rabbit_queue_type:holds_txn_work(Q)];
+cannot_participate(_X, _RoutedQs) ->
+    [].
+
+transfer_txn_id(#'v1_0.transactional_state'{txn_id = {binary, TxnId}}) ->
+    TxnId;
+transfer_txn_id(#'v1_0.transactional_state'{}) ->
+    link_error(?V_1_0_AMQP_ERROR_INVALID_FIELD,
+               "transactional-state requires a txn-id", []);
+transfer_txn_id(_) ->
+    undefined.
+
+validate_transfer_txn(undefined, _State) ->
+    ok;
+validate_transfer_txn(TxnId, #state{txn = #txn{id = TxnId,
+                                               status = Status}})
+  when Status =:= open orelse
+       Status =:= rollback_only ->
+    ok;
+validate_transfer_txn(_TxnId, _State) ->
+    link_error(?V_1_0_TRANSACTION_ERROR_UNKNOWN_ID,
+               "unknown transaction ID", []).
+
+%% Handles the queue outcomes of transactional transfers.
+txn_work_done([], State) ->
+    State;
+txn_work_done(TxnDone, State0) ->
+    {DeliveryIds, State} =
+    lists:foldl(
+      fun({TxnId, {_HandleInt, DeliveryId} = Correlation, Settled, Outcome}, {Ids0, S0}) ->
+              S = txn_transfer_done(TxnId, Correlation, Outcome, S0),
+              Ids = case Settled of
+                        true ->
+                            Ids0;
+                        false ->
+                            maps_update_with({TxnId, Outcome},
+                                             fun(L) -> [DeliveryId | L] end,
+                                             [DeliveryId], Ids0)
+                    end,
+              {Ids, S}
+      end, {#{}, State0}, TxnDone),
+    #state{cfg = #cfg{writer_pid = Writer,
+                      channel_num = ChannelNum}} = State,
+    maps:foreach(fun({TxnId, Outcome}, Ids) ->
+                         DeliveryState = delivery_state(txn_outcome(Outcome), TxnId),
+                         send_dispositions(Ids, DeliveryState, ?AMQP_ROLE_RECEIVER,
+                                           true, Writer, ChannelNum),
+                         case Outcome of
+                             accepted ->
+                                 rabbit_global_counters:messages_confirmed(
+                                   ?PROTOCOL, length(Ids));
+                             _ ->
+                                 ok
+                         end
+                 end, DeliveryIds),
+    State.
+
+txn_outcome(accepted) ->
+    #'v1_0.accepted'{};
+txn_outcome(released) ->
+    #'v1_0.released'{};
+txn_outcome({rejected, QNameBin, Reason}) ->
+    rejected(QNameBin, Reason).
+
+txn_transfer_done(TxnId, Correlation, Outcome,
+                  #state{txn = #txn{id = TxnId}} = State0) ->
+    State = txn_work_confirmed([Correlation], State0),
+    case Outcome of
+        {rejected, QNameBin, Reason} ->
+            %% Other target queues might have stored the message.
+            txn_rollback_only(
+              txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                        "queue '~ts' rejected a transactional message: ~ts",
+                        [QNameBin, Reason]),
+              State);
+        _ ->
+            State
+    end;
+txn_transfer_done(_, _, _, State) ->
+    %% The transaction has finished.
+    State.
+
+txn_work_confirmed(Correlations, #state{txn = #txn{unconfirmed = Unconfirmed} = Txn} = State) ->
+    State#state{txn = Txn#txn{unconfirmed = maps:without(Correlations, Unconfirmed)}};
+txn_work_confirmed(_Correlations, State) ->
+    State.
+
+%% "If the resource can no longer apply the outcome that it originally indicated
+%% would be the result of a successful discharge then it MUST NOT allow the
+%% successful discharge of the associated transaction." [4.4.4.1]
+txn_participant_deleted(QName, #state{xa_completions = Completions} = State0)
+  when map_size(Completions) > 0 ->
+    State = State0#state{xa_completions =
+                             maps:map(fun(_, #xa_completion{discharging = D} = C) ->
+                                              C#xa_completion{discharging = maps:remove(QName, D)}
+                                      end, Completions)},
+    txn_participant_deleted0(QName, State);
+txn_participant_deleted(QName, State) ->
+    txn_participant_deleted0(QName, State).
+
+%% The work of a deleted queue goes with it, as its messages do, see section
+%% 7.4 of the design. The transaction commits at the other participants.
+txn_participant_deleted0(QName, #state{txn = #txn{status = Status,
+                                                  participants = Participants,
+                                                  unconfirmed = Unconfirmed} = Txn} = State)
+  when (Status =:= open orelse Status =:= committing orelse
+        Status =:= preparing orelse Status =:= preparing_queues) andalso
+       is_map_key(QName, Participants) ->
+    State#state{txn = Txn#txn{participants = maps:remove(QName, Participants),
+                              discharging = maps:remove(QName, Txn#txn.discharging),
+                              unconfirmed = maps:filter(fun(_, Q) -> Q =/= QName end,
+                                                        Unconfirmed)}};
+txn_participant_deleted0(QName, #state{txn = #txn{id = TxnId}} = State) ->
+    %% A deleted queue has nothing left to apply.
+    txn_participant_applied(QName, TxnId, State);
+txn_participant_deleted0(_QName, State) ->
+    State.
+
+%% A classic queue holds the work of a transaction in memory, which it loses
+%% when its process goes down. The process can also be alive on a node that we
+%% are disconnected from, so we do not forget a committed record.
+txn_participant_down(QName, #state{xa_completions = Completions} = State0) ->
+    State = State0#state{xa_completions =
+                             maps:map(fun(_, #xa_completion{discharging = #{QName := _} = D} = C) ->
+                                              C#xa_completion{discharging = maps:remove(QName, D),
+                                                              forget = false};
+                                         (_, C) ->
+                                              C
+                                      end, Completions)},
+    txn_participant_down0(QName, State).
+
+txn_participant_down0(QName, #state{txn = #txn{status = Status,
+                                               participants = Participants} = Txn} = State)
+  when (Status =:= open orelse Status =:= rollback_only orelse
+        Status =:= committing orelse Status =:= preparing orelse
+        Status =:= preparing_queues) andalso
+       is_map_key(QName, Participants) ->
+    txn_rollback_only(
+      txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                "~ts is down", [rabbit_misc:rs(QName)]),
+      State#state{txn = Txn#txn{participants = maps:remove(QName, Participants)}});
+txn_participant_down0(QName, #state{txn = #txn{status = committed,
+                                               discharging = Discharging} = Txn} = State)
+  when is_map_key(QName, Discharging) ->
+    State#state{txn = Txn#txn{discharging = maps:remove(QName, Discharging),
+                              forget = false}};
+txn_participant_down0(QName, #state{txn = #txn{id = TxnId}} = State) ->
+    txn_participant_applied(QName, TxnId, State);
+txn_participant_down0(_QName, State) ->
+    State.
+
+txn_prepare_failed(QName, TxnId, Desc,
+                   #state{txn = #txn{status = preparing_queues,
+                                     id = TxnId,
+                                     discharging = Discharging}} = State)
+  when is_map_key(QName, Discharging) ->
+    Error = txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                      "~ts ~ts", [rabbit_misc:rs(QName), Desc]),
+    txn_rollback_only(Error, State);
+txn_prepare_failed(_QName, _TxnId, _Desc, State) ->
+    State.
+
+txn_participant_discharged(QName, TxnId, #state{xa_completions = Completions} = State)
+  when is_map_key(TxnId, Completions) ->
+    #{TxnId := #xa_completion{discharging = Discharging} = Completion} = Completions,
+    State#state{xa_completions = Completions#{TxnId := Completion#xa_completion{
+                                                         discharging = maps:remove(QName, Discharging)}}};
+txn_participant_discharged(QName, TxnId, State) ->
+    txn_participant_applied(QName, TxnId, State).
+
+txn_participant_applied(QName, TxnId, #state{txn = #txn{id = TxnId,
+                                                         discharging = Discharging} = Txn} = State) ->
+    State#state{txn = Txn#txn{discharging = maps:remove(QName, Discharging)}};
+txn_participant_applied(_QName, _TxnId, State) ->
+    State.
+
+%% The link was detached because of an error in the transfer. A transaction
+%% must not commit without a transfer that we did not deliver.
+txn_transfer_failed(#'v1_0.transfer'{state = DeliveryState},
+                    #incoming_link{multi_transfer_msg = Multi} = Link,
+                    #state{txn = #txn{id = TxnId,
+                                      status = open}} = State0) ->
+    State = txn_incoming_link_removed(Link, State0),
+    case Multi of
+        #multi_transfer_msg{txn_id = TxnId} ->
+            txn_transfer_failed(State);
+        _ ->
+            case DeliveryState of
+                #'v1_0.transactional_state'{txn_id = {binary, TxnId}} ->
+                    txn_transfer_failed(State);
+                _ ->
+                    State
+            end
+    end;
+txn_transfer_failed(_Transfer, Link, State) ->
+    txn_incoming_link_removed(Link, State).
+
+txn_transfer_failed(State) ->
+    txn_rollback_only(
+      txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                "a transactional transfer failed", []),
+      State).
+
+%% We can no longer send the outcomes of the transactional transfers on
+%% this link, and we no longer learn whether all target queues stored them.
+txn_incoming_link_removed(#incoming_link{incoming_unconfirmed_map = U},
+                          #state{txn = #txn{id = TxnId}} = State) ->
+    case lists:any(fun({_, _, _, Id}) -> Id =:= TxnId end, maps:values(U)) of
+        true ->
+            txn_rollback_only(
+              txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                        "link detached before all its transactional transfers "
+                        "were confirmed", []),
+              State);
+        false ->
+            State
+    end;
+txn_incoming_link_removed(_, State) ->
+    State.
+
+%% The queue decides what happens to the messages of a removed consumer, so
+%% we forget the retired deliveries of removed links. Otherwise, a link
+%% attached later with the same handle would get their outcomes.
+txn_outgoing_link_removed(#state{txn = #txn{retired = Retired0} = Txn,
+                                 outgoing_links = OutgoingLinks} = State)
+  when map_size(Retired0) > 0 ->
+    Retired = maps:filter(fun(_DeliveryId, {#outgoing_unsettled{consumer_tag = Ctag}, _, _}) ->
+                                  is_map_key(ctag_to_handle(Ctag), OutgoingLinks)
+                          end, Retired0),
+    State#state{txn = Txn#txn{retired = Retired}};
+txn_outgoing_link_removed(State) ->
+    State.
+
+txn_max_operations() ->
+    application:get_env(rabbit, amqp_transaction_max_operations,
+                        ?DEFAULT_TXN_MAX_OPERATIONS).
+
+txn_apply_timeout() ->
+    application:get_env(rabbit, amqp_transaction_apply_timeout,
+                        ?DEFAULT_TXN_APPLY_TIMEOUT).
+
+%% Aborts on a best-effort basis. If we die without doing so, the coordinator
+%% learns via its monitor, and the participants resolve the transaction.
+%% A transaction that might have committed is never aborted here.
+abort_txn_on_terminate(#state{txn = #txn{id = TxnId,
+                                         status = Status,
+                                         participants = Participants},
+                              queue_states = QStates})
+  when Status =:= open orelse
+       Status =:= rollback_only ->
+    case get(?TXN_COMMIT_ATTEMPTED) of
+        TxnId ->
+            ok;
+        _ ->
+            ok = rabbit_txn_coordinator:forget(TxnId),
+            ok = txn_counter(?TXN_ROLLED_BACK),
+            _ = maps:fold(fun(QName, ok, QS0) ->
+                                  try rabbit_queue_type:discharge_txn(QName, TxnId, abort, QS0) of
+                                      {ok, QS, _Actions} -> QS
+                                  catch _:_ -> QS0
+                                  end
+                          end, QStates, Participants),
+            ok
+    end;
+abort_txn_on_terminate(_) ->
+    ok.
+
 incoming_link_transfer(
   #'v1_0.transfer'{more = true,
                    %% "The delivery-id MUST be supplied on the first transfer of a multi-transfer delivery."
                    delivery_id = ?UINT(DeliveryId),
-                   settled = Settled},
+                   settled = Settled,
+                   state = DeliveryState},
   MsgPart,
   Link0 = #incoming_link{multi_transfer_msg = undefined},
   State) ->
     %% This is the first transfer of a multi-transfer message.
+    TxnId = transfer_txn_id(DeliveryState),
+    ok = validate_transfer_txn(TxnId, State),
     Link = Link0#incoming_link{
              multi_transfer_msg = #multi_transfer_msg{
                                      payload_fragments_rev = [MsgPart],
@@ -2616,7 +4251,8 @@ incoming_link_transfer(
                                      delivery_id = DeliveryId,
                                      %% "If not set on the first (or only) transfer for a (multi-transfer)
                                      %% delivery, then the settled flag MUST be interpreted as being false."
-                                     settled = default(Settled, false)}},
+                                     settled = default(Settled, false),
+                                     txn_id = TxnId}},
     {ok, [], Link, State};
 incoming_link_transfer(
   #'v1_0.transfer'{more = true,
@@ -2657,6 +4293,7 @@ incoming_link_transfer(
                    delivery_tag = DeliveryTag,
                    settled = MaybeSettled,
                    rcv_settle_mode = RcvSettleMode,
+                   state = DeliveryState,
                    handle = Handle = ?UINT(HandleInt)},
   MsgPart,
   #incoming_link{snd_settle_mode = SndSettleMode,
@@ -2681,19 +4318,26 @@ incoming_link_transfer(
                              msg_interceptor_ctx = MsgIcptCtx,
                              is_jms = IsJms}}) ->
 
-    {PayloadBin, DeliveryId, Settled} =
+    {PayloadBin, DeliveryId, Settled, TxnId} =
     case MultiTransfer of
         undefined ->
             ?UINT(DeliveryId0) = MaybeDeliveryId,
-            {MsgPart, DeliveryId0, default(MaybeSettled, false)};
+            {MsgPart, DeliveryId0, default(MaybeSettled, false),
+             transfer_txn_id(DeliveryState)};
         #multi_transfer_msg{payload_fragments_rev = PFR,
                             delivery_id = FirstDeliveryId,
-                            settled = FirstSettled} ->
+                            settled = FirstSettled,
+                            txn_id = FirstTxnId} ->
             MsgBin0 = list_to_binary(lists:reverse([MsgPart | PFR])),
             ok = validate_multi_transfer_delivery_id(MaybeDeliveryId, FirstDeliveryId),
             ok = validate_multi_transfer_settled(MaybeSettled, FirstSettled),
-            {MsgBin0, FirstDeliveryId, FirstSettled}
+            TxnId0 = case FirstTxnId of
+                         undefined -> transfer_txn_id(DeliveryState);
+                         _ -> FirstTxnId
+                     end,
+            {MsgBin0, FirstDeliveryId, FirstSettled, TxnId0}
     end,
+    ok = validate_transfer_txn(TxnId, State0),
     validate_transfer_snd_settle_mode(SndSettleMode, Settled),
     validate_transfer_rcv_settle_mode(RcvSettleMode, Settled),
     PayloadSize = iolist_size(PayloadBin),
@@ -2714,42 +4358,72 @@ incoming_link_transfer(
             QNames0 = rabbit_exchange:route(X, Mc, #{return_binding_keys => true}),
             QNames = drop_jms_local(IsJms, ContainerId, QNames0),
             rabbit_trace:tap_in(Mc, QNames, ConnName, ChannelNum, Username, Trace),
-            Opts = #{correlation => {HandleInt, DeliveryId},
-                     report_deleted_queues => true},
             Qs0 = rabbit_db_queue:get_targets(QNames),
             Qs = rabbit_amqqueue:prepend_extra_bcc(Qs0),
-            case rabbit_queue_type:deliver(Qs, Mc, Opts, QStates0) of
-                {ok, QStates, Actions} ->
-                    State1 = State0#state{queue_states = QStates,
-                                          permission_cache = PermCache,
-                                          topic_permission_cache = TopicPermCache},
-                    %% Confirms must be registered before processing actions
-                    %% because actions may contain rejections of publishes.
-                    {U, Reply0} = process_routing_confirm(
-                                    Qs, Settled, DeliveryId, U0),
-                    State = handle_queue_actions(Actions, State1),
+            Correlation = {HandleInt, DeliveryId},
+            case txn_transfer(TxnId, X, Qs0, Qs, Correlation, State0) of
+                {deliver, State2} ->
+                    Opts0 = #{correlation => Correlation,
+                              report_deleted_queues => true},
+                    Opts = case TxnId of
+                               undefined -> Opts0;
+                               _ -> Opts0#{txn_id => TxnId}
+                           end,
+                    case rabbit_queue_type:deliver(Qs, Mc, Opts, QStates0) of
+                        {ok, QStates, Actions} ->
+                            State3 = State2#state{queue_states = QStates,
+                                                  permission_cache = PermCache,
+                                                  topic_permission_cache = TopicPermCache},
+                            %% Confirms must be registered before processing actions
+                            %% because actions may contain rejections of publishes.
+                            {U, Reply0} = process_routing_confirm(
+                                            Qs, Settled, DeliveryId, TxnId, U0),
+                            State = handle_queue_actions(Actions, State3),
+                            DeliveryCount = add(DeliveryCount0, 1),
+                            Credit1 = Credit0 - 1,
+                            {Credit, Reply1} = maybe_grant_link_credit(
+                                                 Credit1, MaxLinkCredit,
+                                                 DeliveryCount, map_size(U), Handle),
+                            Reply = Reply0 ++ Reply1,
+                            Link = Link0#incoming_link{
+                                     delivery_count = DeliveryCount,
+                                     credit = Credit,
+                                     incoming_unconfirmed_map = U,
+                                     multi_transfer_msg = undefined},
+                            {ok, Reply, Link, State};
+                        {error, Reason} ->
+                            link_error(
+                              ?V_1_0_AMQP_ERROR_INTERNAL_ERROR,
+                              "failed to deliver message (delivery-tag=~P, delivery-id=~p): ~tP",
+                              [DeliveryTag, ?FORMAT_DEPTH_LIMIT, DeliveryId, Reason, ?FORMAT_DEPTH_LIMIT])
+                    end;
+                {reject, Error, State1} ->
+                    State = State1#state{permission_cache = PermCache,
+                                         topic_permission_cache = TopicPermCache},
+                    Reply0 = case Settled of
+                                 true ->
+                                     [];
+                                 false ->
+                                     [disposition(DeliveryId,
+                                                  delivery_state(#'v1_0.rejected'{error = Error},
+                                                                 TxnId))]
+                             end,
                     DeliveryCount = add(DeliveryCount0, 1),
                     Credit1 = Credit0 - 1,
                     {Credit, Reply1} = maybe_grant_link_credit(
                                          Credit1, MaxLinkCredit,
-                                         DeliveryCount, map_size(U), Handle),
-                    Reply = Reply0 ++ Reply1,
+                                         DeliveryCount, map_size(U0), Handle),
                     Link = Link0#incoming_link{
                              delivery_count = DeliveryCount,
                              credit = Credit,
-                             incoming_unconfirmed_map = U,
                              multi_transfer_msg = undefined},
-                    {ok, Reply, Link, State};
-                {error, Reason} ->
-                    link_error(
-                      ?V_1_0_AMQP_ERROR_INTERNAL_ERROR,
-                      "failed to deliver message (delivery-tag=~P, delivery-id=~p): ~tP",
-                      [DeliveryTag, ?FORMAT_DEPTH_LIMIT, DeliveryId, Reason, ?FORMAT_DEPTH_LIMIT])
+                    {ok, Reply0 ++ Reply1, Link, State}
             end;
         {error, {anonymous_terminus, false}, #'v1_0.error'{} = Err} ->
             Disposition = case Settled of
                               true -> [];
-                              false -> [released(DeliveryId)]
+                              false -> [disposition(DeliveryId,
+                                                    delivery_state(#'v1_0.released'{}, TxnId))]
                           end,
             Detach = [detach(HandleInt, Link0, Err)],
             {error, Disposition ++ Detach};
@@ -2762,7 +4436,8 @@ incoming_link_transfer(
                     Detach = detach(HandleInt, Link0, Err1),
                     {error, [Detach]};
                 false ->
-                    Disposition = disposition_rejected(DeliveryId, Err),
+                    Disposition = disposition(DeliveryId,
+                                              delivery_state(#'v1_0.rejected'{error = Err}, TxnId)),
                     DeliveryCount = add(DeliveryCount0, 1),
                     Credit1 = Credit0 - 1,
                     {Credit, Reply0} = maybe_grant_link_credit(
@@ -2884,32 +4559,32 @@ too_many_x_cc(Len) ->
     #'v1_0.error'{condition = ?V_1_0_AMQP_ERROR_INVALID_FIELD,
                   description = {utf8, Desc}}.
 
-process_routing_confirm([], _SenderSettles = true, _, U) ->
+process_routing_confirm([], _SenderSettles = true, _, _, U) ->
     rabbit_global_counters:messages_unroutable_dropped(?PROTOCOL, 1),
     {U, []};
-process_routing_confirm([], _SenderSettles = false, DeliveryId, U) ->
+process_routing_confirm([], _SenderSettles = false, DeliveryId, TxnId, U) ->
     rabbit_global_counters:messages_unroutable_returned(?PROTOCOL, 1),
-    Disposition = released(DeliveryId),
+    Disposition = disposition(DeliveryId, delivery_state(#'v1_0.released'{}, TxnId)),
     {U, [Disposition]};
-process_routing_confirm([_|_] = Qs, SenderSettles, DeliveryId, U0) ->
+process_routing_confirm([_|_] = Qs, SenderSettles, DeliveryId, TxnId, U0) ->
     false = maps:is_key(DeliveryId, U0),
     QNames = rabbit_amqqueue:queue_names(Qs),
     Map = maps:from_keys(QNames, ok),
-    U = U0#{DeliveryId => {Map, SenderSettles, false}},
+    U = U0#{DeliveryId => {Map, SenderSettles, false, TxnId}},
     rabbit_global_counters:messages_routed(?PROTOCOL, map_size(Map)),
     {U, []}.
 
-released(DeliveryId) ->
+disposition(DeliveryId, DeliveryState) ->
     #'v1_0.disposition'{role = ?AMQP_ROLE_RECEIVER,
                         first = ?UINT(DeliveryId),
                         settled = true,
-                        state = #'v1_0.released'{}}.
+                        state = DeliveryState}.
 
-disposition_rejected(DeliveryId, Error) ->
-    #'v1_0.disposition'{role = ?AMQP_ROLE_RECEIVER,
-                        first = ?UINT(DeliveryId),
-                        settled = true,
-                        state = #'v1_0.rejected'{error = Error}}.
+delivery_state(Outcome, undefined) ->
+    Outcome;
+delivery_state(Outcome, TxnId) ->
+    #'v1_0.transactional_state'{txn_id = {binary, TxnId},
+                                outcome = Outcome}.
 
 rejected(QNameBin, maxlen) ->
     #'v1_0.rejected'{
@@ -2936,7 +4611,38 @@ rejected(QNameBin, down) ->
                   description = {utf8, <<"queue '", QNameBin/binary, "' is unavailable">>},
                   info = {map,
                           [{{symbol, <<"queue">>}, {utf8, QNameBin}},
-                           {{symbol, <<"reason">>}, {symbol, <<"unavailable">>}}]}}}.
+                           {{symbol, <<"reason">>}, {symbol, <<"unavailable">>}}]}}};
+rejected(QNameBin, txn_conflict) ->
+    #'v1_0.rejected'{
+       error = #'v1_0.error'{
+                  condition = ?V_1_0_AMQP_ERROR_ILLEGAL_STATE,
+                  description = {utf8, <<"queue '", QNameBin/binary,
+                                         "' holds work of another transaction of this session">>},
+                  info = {map,
+                          [{{symbol, <<"queue">>}, {utf8, QNameBin}},
+                           {{symbol, <<"reason">>}, {symbol, <<"transaction-conflict">>}}]}}};
+rejected(QNameBin, not_checked_out) ->
+    %% The queue rejects all further work of a transaction once it could not
+    %% record one of its settlements.
+    #'v1_0.rejected'{
+       error = #'v1_0.error'{
+                  condition = ?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                  description = {utf8, <<"queue '", QNameBin/binary,
+                                         "' cannot apply a settlement of this transaction "
+                                         "because the message is no longer acquired">>},
+                  info = {map,
+                          [{{symbol, <<"queue">>}, {utf8, QNameBin}},
+                           {{symbol, <<"reason">>}, {symbol, <<"not-acquired">>}}]}}};
+rejected(QNameBin, txn_not_supported) ->
+    #'v1_0.rejected'{
+       error = #'v1_0.error'{
+                  condition = ?V_1_0_AMQP_ERROR_NOT_IMPLEMENTED,
+                  description = {utf8, <<"queue '", QNameBin/binary,
+                                         "' does not support transactions until all its "
+                                         "members have been upgraded">>},
+                  info = {map,
+                          [{{symbol, <<"queue">>}, {utf8, QNameBin}},
+                           {{symbol, <<"reason">>}, {symbol, <<"transactions-not-supported">>}}]}}}.
 
 maybe_grant_link_credit(Credit, MaxLinkCredit, DeliveryCount, NumUnconfirmed, Handle) ->
     case grant_link_credit(Credit, MaxLinkCredit, NumUnconfirmed) of
@@ -3314,6 +5020,31 @@ maybe_send_mgmt_flow_reply(#management_link_pair{outgoing_half = Handle,
 maybe_send_mgmt_flow_reply(#management_link_pair{}, State) ->
     State.
 
+%% "If the link endpoint does not support transactional acquisition,
+%% the link MUST be terminated with a not-implemented error." [4.4.3]
+outgoing_link_flow(Link, #'v1_0.flow'{handle = Handle,
+                                      properties = Properties} = Flow, State0) ->
+    case Properties of
+        {map, KVs} when is_list(KVs) ->
+            case lists:keymember({symbol, <<"txn-id">>}, 1, KVs) of
+                true ->
+                    Error = #'v1_0.error'{
+                               condition = ?V_1_0_AMQP_ERROR_NOT_IMPLEMENTED,
+                               description = {utf8, <<"transactional acquisition "
+                                                      "is not supported">>}},
+                    Detach = #'v1_0.detach'{handle = Handle,
+                                            closed = true,
+                                            error = Error},
+                    {ok, Frames, State} = handle_frame(Detach, State0),
+                    send_frames(Frames, State),
+                    State;
+                false ->
+                    handle_outgoing_link_flow_control(Link, Flow, State0)
+            end;
+        _ ->
+            handle_outgoing_link_flow_control(Link, Flow, State0)
+    end.
+
 handle_outgoing_link_flow_control(
   #outgoing_link{queue_name = QName,
                  consumer_tag = Ctag,
@@ -3649,8 +5380,13 @@ parse_filters(Filter = {{symbol, _Key}, Value},
             Acc
     end.
 
-validate_attach(#'v1_0.attach'{target = #'v1_0.coordinator'{}}) ->
-    exit_not_implemented("Transactions not supported");
+validate_attach(#'v1_0.attach'{target = #'v1_0.coordinator'{}} = Attach) ->
+    case rabbit_txn_coordinator:is_enabled() of
+        true ->
+            validate_attach(Attach#'v1_0.attach'{target = undefined});
+        false ->
+            exit_not_implemented("Transactions not supported")
+    end;
 validate_attach(#'v1_0.attach'{unsettled = {map, [_|_]}}) ->
     exit_not_implemented("Link recovery not supported");
 validate_attach(#'v1_0.attach'{incomplete_unsettled = true}) ->
@@ -3673,11 +5409,17 @@ validate_handle_not_in_use(Handle, #state{incoming_links = IL,
        is_map_key(Handle, OL) orelse
        is_map_key(Handle, IML) orelse
        is_map_key(Handle, OML) ->
-    protocol_error(?V_1_0_SESSION_ERROR_HANDLE_IN_USE,
-                   "handle ~b is already associated with a link",
-                   [Handle]);
+    error_handle_in_use(Handle);
+validate_handle_not_in_use(Handle, #state{control_link = #control_link{handle = Handle}}) ->
+    error_handle_in_use(Handle);
 validate_handle_not_in_use(_, _) ->
     ok.
+
+-spec error_handle_in_use(link_handle()) -> no_return().
+error_handle_in_use(Handle) ->
+    protocol_error(?V_1_0_SESSION_ERROR_HANDLE_IN_USE,
+                   "handle ~b is already associated with a link",
+                   [Handle]).
 
 validate_multi_transfer_delivery_id(?UINT(Id), Id) ->
     ok;
@@ -4223,6 +5965,8 @@ format_status(
                     management_link_pairs = ManagementLinks,
                     incoming_management_links = IncomingManagementLinks,
                     outgoing_management_links = OutgoingManagementLinks,
+                    control_link = ControlLink,
+                    txn = Txn,
                     outgoing_unsettled_map = OutgoingUnsettledMap,
                     stashed_rejected = StashedRejected,
                     stashed_settled = StashedSettled,
@@ -4245,6 +5989,8 @@ format_status(
               management_link_pairs => ManagementLinks,
               incoming_management_links => IncomingManagementLinks,
               outgoing_management_links => OutgoingManagementLinks,
+              control_link => ControlLink,
+              txn => Txn,
               outgoing_unsettled_map => OutgoingUnsettledMap,
               stashed_rejected => StashedRejected,
               stashed_settled => StashedSettled,
