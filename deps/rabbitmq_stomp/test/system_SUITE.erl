@@ -131,6 +131,7 @@ groups() ->
                 declare_with_invalid_argument_is_refused,
                 topic_subscription_with_queue_type,
                 malformed_durable_is_refused,
+                prefetch_count_above_limit_is_refused,
                 stream_subscription_with_auto_ack_creates_no_queue,
                 failed_subscription_deletes_only_its_own_queue,
                 failed_binding_deletes_new_queue,
@@ -2392,6 +2393,24 @@ malformed_durable_is_refused(Config) ->
                                                   {<<"durable">>, <<"maybe">>}]),
               ?assertEqual(<<"precondition_failed">>, maps:get(<<"message">>, Hdrs)),
               ?assertEqual([], queue_types(Config, VHost))
+      end).
+
+prefetch_count_above_limit_is_refused(Config) ->
+    with_dqt_vhost(
+      Config, ?FUNCTION_NAME, <<"classic">>,
+      fun(Client, VHost) ->
+              Hdrs = dqt_subscribe_error(Client, [{<<"destination">>, <<"/queue/dqt-q">>},
+                                                  {<<"ack">>, <<"client">>},
+                                                  {<<"prefetch-count">>, <<"4001">>}]),
+              ?assertEqual(<<"Invalid header">>, maps:get(<<"message">>, Hdrs)),
+              ?assertEqual([], queue_types(Config, VHost)),
+
+              Client1 = connect_to_vhost(Config, VHost),
+              {ok, _, _, _} = dqt_subscribe(Client1, [{<<"id">>, <<"0">>},
+                                                      {<<"destination">>, <<"/queue/dqt-q">>},
+                                                      {<<"ack">>, <<"client">>},
+                                                      {<<"prefetch-count">>, <<"4000">>}]),
+              ?assertEqual(1, length(queue_types(Config, VHost)))
       end).
 
 stream_subscription_with_auto_ack_creates_no_queue(Config) ->
