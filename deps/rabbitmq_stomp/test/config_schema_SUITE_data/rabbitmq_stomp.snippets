@@ -100,6 +100,11 @@
   [{rabbitmq_stomp,[{max_frame_size_unauthenticated,32768}]}],
   [rabbitmq_stomp]},
 
+ {max_prefetch_count,
+  "stomp.max_prefetch_count = 500",
+  [{rabbitmq_stomp,[{max_prefetch_count,500}]}],
+  [rabbitmq_stomp]},
+
  {max_connections,
   "stomp.max_connections = 10",
   [{rabbitmq_stomp,[{max_connections, 10}]}],

@@ -185,3 +185,10 @@ end}.
 
 {mapping, "stomp.max_frame_size_unauthenticated", "rabbitmq_stomp.max_frame_size_unauthenticated",
     [{datatype, {integer, positive}}]}.
+
+%% Maximum value of the `prefetch-count` SUBSCRIBE header.
+%%
+%% Defaults to 4000.
+
+{mapping, "stomp.max_prefetch_count", "rabbitmq_stomp.max_prefetch_count",
+    [{datatype, {integer, positive}}]}.
