@@ -11,6 +11,7 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("amqp10_common/include/amqp10_framing.hrl").
 -include_lib("amqp10_common/include/amqp10_sole_conn.hrl").
+-include_lib("rabbitmq_ct_helpers/include/rabbit_assert.hrl").
 
 -compile([nowarn_export_all,
           export_all]).
@@ -28,14 +29,17 @@
 all() ->
     [
       {group, cluster_size_1},
-      {group, cluster_size_3}
+      {group, cluster_size_3},
+      {group, cluster_size_3_node_removal}
     ].
 
 groups() ->
     [
      {cluster_size_1, [shuffle], all_tests()},
      {cluster_size_3, [shuffle],
-      all_tests() ++ [eager_cluster_formation_on_first_sole_conn]}
+      all_tests() ++ [eager_cluster_formation_on_first_sole_conn]},
+     {cluster_size_3_node_removal, [],
+      [forget_cluster_node_after_stop_app]}
     ].
 
 all_tests() ->
@@ -53,12 +57,22 @@ all_tests() ->
      sole_conn_gen_server_supervised
     ].
 
+init_per_group(cluster_size_3_node_removal = Group, Config) ->
+    case rabbit_ct_helpers:is_mixed_versions() of
+        true ->
+            {skip, "reset_local_store/0 is not available on older nodes"};
+        false ->
+            init_per_group1(Group, Config)
+    end;
 init_per_group(Group, Config) ->
+    init_per_group1(Group, Config).
+
+init_per_group1(Group, Config) ->
     {ok, _} = application:ensure_all_started(amqp10_client),
     rabbit_ct_helpers:log_environment(),
     Nodes = case Group of
-                cluster_size_3 -> 3;
-                _ -> 1
+                cluster_size_1 -> 1;
+                _ -> 3
             end,
     Suffix = rabbit_ct_helpers:testcase_absname(Config, "", "-"),
     Config1 = rabbit_ct_helpers:set_config(
@@ -551,6 +565,50 @@ eager_cluster_formation_on_first_sole_conn(Config) ->
      end || NodeIndex <- lists:seq(0, NodeCount - 1)],
 
     close_connection_sync(Connection).
+
+forget_cluster_node_after_stop_app(Config) ->
+    [Server1, Server2, Server3] = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+    Store = rabbit_sole_conn:get_store_id(),
+    ContainerId = atom_to_binary(?FUNCTION_NAME),
+    OpnConf = (connection_config(0, Config))#{
+                container_id => ContainerId,
+                desired_capabilities => [?CAP_SOLE_CONN],
+                notify_with_performative => true
+               },
+    {ok, Connection1} = amqp10_client:open_connection(OpnConf),
+    receive {amqp10_event, {connection, Connection1, {opened, _}}} -> ok
+    after 10000 -> ct:fail(opened_timeout)
+    end,
+
+    ok = rabbit_ct_broker_helpers:stop_broker(Config, Server3),
+    ok = rabbit_ct_broker_helpers:forget_cluster_node(Config, Server1, Server3),
+
+    %% With the leader stopped, `Server1` has no quorum until eviction
+    %% restarts the store on `Server2`.
+    _ = rabbit_ct_broker_helpers:rpc(Config, Server1, ra, transfer_leadership,
+                                     [{Store, Server1}, {Store, Server2}]),
+    ?awaitMatch({ok, _, {_, Server2}},
+                rabbit_ct_broker_helpers:rpc(Config, Server1, ra, members,
+                                             [{Store, Server1}]),
+                30000),
+
+    ok = rabbit_ct_broker_helpers:stop_broker(Config, Server2),
+    ok = rabbit_ct_broker_helpers:forget_cluster_node(Config, Server1, Server2),
+    ?awaitMatch({ok, [{_, Server1}], _},
+                rabbit_ct_broker_helpers:rpc(Config, Server1, ra, members,
+                                             [{Store, Server1}]),
+                30000),
+
+    {ok, Connection2} = amqp10_client:open_connection(
+                          OpnConf#{container_id => <<ContainerId/binary, "-2">>}),
+    receive {amqp10_event, {connection, Connection2,
+                            {opened, #'v1_0.open'{properties = Props}}}} ->
+                ?assertNot(has_field(?AMQP_ERROR_CONNECTION_ESTABLISHMENT_FAILED, Props))
+    after 30000 -> ct:fail(opened_timeout)
+    end,
+
+    ok = close_connection_sync(Connection2),
+    ok = close_connection_sync(Connection1).
 
 %% ------------------------------------------------------------------
 %% Internal Helpers
