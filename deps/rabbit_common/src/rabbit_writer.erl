@@ -44,7 +44,7 @@
          send_command_and_ack/2, send_command_and_ack/3,
          flush/1]).
 -export([internal_send_command/3]).
--export([msg_size/1, reply_size/1, maybe_gc_large_msg/1, maybe_gc_large_msg/2]).
+-export([msg_size/1, content_size/1, maybe_gc_large_msg/1, maybe_gc_large_msg/2]).
 
 -record(wstate, {
     %% socket (port)
@@ -116,7 +116,7 @@
 
 -spec msg_size
         (rabbit_types:content() | rabbit_types:message()) -> non_neg_integer().
--spec reply_size(rabbit_types:content()) -> non_neg_integer().
+-spec content_size(rabbit_types:content()) -> non_neg_integer().
 
 -spec maybe_gc_large_msg
         (rabbit_types:content() | rabbit_types:message()) -> non_neg_integer().
@@ -215,7 +215,7 @@ handle_message({send_command_flow, MethodRecord, Content, Sender}, State) ->
 handle_message({send_command_and_ack, MethodRecord, Sender}, State) ->
     ack_command(Sender, 0, internal_send_command_async(MethodRecord, State));
 handle_message({send_command_and_ack, MethodRecord, Content, Sender}, State) ->
-    ack_command(Sender, reply_size(Content),
+    ack_command(Sender, content_size(Content),
                 internal_send_command_async(MethodRecord, Content, State));
 handle_message({send_command_and_notify, QPid, ChPid, MethodRecord}, State) ->
     State1 = internal_send_command_async(MethodRecord, State),
@@ -410,7 +410,7 @@ maybe_gc_large_msg(Content, GCThreshold) ->
 msg_size(#content{payload_fragments_rev = PFR}) -> iolist_size(PFR);
 msg_size(#basic_message{content = Content})     -> msg_size(Content).
 
-reply_size(#content{properties_bin = PropsBin} = Content) when is_binary(PropsBin) ->
+content_size(#content{properties_bin = PropsBin} = Content) when is_binary(PropsBin) ->
     byte_size(PropsBin) + msg_size(Content);
-reply_size(Content) ->
+content_size(Content) ->
     msg_size(Content).
