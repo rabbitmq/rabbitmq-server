@@ -123,6 +123,8 @@ groups() ->
        max_message_size_server_to_client,
        multi_transfer_empty_fragments,
        multi_transfer_max_message_size_exceeded,
+       reuse_link_handle_pipelined_attach,
+       reuse_link_handle_after_detach,
        global_counters,
        stream_bloom_filter,
        available_messages_classic_queue,
@@ -4899,6 +4901,84 @@ multi_transfer_max_message_size_exceeded(Config) ->
                  raw_recv_until(Sock, 'v1_0.end')),
     ok = gen_tcp:close(Sock).
 
+reuse_link_handle_pipelined_attach(Config) ->
+    {ClassicQ, QuorumQ, Init} = reuse_link_handle_init(Config),
+    Sock = raw_open_session(Config),
+    ok = gen_tcp:send(Sock, raw_attach_receiver(5, <<"r1">>, ClassicQ)),
+    ?assertMatch(#'v1_0.attach'{}, raw_recv_until(Sock, 'v1_0.attach')),
+
+    %% Attaching to a quorum queue blocks the session on a Ra command, so the
+    %% frames that follow are in its mailbox before it processes the first of them.
+    ok = gen_tcp:send(Sock, [raw_attach_receiver(7, <<"r2">>, QuorumQ),
+                             raw_flow(1000, 5, 0, 100, true),
+                             raw_detach(5),
+                             raw_attach_receiver(5, <<"r3">>, QuorumQ)]),
+    ?assertMatch(#'v1_0.detach'{}, raw_recv_until(Sock, 'v1_0.detach')),
+    ?assertMatch(#'v1_0.attach'{handle = {uint, 5}}, raw_recv_until(Sock, 'v1_0.attach')),
+
+    ok = gen_tcp:send(Sock, raw_flow(1000, 5, 0, 1, true)),
+    ?assertMatch([#'v1_0.transfer'{},
+                  #'v1_0.flow'{delivery_count = {uint, 1},
+                               link_credit = {uint, 0}}],
+                 raw_recv_link_until_flow(Sock, 5)),
+    ok = gen_tcp:close(Sock),
+    reuse_link_handle_close(ClassicQ, QuorumQ, Init).
+
+reuse_link_handle_after_detach(Config) ->
+    {ClassicQ, QuorumQ, Init} = reuse_link_handle_init(Config),
+    Sessions = rpc(Config, rabbit_amqp_session, list_local, []),
+    Sock = raw_open_session(Config),
+    [Session] = rpc(Config, rabbit_amqp_session, list_local, []) -- Sessions,
+    ok = gen_tcp:send(Sock, [raw_attach_receiver(5, <<"r1">>, ClassicQ),
+                             raw_attach_receiver(6, <<"r2">>, QuorumQ)]),
+    ?assertMatch(#'v1_0.attach'{}, raw_recv_until(Sock, 'v1_0.attach')),
+    ?assertMatch(#'v1_0.attach'{}, raw_recv_until(Sock, 'v1_0.attach')),
+
+    ok = gen_tcp:send(Sock, raw_flow(0, 6, 0, 1, false)),
+    eventually(?_assertMatch(#{outgoing_pending := 2}, formatted_state(Session))),
+    ok = gen_tcp:send(Sock, [raw_attach_receiver(7, <<"r3">>, QuorumQ),
+                             raw_flow(0, 5, 0, 100, true),
+                             raw_detach(5)]),
+    ?assertMatch(#'v1_0.detach'{}, raw_recv_until(Sock, 'v1_0.detach')),
+    %% The credit reply of the classic queue waits behind the delivery on handle 6.
+    eventually(?_assertMatch(#{outgoing_pending := 3}, formatted_state(Session))),
+
+    ok = gen_tcp:send(Sock, raw_attach_receiver(5, <<"r4">>, QuorumQ)),
+    ?assertMatch(#'v1_0.attach'{handle = {uint, 5}}, raw_recv_until(Sock, 'v1_0.attach')),
+    ok = gen_tcp:send(Sock, [raw_flow(1000),
+                             raw_flow(1000, 5, 0, 1, true)]),
+    ?assertMatch([#'v1_0.transfer'{},
+                  #'v1_0.flow'{delivery_count = {uint, 1},
+                               link_credit = {uint, 0}}],
+                 raw_recv_link_until_flow(Sock, 5)),
+    ok = gen_tcp:close(Sock),
+    reuse_link_handle_close(ClassicQ, QuorumQ, Init).
+
+reuse_link_handle_init(Config) ->
+    ClassicQ = <<"classic queue">>,
+    QuorumQ = <<"quorum queue">>,
+    {_, Session, LinkPair} = Init = init(Config),
+    {ok, #{type := <<"classic">>}} = rabbitmq_amqp_client:declare_queue(
+                                       LinkPair, ClassicQ,
+                                       #{arguments => #{<<"x-queue-type">> => {utf8, <<"classic">>}}}),
+    {ok, #{type := <<"quorum">>}} = rabbitmq_amqp_client:declare_queue(
+                                      LinkPair, QuorumQ,
+                                      #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>}}}),
+    [begin
+         {ok, Sender} = amqp10_client:attach_sender_link(
+                          Session, <<"sender">>, rabbitmq_amqp_address:queue(QName)),
+         ok = wait_for_credit(Sender),
+         ok = send_messages(Sender, NumMsgs, false),
+         ok = wait_for_accepts(NumMsgs),
+         ok = detach_link_sync(Sender)
+     end || {QName, NumMsgs} <- [{ClassicQ, 1}, {QuorumQ, 3}]],
+    {ClassicQ, QuorumQ, Init}.
+
+reuse_link_handle_close(ClassicQ, QuorumQ, {_, _, LinkPair} = Init) ->
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, ClassicQ),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QuorumQ),
+    ok = close(Init).
+
 last_queue_confirms(Config) ->
     ClassicQ = <<"my classic queue">>,
     QuorumQ = <<"my quorum queue">>,
@@ -9054,6 +9134,18 @@ assert_active_notification(_, _, <<"classic">>, _) ->
 
 %% A sender link on a plain socket, for frames that `amqp10_client` does not send.
 raw_attach_sender(Config, Address) ->
+    Sock = raw_open_session(Config),
+    ok = gen_tcp:send(Sock, raw_frame(#'v1_0.attach'{name = {utf8, <<"sender">>},
+                                                     handle = {uint, 0},
+                                                     role = false,
+                                                     source = #'v1_0.source'{},
+                                                     target = #'v1_0.target'{
+                                                                 address = {utf8, Address}},
+                                                     initial_delivery_count = {uint, 0}})),
+    #'v1_0.attach'{} = raw_recv(Sock),
+    Sock.
+
+raw_open_session(Config) ->
     Port = get_node_config(Config, 0, tcp_port_amqp),
     {ok, Sock} = gen_tcp:connect("localhost", Port, [binary, {active, false}]),
     ok = gen_tcp:send(Sock, <<"AMQP", 3, 1, 0, 0>>),
@@ -9072,15 +9164,46 @@ raw_attach_sender(Config, Address) ->
                                                     incoming_window = {uint, 1000},
                                                     outgoing_window = {uint, 1000}})),
     #'v1_0.begin'{} = raw_recv(Sock),
-    ok = gen_tcp:send(Sock, raw_frame(#'v1_0.attach'{name = {utf8, <<"sender">>},
-                                                     handle = {uint, 0},
-                                                     role = false,
-                                                     source = #'v1_0.source'{},
-                                                     target = #'v1_0.target'{
-                                                                 address = {utf8, Address}},
-                                                     initial_delivery_count = {uint, 0}})),
-    #'v1_0.attach'{} = raw_recv(Sock),
     Sock.
+
+raw_attach_receiver(Handle, Name, QName) ->
+    raw_frame(#'v1_0.attach'{name = {utf8, Name},
+                             handle = {uint, Handle},
+                             role = true,
+                             snd_settle_mode = ?V_1_0_SENDER_SETTLE_MODE_SETTLED,
+                             source = #'v1_0.source'{
+                                         address = {utf8, rabbitmq_amqp_address:queue(QName)}},
+                             target = #'v1_0.target'{}}).
+
+raw_detach(Handle) ->
+    raw_frame(#'v1_0.detach'{handle = {uint, Handle},
+                             closed = true}).
+
+raw_flow(IncomingWindow) ->
+    raw_frame(#'v1_0.flow'{next_incoming_id = {uint, 0},
+                           incoming_window = {uint, IncomingWindow},
+                           next_outgoing_id = {uint, 0},
+                           outgoing_window = {uint, 1000}}).
+
+raw_flow(IncomingWindow, Handle, DeliveryCount, LinkCredit, Drain) ->
+    raw_frame(#'v1_0.flow'{next_incoming_id = {uint, 0},
+                           incoming_window = {uint, IncomingWindow},
+                           next_outgoing_id = {uint, 0},
+                           outgoing_window = {uint, 1000},
+                           handle = {uint, Handle},
+                           delivery_count = {uint, DeliveryCount},
+                           link_credit = {uint, LinkCredit},
+                           drain = Drain}).
+
+raw_recv_link_until_flow(Sock, Handle) ->
+    case raw_recv(Sock) of
+        #'v1_0.flow'{handle = {uint, Handle}} = Flow ->
+            [Flow];
+        #'v1_0.transfer'{handle = {uint, Handle}} = Transfer ->
+            [Transfer | raw_recv_link_until_flow(Sock, Handle)];
+        _ ->
+            raw_recv_link_until_flow(Sock, Handle)
+    end.
 
 raw_frame(Performative) ->
     raw_frame(Performative, <<>>).

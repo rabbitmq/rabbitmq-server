@@ -236,6 +236,7 @@
           %% or a topic filter, an outgoing link will always consume from a queue.
           queue_name :: rabbit_amqqueue:name(),
           queue_type :: rabbit_queue_type:queue_type(),
+          consumer_tag :: rabbit_types:ctag(),
           dynamic :: boolean(),
           send_settled :: boolean(),
           max_message_size :: unlimited | pos_integer(),
@@ -392,6 +393,8 @@
           incoming_links = #{} :: #{link_handle() => #incoming_link{}},
           %% We send messages to clients on outgoing links.
           outgoing_links = #{} :: #{link_handle() => #outgoing_link{}},
+
+          consumer_tags_created = 0 :: non_neg_integer(),
 
           management_link_pairs = #{} :: #{LinkName :: binary() => #management_link_pair{}},
           incoming_management_links = #{} :: #{link_handle() => #management_link{}},
@@ -893,6 +896,7 @@ handle_stashed_consumer_timeout(#state{cfg = #cfg{container_id = ContainerId,
                       case Acc of
                           #{Handle := #outgoing_link{name = LinkName,
                                                      queue_name = QName,
+                                                     consumer_tag = CTag,
                                                      timeout_log_level = Level} = Link} ->
                               ?LOG(Level,
                                    "released unsettled messages due to consumer timeout on "
@@ -1038,10 +1042,11 @@ destroy_incoming_link(_, _, _, Acc) ->
     Acc.
 
 destroy_outgoing_link(Handle,
-                      Link = #outgoing_link{queue_name = #resource{name = QNameBin}},
+                      Link = #outgoing_link{queue_name = #resource{name = QNameBin},
+                                            consumer_tag = Ctag},
                       QNameBin,
                       {Frames, Unsettled0, Pending0, Links}) ->
-    {Unsettled, Pending} = remove_outgoing_link(Handle, Unsettled0, Pending0),
+    {Unsettled, Pending} = remove_outgoing_link(Ctag, Unsettled0, Pending0),
     {[detach(Handle, Link, ?V_1_0_AMQP_ERROR_RESOURCE_DELETED) | Frames],
      Unsettled,
      Pending,
@@ -1305,9 +1310,9 @@ handle_frame(Detach0 = #'v1_0.detach'{handle = ?UINT(HandleInt),
     case maps:take(HandleInt, OutgoingLinks0) of
         {#outgoing_link{queue_name = QName,
                         queue_type = QType,
+                        consumer_tag = Ctag,
                         is_jms_subscription_lookup = IsJmsSubscriptionLookup,
                         dynamic = Dynamic}, OutgoingLinks1} ->
-            Ctag = handle_to_ctag(HandleInt),
             {Unsettled1, Pending1} = remove_outgoing_link(Ctag, Unsettled0, Pending0),
             case Dynamic of
                 true when QType =:= rabbit_classic_queue ->
@@ -1585,12 +1590,14 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                              properties = Properties},
               State0 = #state{queue_states = QStates0,
                               outgoing_links = OutgoingLinks0,
+                              consumer_tags_created = CtagsCreated,
                               permission_cache = PermCache0,
                               topic_permission_cache = TopicPermCache0,
                               cfg = #cfg{vhost = Vhost,
                                          user = User = #user{username = Username},
                                          reader_pid = ReaderPid,
                                          is_jms = IsJms} = Cfg}) ->
+    Ctag = new_consumer_tag(HandleInt, CtagsCreated),
     {SndSettled, EffectiveSndSettleMode} =
     case SndSettleMode of
         ?V_1_0_SENDER_SETTLE_MODE_SETTLED ->
@@ -1659,7 +1666,7 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                                      limiter_pid => none,
                                      limiter_active => false,
                                      mode => {credited, ?INITIAL_DELIVERY_COUNT},
-                                     consumer_tag => handle_to_ctag(HandleInt),
+                                     consumer_tag => Ctag,
                                      exclusive_consume => ExclConsume,
                                      args => ConsumerArgs,
                                      filter => ConsumerFilter,
@@ -1696,6 +1703,7 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                                           source_address = SourceAddress,
                                           queue_name = queue_resource(Vhost, QNameBin),
                                           queue_type = QType,
+                                          consumer_tag = Ctag,
                                           dynamic = default(Source#'v1_0.source'.dynamic, false),
                                           send_settled = SndSettled,
                                           max_message_size = max_message_size(MaybeMaxMessageSize),
@@ -1715,6 +1723,7 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                                    OutgoingLinks = OutgoingLinks0#{HandleInt => L},
                                    State1 = State0#state{queue_states = QStates,
                                                          outgoing_links = OutgoingLinks,
+                                                         consumer_tags_created = CtagsCreated + 1,
                                                          permission_cache = PermCache,
                                                          topic_permission_cache = TopicPermCache},
                                    rabbit_global_counters:consumer_created(?PROTOCOL),
@@ -1752,6 +1761,7 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                    source_address = SourceAddress,
                    queue_name = QName,
                    queue_type = QType,
+                   consumer_tag = Ctag,
                    dynamic = false,
                    send_settled = SndSettled,
                    max_message_size = max_message_size(MaybeMaxMessageSize),
@@ -1771,6 +1781,7 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                    is_jms_subscription_lookup = true},
             OutgoingLinks = OutgoingLinks0#{HandleInt => L},
             State = State0#state{outgoing_links = OutgoingLinks,
+                                 consumer_tags_created = CtagsCreated + 1,
                                  permission_cache = PermCache,
                                  topic_permission_cache = TopicPermCache},
             rabbit_global_counters:consumer_created(?PROTOCOL),
@@ -1820,7 +1831,7 @@ handle_credit_reply(#credit_reply{ctag = Ctag} = Action,
                     #state{outgoing_links = OutgoingLinks} = State) ->
     Handle = ctag_to_handle(Ctag),
     case OutgoingLinks of
-        #{Handle := Link} ->
+        #{Handle := #outgoing_link{consumer_tag = Ctag} = Link} ->
             handle_credit_reply0(Action, Handle, Link, State);
         _ ->
             %% Ignore credit reply for a detached link.
@@ -2062,8 +2073,8 @@ send_pending_delivery(#pending_delivery{
                                         channel_num = Ch}
                             } = State0) ->
     Handle = ctag_to_handle(Ctag),
-    case is_map_key(Handle, OutgoingLinks) of
-        true ->
+    case OutgoingLinks of
+        #{Handle := #outgoing_link{consumer_tag = Ctag}} ->
             case send_frames(send_fun(WriterPid, Ch), Frames, Space) of
                 {sent_all, SpaceLeft} ->
                     State1 = State0#state{outgoing_pending = Buf0},
@@ -2074,7 +2085,7 @@ send_pending_delivery(#pending_delivery{
                     State = State0#state{outgoing_pending = Buf},
                     {SpaceLeft, State}
             end;
-        false ->
+        _ ->
             %% Link got detached. Either the client closed the link in which case the queue
             %% already requeued all checked out messages or the queue doesn't exist anymore
             %% in which case there is no point in requeuing this message.
@@ -2423,6 +2434,7 @@ handle_deliver(ConsumerTag, AckRequired,
     Handle = ctag_to_handle(ConsumerTag),
     case OutgoingLinks of
         #{Handle := #outgoing_link{queue_type = QType,
+                                   consumer_tag = ConsumerTag,
                                    send_settled = SendSettled,
                                    max_message_size = MaxMessageSize}} ->
             Dtag = delivery_tag(MsgId, SendSettled),
@@ -2451,8 +2463,8 @@ handle_deliver(ConsumerTag, AckRequired,
                         outgoing_delivery_id = add(DeliveryId, 1)};
         _ ->
             ?LOG_WARNING(
-               "No link handle ~b exists for delivery with consumer tag ~p from queue ~tp",
-               [Handle, ConsumerTag, QName]),
+               "No link exists for delivery with consumer tag ~p from queue ~tp",
+               [ConsumerTag, QName]),
             State
     end.
 
@@ -3304,6 +3316,7 @@ maybe_send_mgmt_flow_reply(#management_link_pair{}, State) ->
 
 handle_outgoing_link_flow_control(
   #outgoing_link{queue_name = QName,
+                 consumer_tag = Ctag,
                  client_flow_ctl = CFC,
                  queue_flow_ctl = QFC,
                  at_least_one_credit_req_in_flight = CreditReqInFlight
@@ -3317,7 +3330,6 @@ handle_outgoing_link_flow_control(
   #state{outgoing_links = OutgoingLinks,
          queue_states = QStates0
         } = State0) ->
-    Ctag = handle_to_ctag(HandleInt),
     DeliveryCountRcv = delivery_count_rcv(MaybeDeliveryCountRcv),
     Drain = boolean_field(drain, Drain0),
     Echo = boolean_field(echo, Echo0),
@@ -3846,23 +3858,26 @@ outcomes(#'v1_0.source'{outcomes = Unsupported}) ->
 outcomes(_) ->
     {array, symbol, ?OUTCOMES}.
 
--spec handle_to_ctag(link_handle()) -> rabbit_types:ctag().
-handle_to_ctag(Handle) ->
-    integer_to_binary(Handle).
+%% The suffix makes the consumer tag unique within the session, so that a queue
+%% event for a detached link is not applied to a later link on the same handle.
+-spec new_consumer_tag(link_handle(), non_neg_integer()) -> rabbit_types:ctag().
+new_consumer_tag(Handle, CtagsCreated) ->
+    <<(integer_to_binary(Handle))/binary, $., (integer_to_binary(CtagsCreated))/binary>>.
 
 -spec ctag_to_handle(rabbit_types:ctag()) -> link_handle().
 ctag_to_handle(Ctag) ->
-    binary_to_integer(Ctag).
+    ctag_to_handle(Ctag, 0).
 
--spec remove_outgoing_link(link_handle() | rabbit_types:ctag(), Map, queue:queue()) ->
+ctag_to_handle(<<$., _/binary>>, Handle) ->
+    Handle;
+ctag_to_handle(<<Digit, Rest/binary>>, Acc)
+  when Digit >= $0 andalso Digit =< $9 ->
+    ctag_to_handle(Rest, Acc * 10 + Digit - $0).
+
+-spec remove_outgoing_link(rabbit_types:ctag(), Map, queue:queue()) ->
     {Map, queue:queue()}
       when Map :: #{delivery_number() => #outgoing_unsettled{}}.
-remove_outgoing_link(Handle, Map, Queue)
-  when is_integer(Handle) ->
-    Ctag = handle_to_ctag(Handle),
-    remove_outgoing_link(Ctag, Map, Queue);
-remove_outgoing_link(Ctag, OutgoingUnsettledMap0, OutgoingPending0)
-  when is_binary(Ctag) ->
+remove_outgoing_link(Ctag, OutgoingUnsettledMap0, OutgoingPending0) ->
     OutgoingUnsettledMap = maps:filter(
                              fun(_DeliveryId, #outgoing_unsettled{consumer_tag = Tag}) ->
                                      Tag =/= Ctag
