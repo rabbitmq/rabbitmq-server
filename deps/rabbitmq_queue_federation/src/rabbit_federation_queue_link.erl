@@ -330,7 +330,10 @@ go(S0 = #not_started{run             = Run,
 check_upstream_suitable(Conn) ->
     Props = pget(server_properties,
                  amqp_connection:info(Conn, [server_properties])),
-    {table, Caps} = rabbit_misc:table_lookup(Props, <<"capabilities">>),
+    Caps = case rabbit_misc:table_lookup(Props, <<"capabilities">>) of
+               {table, T} -> T;
+               _          -> []
+           end,
     case rabbit_misc:table_lookup(Caps, <<"consumer_priorities">>) of
         {bool, true} -> ok;
         _            -> exit({error, upstream_lacks_consumer_priorities})
