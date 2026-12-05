@@ -137,6 +137,7 @@ groups() ->
        sections_out_of_order,
        message_section_too_large,
        message_body_nested_described_types,
+       message_annotations_too_many_values,
        message_ttl,
        idle_time_out_on_server,
        idle_time_out_on_client,
@@ -6427,6 +6428,31 @@ message_body_nested_described_types(Config) ->
     Nested = binary:copy(<<0, 16#40>>, 100_000),
     AmqpValue = <<0, 16#53, 16#77, Nested/binary, 16#40>>,
     ok = amqp10_client:send_msg(Sender, amqp10_raw_msg:new(true, 0, AmqpValue)),
+    receive
+        {amqp10_event,
+         {link, Sender, {detached, #'v1_0.error'{condition = Cond}}}} ->
+            ?assertEqual(?V_1_0_AMQP_ERROR_DECODE_ERROR, Cond)
+    after 9000 -> flush(missing_detached),
+                  ct:fail("expected the link to be detached")
+    end,
+    ok = end_session_sync(Session),
+    ok = close_connection_sync(Connection).
+
+message_annotations_too_many_values(Config) ->
+    OpnConf = connection_config(Config),
+    {ok, Connection} = amqp10_client:open_connection(OpnConf),
+    {ok, Session} = amqp10_client:begin_session_sync(Connection),
+    {ok, Sender} = amqp10_client:attach_sender_link(
+                     Session, <<"sender">>, null, settled),
+    ok = wait_for_credit(Sender),
+    Count = 5000,
+    Array = <<16#f0, (5 + Count):32, Count:32, 16#50, (binary:copy(<<1>>, Count))/binary>>,
+    Entry = <<16#a3, 3, "x-a", Array/binary>>,
+    Map = <<16#d1, (4 + byte_size(Entry)):32, 2:32, Entry/binary>>,
+    Annotations = <<0, 16#53, 16#72, Map/binary>>,
+    AmqpValue = <<0, 16#53, 16#77, 16#40>>,
+    ok = amqp10_client:send_msg(
+           Sender, amqp10_raw_msg:new(true, 0, <<Annotations/binary, AmqpValue/binary>>)),
     receive
         {amqp10_event,
          {link, Sender, {detached, #'v1_0.error'{condition = Cond}}}} ->

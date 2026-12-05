@@ -71,3 +71,55 @@ validate_nested_described_amqp_value_test() ->
                  Parse(Section(binary:copy(<<0>>, 1_000_000)))),
     ?assertThrow({described_type_nesting_too_deep, _},
                  Parse(Section(<<(binary:copy(<<0, 16#40>>, 1_000_000))/binary, 16#40>>))).
+
+message_annotations_values_limit_test() ->
+    Array = fun(N) ->
+                    Inner = <<N:32, 16#50, (binary:copy(<<1>>, N))/binary>>,
+                    <<16#f0, (byte_size(Inner)):32, Inner/binary>>
+            end,
+    List = fun(Items) ->
+                   Inner = <<(length(Items)):32, (iolist_to_binary(Items))/binary>>,
+                   <<16#d0, (byte_size(Inner)):32, Inner/binary>>
+           end,
+    Map = fun(N) ->
+                  Entries = binary:copy(<<16#a3, 1, "k", 16#40>>, N),
+                  Inner = <<(2 * N):32, Entries/binary>>,
+                  <<16#d1, (byte_size(Inner)):32, Inner/binary>>
+          end,
+    Msg = fun(Value) ->
+                  Entry = <<16#a3, 3, "x-a", Value/binary>>,
+                  Inner = <<2:32, Entry/binary>>,
+                  <<0, 16#53, 16#72, 16#d1, (byte_size(Inner)):32, Inner/binary,
+                    0, 16#53, 16#77, 16#40>>
+          end,
+    Server = fun(Bin) ->
+                     amqp10_binary_parser:parse_many(Bin, [{server_mode, true}])
+             end,
+    Limit = 1_000,
+    %% The map, its key and the array are counted, then every element
+    AtLimit = Msg(Array(Limit - 3)),
+    OverLimit = Msg(Array(Limit - 2)),
+    ?assertMatch([_, _], Server(AtLimit)),
+    ?assertThrow({message_annotations_too_large, Limit}, Server(OverLimit)),
+
+    ?assertMatch([_, _], Server(Msg(Map(498)))),
+    ?assertThrow({message_annotations_too_large, Limit}, Server(Msg(Map(499)))),
+
+    Ten = List([<<16#50, 1>> || _ <- lists:seq(1, 10)]),
+    %% Each container is small, but the total is not
+    NestedOk = Msg(List([Ten || _ <- lists:seq(1, 50)])),
+    NestedOver = Msg(List([Ten || _ <- lists:seq(1, 100)])),
+    ?assertMatch([_, _], Server(NestedOk)),
+    ?assertThrow({message_annotations_too_large, Limit}, Server(NestedOver)),
+    Deep = lists:foldl(fun(_, Acc) -> List([Acc | [<<16#40>> || _ <- lists:seq(1, 20)]]) end,
+                       <<16#40>>, lists:seq(1, 100)),
+    ?assertThrow({message_annotations_too_large, Limit}, Server(Msg(Deep))),
+
+    %% Parsing without the limit is unchanged
+    ClientParse = fun(Bin) -> amqp10_binary_parser:parse_many(Bin, []) end,
+    ?assertMatch([{described, _, {map, [{_, {array, ubyte, L}}]}}, _]
+                   when length(L) =:= Limit - 2,
+                 ClientParse(OverLimit)),
+    ?assertMatch([_, _], amqp10_binary_parser:parse_many(OverLimit, [{server_mode, false}])),
+    ?assertMatch([_, _], ClientParse(NestedOver)),
+    ?assertMatch([_, _], ClientParse(Msg(Deep))).
