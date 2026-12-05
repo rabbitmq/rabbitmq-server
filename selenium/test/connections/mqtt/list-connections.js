@@ -42,7 +42,13 @@ describe('List MQTT connections', function () {
         assert.fail("Mqtt connection failed due to " + err)        
       }),
       mqttClient.on('connect', function(err2) {
-        resolve("ok")                
+        mqttClient.subscribe('selenium/qos0', {qos: 0}, function (err3) {
+          if (!err3) {
+            resolve("ok")
+          } else {
+            reject(err3)
+          }
+        })
       })
     })    
     assert.equal("ok", await connected)
@@ -66,11 +72,21 @@ describe('List MQTT connections', function () {
       assert.equal('management', byName('Username').value)
       assert.equal('MQTT 5-0', byName('Protocol').value)
       assert.ok(byName('Connected at').value.length > 0)
-      assert.ok(byName('Heartbeat').value.length > 0)
-      assert.ok(byName('Frame max').value.length > 0)
-      assert.ok(byName('Channel limit').value.length > 0)
+      assert.ok(byName('Keep Alive').value.length > 0)
 
-      assert.ok(await connectionPage.isSectionDisplayed('Channels'))
+      assert.ok(await connectionPage.isSectionDisplayed('MQTT'))
+      const mqttDetails = await connectionPage.getMqttDetails()
+      const mqttByName = (name) => mqttDetails.find((fact) => fact.name === name)
+      assert.equal('0s', mqttByName('Session Expiry Interval').value)
+      assert.equal('●', mqttByName('QoS 0 subscription registry').value)
+      assert.equal('none', mqttByName('Queues').value)
+
+      assert.ok(await connectionPage.isSectionDisplayed('Subscriptions (1)'))
+      const subscriptions = await connectionPage.getSubscriptions()
+      assert.equal('selenium/qos0', subscriptions[0][0])
+      assert.equal('0', subscriptions[0][1])
+
+      assert.ok(await connectionPage.isSectionNotDisplayed('Channels'))
       assert.ok(await connectionPage.isSectionNotDisplayed('Sessions'))
 
     } finally {

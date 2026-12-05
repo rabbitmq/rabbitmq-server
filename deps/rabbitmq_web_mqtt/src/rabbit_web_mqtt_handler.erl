@@ -255,6 +255,10 @@ websocket_info({'$gen_cast', {close_connection, Reason}},
             rabbit_mqtt_processor:send_disconnect(?RC_SERVER_SHUTTING_DOWN, ProcState),
             defer_close(?CLOSE_SERVER_GOING_DOWN),
             {[], State};
+        exchange_needs_stored_bindings ->
+            rabbit_mqtt_processor:send_disconnect(?RC_ADMINISTRATIVE_ACTION, ProcState),
+            defer_close(?CLOSE_NORMAL),
+            {[], State};
         _ ->
             stop(State)
     end;

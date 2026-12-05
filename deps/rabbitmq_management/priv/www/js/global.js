@@ -769,7 +769,25 @@ var HELP = {
       'Filters are predicates that define which messages RabbitMQ sends to the receiver. Each filter in the <a target="_blank" href="https://docs.oasis-open.org/amqp/core/v1.0/os/amqp-core-messaging-v1.0-os.html#type-filter-set">Filter Set</a> has a name displayed in the boxes below. Hovering over a box will display the filter descriptor and the filter definition.',
 
     'amqp-consumer-timeout':
-      '"true" if this consumer has ever had messages released due to a consumer timeout, i.e. because the consumer did not settle messages within the configured (x-)consumer-timeout period.'
+      '"true" if this consumer has ever had messages released due to a consumer timeout, i.e. because the consumer did not settle messages within the configured (x-)consumer-timeout period.',
+
+    'mqtt-qos0-registry-subscriptions':
+      'QoS 0 subscriptions of MQTT sessions that bypass the metadata store (Khepri) by using the QoS 0 subscription registry, counted once for each topic filter of each connection. QoS 0 subscriptions that are stored as bindings in Khepri, for example of sessions that outlive their connection, are not included.',
+
+    'mqtt-qos0-registry':
+      'Whether the QoS 0 subscriptions of this session bypass the metadata store (Khepri) by using the QoS 0 subscription registry, instead of being stored as bindings in Khepri.',
+
+    'mqtt-unacknowledged-outgoing':
+      'QoS 1 PUBLISH packets that RabbitMQ sent to the client and for which the client has not sent a PUBACK yet. There are at most as many as the Receive Maximum of the client and mqtt.prefetch allow.',
+
+    'mqtt-unacknowledged-incoming':
+      'QoS 1 PUBLISH packets that the client sent and for which RabbitMQ has not sent a PUBACK yet. RabbitMQ sends the PUBACK once all queues that the message was routed to have confirmed it.',
+
+    'mqtt-qos0-dropped':
+      'Total number of QoS 0 messages for this client that RabbitMQ dropped since the connection was established, because the connection could not send them fast enough, see mqtt.mailbox_soft_limit.',
+
+    'mqtt-topic-aliases':
+      'Topic Aliases in use. The client sets the incoming ones, RabbitMQ sets the outgoing ones, up to the Topic Alias Maximum of the client.'
 };
 
 ///////////////////////////////////////////////////////////////////////////

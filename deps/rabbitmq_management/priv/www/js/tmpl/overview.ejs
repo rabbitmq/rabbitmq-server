@@ -65,6 +65,22 @@
       <a href="#" class="button disabled">Consumers: <strong><%= overview.object_totals.consumers %></strong></a>
     </li>
 <% } %>
+<%
+   var registry_subscriptions = null;
+   if (user_monitor) {
+     for (var i = 0; i < nodes.length; i++) {
+       if (nodes[i].mqtt_qos0_registry_subscriptions != null) {
+         registry_subscriptions = (registry_subscriptions || 0) + nodes[i].mqtt_qos0_registry_subscriptions;
+       }
+     }
+   }
+%>
+<% if (registry_subscriptions != null) { %>
+    <li>
+      <a href="#" class="button disabled">MQTT QoS 0 registry subscriptions: <strong><%= registry_subscriptions %></strong></a>
+      <span class="help" id="mqtt-qos0-registry-subscriptions"></span>
+    </li>
+<% } %>
   </ul>
 <% } %>
 

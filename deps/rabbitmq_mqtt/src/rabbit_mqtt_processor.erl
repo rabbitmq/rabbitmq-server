@@ -41,6 +41,9 @@
 -define(DEFAULT_EXCHANGE_NAME, <<>>).
 -define(MAX_MESSAGE_EXPIRY_INTERVAL_SECS, 315_360_000).
 -define(FENCE_TIMEOUT, 30_000).
+%% Binding keys are sent as AMQP 0-9-1 `shortstr', for example by exchange
+%% federation.
+-define(MAX_BINDING_KEY_BYTES, 255).
 
 -ifdef(TEST).
 -define(SILENT_CLOSE_DELAY, 10).
@@ -68,6 +71,9 @@
          exchange :: rabbit_exchange:name(),
          %% Set if client has at least one subscription with QoS 1.
          queue_qos1 :: option(rabbit_amqqueue:name()),
+         %% Whether QoS 0 subscriptions are stored in `rabbit_mqtt_qos0_registry'
+         %% instead of as bindings in the metadata store. Decided at the first QoS 0 subscription.
+         qos0_registry :: option(boolean()),
          %% Did the client ever sent us a PUBLISH packet?
          published = false :: boolean(),
          ssl_login_name :: none | binary(),
@@ -86,6 +92,7 @@
          peer_port :: inet:port_number(),
          connected_at = os:system_time(millisecond) :: pos_integer(),
          send_fun :: send_fun(),
+         receive_maximum :: pos_integer(),
          %% Maximum MQTT packet size in bytes for packets sent from server to client.
          max_packet_size_outbound :: max_packet_size(),
          topic_alias_maximum_outbound :: non_neg_integer(),
@@ -107,6 +114,9 @@
          %% so the Topic Filter can be used as a key to identify the subscription within that Session."
          %% [v5 4.8.1]
          subscriptions = #{} :: subscriptions(),
+         %% Binding keys of the QoS 0 subscriptions in the registry with No Local set.
+         %% Not computed per PUBLISH, because a bridge can have thousands of subscriptions.
+         no_local_binding_keys = #{} :: #{rabbit_types:binding_key() => true},
          auth_state = #auth_state{},
          %% quorum queues and streams whose soft limit has been exceeded
          queues_soft_limit_exceeded = sets:new([{version, 2}]) :: sets:set(),
@@ -242,6 +252,8 @@ process_connect(
                           client_id = ClientId,
                           user_prop = maps:get('User-Property', ConnectProps, []),
                           will_msg = WillMsg,
+                          receive_maximum = maps:get('Receive-Maximum', ConnectProps,
+                                                     ?TWO_BYTE_INTEGER_MAX),
                           max_packet_size_outbound = MaxPacketSize,
                           topic_alias_maximum_outbound = TopicAliasMaxOutbound,
                           msg_interceptor_ctx = MsgIcptCtx},
@@ -493,10 +505,17 @@ process_request(?SUBSCRIBE,
                 State0 = #state{cfg = #cfg{proto_ver = ProtoVer}}) ->
     ?LOG_DEBUG("Received a SUBSCRIBE with subscription(s) ~p", [Subscriptions]),
     DisconnectOnUnauthorized = rabbit_mqtt_util:env(disconnect_on_unauthorized),
+    MaxSubscriptions = case rabbit_mqtt_util:env(max_subscriptions_per_session) of
+                           undefined -> infinity;
+                           Max -> Max
+                       end,
+    MaxLevels = rabbit_mqtt_util:env(max_topic_filter_levels),
     {ResultRev, RetainedRev, State1} =
     lists:foldl(
       fun(_Subscription, {[{error, Reason} = E | _] = L, R, S})
-            when Reason =/= access_refused orelse
+            when Reason =/= access_refused andalso
+                 Reason =/= subscription_limit_exceeded andalso
+                 Reason =/= topic_filter_invalid orelse
                  Reason =:= access_refused andalso DisconnectOnUnauthorized ->
               %% Once a subscription failed, mark all following subscriptions
               %% as failed instead of creating bindings because we are going
@@ -506,9 +525,11 @@ process_request(?SUBSCRIBE,
                              options = Opts0 = #mqtt_subscription_opts{
                                                   qos = Qos0,
                                                   retain_handling = RetainHandling}},
-          {L0, R0, S0}) ->
+          {L0, R0, S00}) ->
               TopicFilter = subscription_key(TopicFilter0),
+              FilterCheck = check_topic_filter(TopicFilter, MaxLevels, S00),
               QoS = maybe_downgrade_qos(Qos0),
+              S0 = maybe_use_qos0_registry(QoS, S00),
               Opts = Opts0#mqtt_subscription_opts{qos = QoS},
               L = [QoS | L0],
               SubscriptionExists = maps:is_key(TopicFilter, S0#state.subscriptions),
@@ -522,8 +543,27 @@ process_request(?SUBSCRIBE,
                       false -> R0
                   end,
               case S0#state.subscriptions of
+                  _ when FilterCheck =/= ok ->
+                      {[FilterCheck | L0], R0, S0};
                   #{TopicFilter := Opts} ->
                       {L, R, S0};
+                  Subs0 when not is_map_key(TopicFilter, Subs0) andalso
+                             map_size(Subs0) >= MaxSubscriptions ->
+                      ?LOG_INFO("MQTT client ~ts has ~b subscriptions, the limit of "
+                                "mqtt.max_subscriptions_per_session",
+                                [S0#state.cfg#cfg.client_id, MaxSubscriptions]),
+                      {[{error, subscription_limit_exceeded} | L0], R0, S0};
+                  _ when QoS =:= ?QOS_0 andalso S0#state.cfg#cfg.qos0_registry =:= true ->
+                      maybe
+                          ok ?= add_qos0_registry_subscription(TopicFilter, S0),
+                          ok ?= replace_with_qos0_registry_subscription(TopicFilter, Opts, S0),
+                          Subs = maps:put(TopicFilter, Opts, S0#state.subscriptions),
+                          S1 = update_no_local(TopicFilter, Opts, S0#state{subscriptions = Subs}),
+                          maybe_increment_consumer(S0, S1),
+                          {L, R, S1}
+                      else
+                          {error, _} = E3 -> {[E3 | L0], R0, S0}
+                      end;
                   _ ->
                       maybe
                           {ok, Q} ?= ensure_queue(QoS, S0),
@@ -532,7 +572,7 @@ process_request(?SUBSCRIBE,
                           ok ?= add_subscription(TopicFilter, BindingArgs, QName, S0),
                           ok ?= maybe_delete_old_subscription(TopicFilter, Opts, S0),
                           Subs = maps:put(TopicFilter, Opts, S0#state.subscriptions),
-                          S1 = S0#state{subscriptions = Subs},
+                          S1 = update_no_local(TopicFilter, Opts, S0#state{subscriptions = Subs}),
                           maybe_increment_consumer(S0, S1),
                           case self_consumes(Q) of
                               false ->
@@ -557,7 +597,9 @@ process_request(?SUBSCRIBE,
                                        reason_codes = lists:reverse(ReasonCodesRev)}},
     _ = send(Reply, State1),
     case hd(ResultRev) of
-        {error, Reason} when Reason =/= access_refused orelse
+        {error, Reason} when Reason =/= access_refused andalso
+                             Reason =/= subscription_limit_exceeded andalso
+                             Reason =/= topic_filter_invalid orelse
                              Reason =:= access_refused andalso DisconnectOnUnauthorized ->
             {error, subscribe_error, State1};
         _ ->
@@ -578,11 +620,10 @@ process_request(?UNSUBSCRIBE,
               TopicFilter = subscription_key(TopicFilter0),
               case maps:take(TopicFilter, Subs0) of
                   {Opts, Subs} ->
-                      BindingArgs = binding_args_for_proto_ver(ProtoVer, TopicFilter, Opts),
-                      case delete_subscription(
-                             TopicFilter, BindingArgs, Opts#mqtt_subscription_opts.qos, S0) of
+                      case remove_subscription(TopicFilter, Opts, ProtoVer, S0) of
                           ok ->
-                              S = S0#state{subscriptions = Subs},
+                              S = update_no_local(TopicFilter, undefined,
+                                                  S0#state{subscriptions = Subs}),
                               maybe_decrement_consumer(S0, S),
                               {[?RC_SUCCESS | L], S};
                           {error, access_refused} ->
@@ -887,6 +928,8 @@ subscribe_result_to_reason_codes(SubscribeResult, ProtoVer) ->
                       case Reason of
                           access_refused -> ?RC_NOT_AUTHORIZED;
                           queue_limit_exceeded -> ?RC_QUOTA_EXCEEDED;
+                          subscription_limit_exceeded -> ?RC_QUOTA_EXCEEDED;
+                          topic_filter_invalid -> ?RC_TOPIC_FILTER_INVALID;
                           _ -> ?RC_UNSPECIFIED_ERROR
                       end;
                  ({error, _}) ->
@@ -1629,6 +1672,25 @@ consume(Q, QoS, #state{
 subscription_key(TopicFilter) ->
     amqp_to_mqtt(mqtt_to_amqp(TopicFilter)).
 
+check_topic_filter(TopicFilter, MaxLevels, #state{cfg = #cfg{client_id = ClientId}}) ->
+    Bytes = byte_size(mqtt_to_amqp(TopicFilter)),
+    Levels = length(binary:matches(TopicFilter, <<"/">>)) + 1,
+    if Bytes > ?MAX_BINDING_KEY_BYTES ->
+           ?LOG_INFO("MQTT client ~ts subscribed to a topic filter with a binding key "
+                     "of ~b bytes, more than ~b: ~ts",
+                     [ClientId, Bytes, ?MAX_BINDING_KEY_BYTES,
+                      rabbit_mqtt_util:truncate_binary(TopicFilter, 100)]),
+           {error, topic_filter_invalid};
+       Levels > MaxLevels ->
+           ?LOG_INFO("MQTT client ~ts subscribed to a topic filter with ~b levels, "
+                     "more than mqtt.max_topic_filter_levels (~b): ~ts",
+                     [ClientId, Levels, MaxLevels,
+                      rabbit_mqtt_util:truncate_binary(TopicFilter, 100)]),
+           {error, topic_filter_invalid};
+       true ->
+           ok
+    end.
+
 binding_args_for_proto_ver(?MQTT_PROTO_V3, _, _) ->
     [];
 binding_args_for_proto_ver(?MQTT_PROTO_V4, _, _) ->
@@ -1688,14 +1750,105 @@ delete_subscription(TopicFilter, BindingArgs, Qos, State) ->
 maybe_delete_old_subscription(TopicFilter, Opts, State = #state{subscriptions = Subs,
                                                                 cfg = #cfg{proto_ver = ProtoVer}}) ->
     case Subs of
+        #{TopicFilter := #mqtt_subscription_opts{qos = ?QOS_0}}
+          when Opts#mqtt_subscription_opts.qos =:= ?QOS_0 andalso
+               State#state.cfg#cfg.qos0_registry =:= true ->
+            %% The registry stores the binding key without options.
+            ok;
         #{TopicFilter := OldOpts}
           when OldOpts =/= Opts ->
-            delete_subscription(TopicFilter,
-                                binding_args_for_proto_ver(ProtoVer, TopicFilter, OldOpts),
-                                OldOpts#mqtt_subscription_opts.qos,
-                                State);
+            remove_subscription(TopicFilter, OldOpts, ProtoVer, State);
         _ ->
             ok
+    end.
+
+%% The registry subscription is removed again if the old subscription stays.
+replace_with_qos0_registry_subscription(TopicFilter, Opts,
+                                        State = #state{cfg = #cfg{exchange = XName}}) ->
+    case maybe_delete_old_subscription(TopicFilter, Opts, State) of
+        ok ->
+            ok;
+        {error, _} = Err ->
+            ok = rabbit_mqtt_qos0_registry:unsubscribe(XName, mqtt_to_amqp(TopicFilter)),
+            Err
+    end.
+
+remove_subscription(TopicFilter, #mqtt_subscription_opts{qos = ?QOS_0},
+                    _ProtoVer, State = #state{cfg = #cfg{qos0_registry = true}}) ->
+    delete_qos0_registry_subscription(TopicFilter, State);
+remove_subscription(TopicFilter, #mqtt_subscription_opts{qos = QoS} = Opts,
+                    ProtoVer, State) ->
+    BindingArgs = binding_args_for_proto_ver(ProtoVer, TopicFilter, Opts),
+    delete_subscription(TopicFilter, BindingArgs, QoS, State).
+
+%% A connection keeps its QoS 0 subscriptions either in the registry or as
+%% bindings in the metadata store, never both. A resumed session can already
+%% have such bindings.
+maybe_use_qos0_registry(?QOS_0, State = #state{subscriptions = Subs,
+                                               cfg = Cfg = #cfg{qos0_registry = undefined,
+                                                                session_expiry_interval_secs = 0,
+                                                                exchange = XName}}) ->
+    Use = rabbit_mqtt_util:env(qos0_registry) =/= false
+          andalso rabbit_feature_flags:is_enabled(?QOS0_REGISTRY_FEATURE_FLAG, non_blocking) =:= true
+          andalso not lists:any(fun(#mqtt_subscription_opts{qos = QoS}) ->
+                                        QoS =:= ?QOS_0
+                                end, maps:values(Subs))
+          andalso whereis(rabbit_mqtt_qos0_registry) =/= undefined
+          andalso is_qos0_registry_exchange(XName),
+    _ = Use andalso erlang:monitor(process, rabbit_mqtt_qos0_registry,
+                                   [{tag, {'DOWN', rabbit_mqtt_qos0_registry}}]),
+    State#state{cfg = Cfg#cfg{qos0_registry = Use}};
+maybe_use_qos0_registry(?QOS_0, State = #state{cfg = Cfg = #cfg{qos0_registry = undefined}}) ->
+    State#state{cfg = Cfg#cfg{qos0_registry = false}};
+maybe_use_qos0_registry(_, State) ->
+    State.
+
+is_qos0_registry_exchange(XName) ->
+    case rabbit_exchange:lookup(XName) of
+        {ok, #exchange{type = topic} = X} ->
+            not rabbit_exchange_decorator:needs_stored_bindings(X);
+        _ ->
+            false
+    end.
+
+%% The same checks as for a QoS 0 queue: declare, bind and consume.
+%% `rabbit_exchange:validate_binding/2' is not needed, because the MQTT parser
+%% allows `#' only as the last level of a topic filter.
+add_qos0_registry_subscription(TopicFilter,
+                               State = #state{cfg = #cfg{exchange = XName},
+                                              auth_state = AuthState = #auth_state{
+                                                                         user = User,
+                                                                         authz_ctx = AuthzCtx}}) ->
+    QName = queue_name(?QOS_0, State),
+    maybe
+        ok ?= check_resource_access(User, QName, configure, AuthzCtx),
+        ok ?= check_queue_write_access(QName, AuthState),
+        ok ?= check_exchange_read_access(XName, AuthState),
+        ok ?= check_topic_access(TopicFilter, read, State),
+        ok ?= check_resource_access(User, QName, read, AuthzCtx),
+        rabbit_mqtt_qos0_registry:subscribe(XName, mqtt_to_amqp(TopicFilter))
+    else
+        {error, Reason} = Err ->
+            ?LOG_WARNING("Failed to add QoS 0 subscription to ~ts for topic filter ~ts: ~tp",
+                         [rabbit_misc:rs(XName), TopicFilter, Reason]),
+            Err
+    end.
+
+%% The same checks as for unbinding a QoS 0 queue.
+delete_qos0_registry_subscription(TopicFilter,
+                                  State = #state{cfg = #cfg{exchange = XName},
+                                                 auth_state = AuthState}) ->
+    QName = queue_name(?QOS_0, State),
+    maybe
+        ok ?= check_queue_write_access(QName, AuthState),
+        ok ?= check_exchange_read_access(XName, AuthState),
+        ok ?= check_topic_access(TopicFilter, read, State),
+        rabbit_mqtt_qos0_registry:unsubscribe(XName, mqtt_to_amqp(TopicFilter))
+    else
+        {error, Reason} = Err ->
+            ?LOG_WARNING("Failed to remove QoS 0 subscription from ~ts for topic filter ~ts: ~tp",
+                         [rabbit_misc:rs(XName), TopicFilter, Reason]),
+            Err
     end.
 
 binding_action_with_checks(QName, TopicFilter, BindingArgs, Action,
@@ -1753,7 +1906,11 @@ publish_to_queues(
             QNames0 = rabbit_exchange:route(Exchange, Msg, #{return_binding_keys => true}),
             QNames = drop_local(QNames0, State),
             rabbit_trace:tap_in(Msg, QNames, ConnName, Username, TraceState),
-            Opts = maps_put_truthy(flow, Flow, maps_put_truthy(correlation, PacketId, #{})),
+            Opts0 = maps_put_truthy(flow, Flow, maps_put_truthy(correlation, PacketId, #{})),
+            Opts = case State#state.no_local_binding_keys of
+                       NoLocal when map_size(NoLocal) =:= 0 -> Opts0;
+                       NoLocal -> Opts0#{mqtt_no_local => NoLocal}
+                   end,
             deliver_to_queues(Msg, Opts, QNames, State);
         {error, not_found} ->
             ?LOG_ERROR("~s not found", [rabbit_misc:rs(ExchangeName)]),
@@ -1793,6 +1950,19 @@ drop_local(QNames, #state{subscriptions = Subs,
       end, QNames);
 drop_local(QNames, _) ->
     QNames.
+
+%% Subscriptions in the registry are on the publisher's node, and the client
+%% ID identifies exactly one connection, so the registry can apply No Local
+%% by excluding `self()'.
+update_no_local(TopicFilter, #mqtt_subscription_opts{qos = ?QOS_0, no_local = true},
+                State = #state{no_local_binding_keys = Keys,
+                               cfg = #cfg{qos0_registry = true}}) ->
+    State#state{no_local_binding_keys = Keys#{mqtt_to_amqp(TopicFilter) => true}};
+update_no_local(_, _, State = #state{no_local_binding_keys = Keys})
+  when map_size(Keys) =:= 0 ->
+    State;
+update_no_local(TopicFilter, _, State = #state{no_local_binding_keys = Keys}) ->
+    State#state{no_local_binding_keys = maps:remove(mqtt_to_amqp(TopicFilter), Keys)}.
 
 deliver_to_queues(Message,
                   Options,
@@ -2022,6 +2192,9 @@ log_delayed_will_failure(Topic, ClientId, Reason) ->
     ?LOG_DEBUG("failed to schedule delayed Will Message to topic ~s for MQTT client ID ~s: ~p",
                [Topic, ClientId, Reason]).
 
+maybe_delete_mqtt_qos0_queue(#state{cfg = #cfg{qos0_registry = true}}) ->
+    %% The registry deletes the subscriptions when it receives the `DOWN' message.
+    ok;
 maybe_delete_mqtt_qos0_queue(
   State = #state{cfg = #cfg{session_expiry_interval_secs = 0},
                  auth_state = #auth_state{user = #user{username = Username}}}) ->
@@ -2095,6 +2268,11 @@ handle_pre_hibernate() ->
 
 -spec handle_down(term(), state()) ->
     {ok, state()} | {error, Reason :: any()}.
+handle_down({{'DOWN', rabbit_mqtt_qos0_registry}, _MRef, process, _Pid, Reason},
+            _State) ->
+    ?LOG_DEBUG("Terminating MQTT connection because the QoS 0 registry is down: ~tp",
+               [Reason]),
+    {error, qos0_registry_down};
 handle_down({{'DOWN', QName}, _MRef, process, QPid, Reason},
             State0 = #state{queue_states = QStates0,
                             unacked_client_pubs = U0}) ->
@@ -2491,7 +2669,7 @@ check_topic_access(
             catch
                 exit:#amqp_error{name = access_refused,
                                  explanation = Msg} ->
-                    ?LOG_ERROR("MQTT topic access refused: ~ts", [Msg]),
+                    ?LOG_WARNING("MQTT topic access refused: ~ts", [Msg]),
                     {error, access_refused}
             end
     end.
@@ -2575,7 +2753,68 @@ info(channel_max, _) -> 0;
 info(frame_max, _) -> 0;
 %% SASL supported only in MQTT 5.0.
 info(auth_mechanism, _) -> none;
+info(details, State = #state{cfg = #cfg{clean_start = CleanStart,
+                                        session_expiry_interval_secs = SessionExpiry,
+                                        user_prop = UserProp,
+                                        will_msg = WillMsg,
+                                        receive_maximum = ReceiveMaximum,
+                                        max_packet_size_outbound = MaxPacketSize,
+                                        topic_alias_maximum_outbound = TopicAliasMaximum,
+                                        qos0_registry = Registry},
+                             unacked_server_pubs = Outgoing,
+                             unacked_client_pubs = Incoming,
+                             qos0_messages_dropped = Dropped,
+                             topic_aliases = {AliasesIn, AliasesOut},
+                             subscriptions = Subs}) ->
+    #{clean_start => CleanStart,
+      session_expiry_interval => SessionExpiry,
+      user_property => [#{name => Name, value => Value} || {Name, Value} <- UserProp],
+      will => will_details(WillMsg),
+      receive_maximum => ReceiveMaximum,
+      maximum_packet_size => MaxPacketSize,
+      topic_alias_maximum => TopicAliasMaximum,
+      qos0_registry => Registry =:= true,
+      queues => [#{vhost => VHost, name => Name}
+                 || #resource{virtual_host = VHost, name = Name} <- session_queues(State)],
+      unacknowledged_outgoing_publishes => maps:size(Outgoing),
+      unacknowledged_incoming_publishes => rabbit_mqtt_confirms:size(Incoming),
+      qos0_messages_dropped => Dropped,
+      topic_aliases => #{incoming => maps:size(AliasesIn),
+                         outgoing => maps:size(AliasesOut)},
+      subscriptions => [subscription_details(TopicFilter, Opts)
+                        || {TopicFilter, Opts} <- lists:sort(maps:to_list(Subs))]};
 info(Other, _) -> throw({bad_argument, Other}).
+
+will_details(undefined) ->
+    null;
+will_details(#mqtt_msg{topic = Topic, qos = QoS, retain = Retain, props = Props}) ->
+    #{topic => Topic,
+      qos => QoS,
+      retain => Retain,
+      will_delay_interval => maps:get('Will-Delay-Interval', Props, 0)}.
+
+subscription_details(TopicFilter, #mqtt_subscription_opts{qos = QoS,
+                                                          no_local = NoLocal,
+                                                          retain_as_published = Rap,
+                                                          retain_handling = RetainHandling,
+                                                          id = Id}) ->
+    Details = #{topic_filter => TopicFilter,
+                maximum_qos => QoS,
+                no_local => NoLocal,
+                retain_as_published => Rap,
+                retain_handling => RetainHandling},
+    case Id of
+        undefined -> Details;
+        _ -> Details#{subscription_identifier => Id}
+    end.
+
+session_queues(State = #state{cfg = #cfg{queue_qos1 = QoS1,
+                                         qos0_registry = Registry},
+                              subscriptions = Subs}) ->
+    QoS0 = Registry =/= true andalso
+           lists:any(fun(#mqtt_subscription_opts{qos = QoS}) -> QoS =:= ?QOS_0 end,
+                     maps:values(Subs)),
+    [queue_name(?QOS_0, State) || QoS0] ++ [QoS1 || QoS1 =/= undefined].
 
 -spec ssl_login_name(rabbit_net:socket()) ->
     none | binary().
@@ -2747,6 +2986,7 @@ format_status(
                   will_msg = WillMsg,
                   exchange = Exchange,
                   queue_qos1 = _,
+                  qos0_registry = Qos0Registry,
                   published = Published,
                   ssl_login_name = SSLLoginName,
                   retainer_pid = RetainerPid,
@@ -2768,6 +3008,7 @@ format_status(
             session_expiry_interval_secs => SessionExpiryInterval,
             will_msg_defined => WillMsg =/= undefined,
             exchange => Exchange,
+            qos0_registry => Qos0Registry,
             published => Published,
             ssl_login_name => SSLLoginName,
             retainer_pid => RetainerPid,

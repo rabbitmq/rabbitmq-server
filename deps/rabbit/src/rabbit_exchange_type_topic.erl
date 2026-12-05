@@ -16,6 +16,8 @@
          create/2, delete/2, policy_changed/2, add_binding/3,
          remove_bindings/3, assert_args_equivalence/2]).
 -export([info/1, info/2]).
+-export([set_route_extension/2,
+         clear_route_extension/0]).
 
 -rabbit_boot_step({?MODULE,
                    [{description, "exchange type topic"},
@@ -28,6 +30,8 @@
 %% allows at most one per topic filter. Each additional one multiplies the
 %% work the matcher does per routing key.
 -define(MAX_HASH_WILDCARDS, 2).
+
+-define(ROUTE_EXTENSION, rabbit_exchange_type_topic_route_extension).
 
 %%----------------------------------------------------------------------------
 
@@ -44,9 +48,28 @@ serialise_events() -> false.
 route(Exchange, Msg) ->
     route(Exchange, Msg, #{}).
 
-route(#exchange{name = XName}, Msg, Opts) ->
+route(#exchange{name = #resource{name = XNameBin} = XName}, Msg, Opts) ->
     RKeys = mc:routing_keys(Msg),
-    lists:append([rabbit_db_topic_exchange:match(XName, RKey, Opts) || RKey <- RKeys]).
+    Dests = lists:append([rabbit_db_topic_exchange:match(XName, RKey, Opts) || RKey <- RKeys]),
+    case persistent_term:get(?ROUTE_EXTENSION, undefined) of
+        {Mod, XNameBin} ->
+            Mod:route(XName, RKeys) ++ Dests;
+        _ ->
+            Dests
+    end.
+
+%% `Mod:route/2' is called for every message routed through a topic exchange
+%% named `XNameBin' and returns destinations that are not stored as bindings,
+%% in the form `{QName, #{target := amqqueue:target()}}'.
+-spec set_route_extension(module(), rabbit_misc:resource_name()) -> ok.
+set_route_extension(Mod, XNameBin)
+  when is_atom(Mod) andalso is_binary(XNameBin) ->
+    persistent_term:put(?ROUTE_EXTENSION, {Mod, XNameBin}).
+
+-spec clear_route_extension() -> ok.
+clear_route_extension() ->
+    _ = persistent_term:erase(?ROUTE_EXTENSION),
+    ok.
 
 validate(_X) ->
     ok.

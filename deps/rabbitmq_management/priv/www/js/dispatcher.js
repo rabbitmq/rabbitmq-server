@@ -64,6 +64,10 @@ dispatcher_add(function(sammy) {
             if (connectionDetails.protocol === 'AMQP 1-0' ||
                 connectionDetails.protocol === 'Web AMQP 1-0') {
                 reqs['sessions'] = connectionPath + '/sessions';
+            } else if (is_mqtt_protocol(connectionDetails.protocol)) {
+                if (is_feature_flag_enabled('rabbitmq_5.0.0')) {
+                    reqs['mqtt'] = connectionPath + '/mqtt';
+                }
             } else {
                 reqs['channels'] = connectionPath + '/channels';
             }
