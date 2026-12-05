@@ -1294,11 +1294,7 @@ handle_frame(Detach = #'v1_0.detach'{handle = ?UINT(HandleInt)},
     case maps:take(HandleInt, OutgoingLinks0) of
         {#outgoing_link{queue_name = QName,
                         queue_type = QType,
-<<<<<<< HEAD
-=======
                         consumer_tag = Ctag,
-                        is_jms_subscription_lookup = IsJmsSubscriptionLookup,
->>>>>>> 66266e6 (Make AMQP consumer tags unique within a session)
                         dynamic = Dynamic}, OutgoingLinks1} ->
             {Unsettled1, Pending1} = remove_outgoing_link(Ctag, Unsettled0, Pending0),
             case Dynamic of
@@ -1575,14 +1571,9 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                               topic_permission_cache = TopicPermCache0,
                               cfg = #cfg{vhost = Vhost,
                                          user = User = #user{username = Username},
-<<<<<<< HEAD
                                          container_id = ContainerId,
                                          reader_pid = ReaderPid}}) ->
-=======
-                                         reader_pid = ReaderPid,
-                                         is_jms = IsJms} = Cfg}) ->
     Ctag = new_consumer_tag(HandleInt, CtagsCreated),
->>>>>>> 66266e6 (Make AMQP consumer tags unique within a session)
     {SndSettled, EffectiveSndSettleMode} =
     case SndSettleMode of
         ?V_1_0_SENDER_SETTLE_MODE_SETTLED ->
@@ -1626,13 +1617,8 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                                      limiter_pid => none,
                                      limiter_active => false,
                                      mode => {credited, ?INITIAL_DELIVERY_COUNT},
-<<<<<<< HEAD
-                                     consumer_tag => handle_to_ctag(HandleInt),
-                                     exclusive_consume => false,
-=======
                                      consumer_tag => Ctag,
-                                     exclusive_consume => ExclConsume,
->>>>>>> 66266e6 (Make AMQP consumer tags unique within a session)
+                                     exclusive_consume => false,
                                      args => ConsumerArgs0 ++ ConsumerArgs1,
                                      filter => ConsumerFilter,
                                      ok_msg => undefined,
@@ -1704,57 +1690,7 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                     link_error(?V_1_0_AMQP_ERROR_INTERNAL_ERROR,
                                "Could not operate on ~ts: ~tP",
                                [rabbit_misc:rs(QName), Reason, ?FORMAT_DEPTH_LIMIT])
-<<<<<<< HEAD
             end
-=======
-            end;
-        {ok, jms_subscription_lookup, QName, QType,
-         #'v1_0.source'{address = {utf8, SourceAddress},
-                        filter = Filter} = Source,
-         PermCache, TopicPermCache} ->
-            %% This is a 'null source lookup' used by JMS clients before
-            %% unsubscribing from a durable topic subscription.
-            %% See amqp-bindmap-jms-v1.0-wd10 8.8
-            A = #'v1_0.attach'{
-                   name = LinkName,
-                   handle = Handle,
-                   role = ?AMQP_ROLE_SENDER,
-                   initial_delivery_count = ?UINT(?INITIAL_DELIVERY_COUNT),
-                   snd_settle_mode = EffectiveSndSettleMode,
-                   rcv_settle_mode = RcvSettleMode,
-                   source = Source,
-                   max_message_size = MaybeMaxMessageSize},
-            L = #outgoing_link{
-                   name = LinkNameBin,
-                   source_address = SourceAddress,
-                   queue_name = QName,
-                   queue_type = QType,
-                   consumer_tag = Ctag,
-                   dynamic = false,
-                   send_settled = SndSettled,
-                   max_message_size = max_message_size(MaybeMaxMessageSize),
-                   filter = format_filter(Filter),
-                   client_flow_ctl = #client_flow_ctl{
-                                        delivery_count = ?INITIAL_DELIVERY_COUNT,
-                                        credit = 0,
-                                        echo = false,
-                                        properties = #{}},
-                   queue_flow_ctl = #queue_flow_ctl{
-                                       delivery_count = ?INITIAL_DELIVERY_COUNT,
-                                       credit = 0,
-                                       drain = false},
-                   at_least_one_credit_req_in_flight = false,
-                   stashed_credit_req = none,
-                   timeout_log_level = warning,
-                   is_jms_subscription_lookup = true},
-            OutgoingLinks = OutgoingLinks0#{HandleInt => L},
-            State = State0#state{outgoing_links = OutgoingLinks,
-                                 consumer_tags_created = CtagsCreated + 1,
-                                 permission_cache = PermCache,
-                                 topic_permission_cache = TopicPermCache},
-            rabbit_global_counters:consumer_created(?PROTOCOL),
-            {ok, [A], State}
->>>>>>> 66266e6 (Make AMQP consumer tags unique within a session)
     end.
 
 -spec link_error(term(), io:format(), [term()]) ->
