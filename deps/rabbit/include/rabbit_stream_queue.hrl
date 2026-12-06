@@ -8,3 +8,5 @@
 %% Osiris keeps offsets in signed 64-bit counters. Half that range leaves a
 %% stream starting at the maximum room for as many messages again.
 -define(MAX_STREAM_INITIAL_OFFSET, ((1 bsl 62) - 1)).
+
+-define(MAX_AGE_ARG_BYTES, 255).

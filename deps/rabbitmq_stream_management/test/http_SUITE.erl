@@ -158,6 +158,10 @@ create_super_stream(Config) ->
              #{partitions => 3,
                arguments => #{'queue-leader-locator' => <<"remote">>}},
              ?BAD_REQUEST),
+    http_put(Config, "/stream/super-streams/%2F/pumpkin",
+             #{partitions => 3,
+               arguments => #{'max-age' => [1, 2, 3]}},
+             ?BAD_REQUEST),
     ok.
 
 create_super_stream_requires_configure_permission(Config) ->

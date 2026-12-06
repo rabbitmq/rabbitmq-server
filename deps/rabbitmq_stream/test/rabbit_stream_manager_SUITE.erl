@@ -38,7 +38,8 @@ groups() ->
        reset_offset,
        create_stream_with_initial_offset,
        create_stream_with_negative_initial_offset,
-       create_stream_with_too_large_initial_offset]}].
+       create_stream_with_too_large_initial_offset,
+       create_stream_with_invalid_max_age]}].
 
 %% -------------------------------------------------------------------
 %% Testsuite setup/teardown.
@@ -368,6 +369,13 @@ create_stream_with_too_large_initial_offset(Config) ->
     ?assertEqual({error, validation_failed},
                  create_stream(Config, S,
                                #{<<"stream-initial-offset">> => TooLarge})).
+
+create_stream_with_invalid_max_age(Config) ->
+    S = atom_to_binary(?FUNCTION_NAME, utf8),
+    Padded = <<(binary:copy(<<"0">>, 255))/binary, "1D">>,
+    [?assertEqual({error, validation_failed},
+                  create_stream(Config, S, #{<<"max-age">> => MaxAge}))
+     || MaxAge <- [[1, 2, 3], Padded, <<"7days">>]].
 
 resolve_offset_spec(Config, Pid, OffsetSpec) ->
     rpc(Config, osiris, resolve_offset_spec, [Pid, OffsetSpec, #{}]).
