@@ -94,6 +94,7 @@ RABBITMQ_BUILTIN = \
 	rabbitmq_federation \
 	rabbitmq_federation_management \
 	rabbitmq_federation_prometheus \
+	rabbitmq_headers_regex_exchange \
 	rabbitmq_jms_topic_exchange \
 	rabbitmq_management \
 	rabbitmq_management_agent \

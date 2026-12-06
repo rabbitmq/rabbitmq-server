@@ -72,6 +72,7 @@ number of feature flags.
  * `deps/rabbitmq_federation_common`: a common library used by federation plugins
  * `deps/rabbitmq_federation_management`: management UI extension for federation
  * `deps/rabbitmq_federation_prometheus`: Prometheus metrics for federation
+ * `deps/rabbitmq_headers_regex_exchange`: headers exchange with regular expression binding values (`x-headers-regex`)
  * `deps/rabbitmq_jms_topic_exchange`: JMS topic exchange (`x-jms-topic`) with SQL selection rules
  * `deps/rabbitmq_management`: management plugin, including the HTTP API and management UI code
  * `deps/rabbitmq_management/priv/www`: management UI code

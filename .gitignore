@@ -58,6 +58,7 @@ elvis
 !/deps/rabbitmq_federation_common/
 !/deps/rabbitmq_federation_management/
 !/deps/rabbitmq_federation_prometheus/
+!/deps/rabbitmq_headers_regex_exchange/
 !/deps/rabbitmq_jms_topic_exchange/
 !/deps/rabbitmq_management/
 !/deps/rabbitmq_management_agent/
