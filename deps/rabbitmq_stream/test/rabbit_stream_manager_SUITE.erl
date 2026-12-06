@@ -34,7 +34,15 @@ groups() ->
        lookup_leader,
        lookup_member,
        partition_index,
+<<<<<<< HEAD
        reset_offset]}].
+=======
+       reset_offset,
+       create_stream_with_initial_offset,
+       create_stream_with_negative_initial_offset,
+       create_stream_with_too_large_initial_offset,
+       create_stream_with_invalid_max_age]}].
+>>>>>>> 76178b2 (Streams: validate x-max-age when creating a stream or super stream)
 
 %% -------------------------------------------------------------------
 %% Testsuite setup/teardown.
@@ -341,6 +349,43 @@ reset_offset(Config) ->
 
     ?assertEqual({ok, deleted}, delete_stream(Config, S)).
 
+<<<<<<< HEAD
+=======
+create_stream_with_initial_offset(Config) ->
+    S = atom_to_binary(?FUNCTION_NAME, utf8),
+    ?assertMatch({ok, _},
+                 create_stream(Config, S,
+                               #{<<"stream-initial-offset">> => <<"1000">>})),
+    {ok, Pid} = lookup_leader(Config, S),
+    ?assertEqual({ok, 1000}, resolve_offset_spec(Config, Pid, first)),
+    ?assertEqual({ok, 1000}, resolve_offset_spec(Config, Pid, next)),
+    ?assertEqual({ok, deleted}, delete_stream(Config, S)).
+
+create_stream_with_negative_initial_offset(Config) ->
+    S = atom_to_binary(?FUNCTION_NAME, utf8),
+    ?assertEqual({error, validation_failed},
+                 create_stream(Config, S,
+                               #{<<"stream-initial-offset">> => <<"-1">>})).
+
+create_stream_with_too_large_initial_offset(Config) ->
+    S = atom_to_binary(?FUNCTION_NAME, utf8),
+    %% unlike an AMQP 0-9-1 'long', the protocol has no type ceiling of its own
+    TooLarge = integer_to_binary(?MAX_STREAM_INITIAL_OFFSET + 1),
+    ?assertEqual({error, validation_failed},
+                 create_stream(Config, S,
+                               #{<<"stream-initial-offset">> => TooLarge})).
+
+create_stream_with_invalid_max_age(Config) ->
+    S = atom_to_binary(?FUNCTION_NAME, utf8),
+    Padded = <<(binary:copy(<<"0">>, 255))/binary, "1D">>,
+    [?assertEqual({error, validation_failed},
+                  create_stream(Config, S, #{<<"max-age">> => MaxAge}))
+     || MaxAge <- [[1, 2, 3], Padded, <<"7days">>]].
+
+resolve_offset_spec(Config, Pid, OffsetSpec) ->
+    rpc(Config, osiris, resolve_offset_spec, [Pid, OffsetSpec, #{}]).
+
+>>>>>>> 76178b2 (Streams: validate x-max-age when creating a stream or super stream)
 query_offset(Config, Pid, Ref) ->
     rpc(Config, osiris, read_tracking, [Pid, Ref]).
 
