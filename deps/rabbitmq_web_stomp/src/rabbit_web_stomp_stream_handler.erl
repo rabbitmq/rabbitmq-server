@@ -13,7 +13,7 @@
 -export([info/3]).
 -export([terminate/3]).
 -export([early_error/5]).
--export([sync/3]).
+-export([sync/2]).
 
 -define(SYNC_BYTES, 1_000_000).
 
@@ -46,11 +46,8 @@ info(_StreamID, {alarm, stream_buffer_full, off}, State = #state{relay = Pid, ti
 info(_StreamID, stream_buffer_sync, State = #state{relay = Pid, timer = undefined}) when is_pid(Pid) ->
     Pid ! stream_buffer_synced,
     {[], State};
-info(_StreamID, stream_buffer_sync, State = #state{relay = Pid}) when is_pid(Pid) ->
-    Pid ! stream_buffer_full,
-    {[], State#state{sync_pending = true}};
 info(_StreamID, stream_buffer_sync, State) ->
-    {[], State};
+    {[], State#state{sync_pending = true}};
 info(_StreamID, {alarm, connection_buffer_full, on}, State = #state{relay = Pid}) when is_pid(Pid) ->
     Pid ! send_buffer_limit_reached,
     {[], State};
@@ -78,39 +75,20 @@ early_error(StreamID, Reason, PartialReq, Resp, Opts) ->
 %% Called by the relay before it sends `Data`. Relayed data bypasses the stream
 %% handlers, so the relay periodically waits for the connection process to
 %% catch up, and while the stream buffer is full.
-sync(_Data, undefined, _Active) ->
+sync(_Data, undefined) ->
     {ok, undefined};
-sync(Data, {Stream = {ConnPid, _}, Bytes0}, Active) ->
+sync(Data, {Stream = {ConnPid, _}, Bytes0}) ->
     case Bytes0 + iolist_size(Data) of
         Bytes when Bytes < ?SYNC_BYTES ->
             {ok, {Stream, Bytes}};
         _ ->
             ConnPid ! {Stream, stream_buffer_sync},
-            await_sync(Data, Stream, Active)
+            receive
+                stream_buffer_synced -> {ok, {Stream, iolist_size(Data)}};
+                send_buffer_limit_reached -> send_buffer_limit_reached;
+                Exit = {'EXIT', ConnPid, _} -> Exit
+            end
     end.
-
-%% While waiting, the relay stops reading, as `cowboy_websocket` does for
-%% `{active, false}`, since Cowboy keeps forwarding data to the relay otherwise.
-await_sync(Data, Stream = {ConnPid, _}, Active) ->
-    receive
-        stream_buffer_full ->
-            ok = relay_command(Stream, passive, Active),
-            Result = await_sync(Data, Stream, false),
-            ok = relay_command(Stream, active, Active),
-            Result;
-        stream_buffer_synced ->
-            {ok, {Stream, iolist_size(Data)}};
-        send_buffer_limit_reached ->
-            send_buffer_limit_reached;
-        Exit = {'EXIT', ConnPid, _} ->
-            Exit
-    end.
-
-relay_command(_Stream, _Command, false) ->
-    ok;
-relay_command(Stream = {ConnPid, _}, Command, true) ->
-    ConnPid ! {'$cowboy_relay_command', Stream, Command},
-    ok.
 
 init_relay(_StreamID, undefined, State) ->
     State;

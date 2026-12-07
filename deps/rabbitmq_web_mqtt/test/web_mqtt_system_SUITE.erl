@@ -32,7 +32,6 @@ groups() ->
        ,wss_http2_send_buffer_hard_limit
        ,wss_http2_backlog
        ,wss_http2_closed_before_login
-       ,wss_http2_paused_input
        ,stream_handler_send_buffer_full
        ,ping_rate_limit
       ]}
@@ -300,43 +299,6 @@ wss_http2_backlog(Config) ->
         ok = emqtt:disconnect(Clean)
     end.
 
-wss_http2_paused_input(Config) ->
-    Port = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_web_mqtt_tls),
-    Refs = [Ref || {acceptor, _, P} = Ref <- maps:keys(rabbit_ct_broker_helpers:rpc(Config, 0, ranch, info, [])),
-                   P =:= Port],
-    Opts = [{Ref, rabbit_ct_broker_helpers:rpc(Config, 0, ranch, get_protocol_options, [Ref])} || Ref <- Refs],
-    [ok = rabbit_ct_broker_helpers:rpc(Config, 0, ranch, set_protocol_options,
-                                       [Ref, O#{max_stream_buffer_size => 1000}])
-     || {Ref, O} <- Opts],
-    ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env, [rabbitmq_web_mqtt, stream_buffer_full_timeout, 60_000]),
-    try
-        {ConnPid, StreamRef} = open_wss_http2(Config, #{initial_stream_window_size => 0}),
-        gun:ws_send(ConnPid, StreamRef, [{binary, rabbit_ws_test_util:mqtt_3_1_1_connect_packet()},
-                                         {binary, <<16#82, 6, 0, 1, 0, 1, $t, 1>>}]),
-        eventually(?_assertEqual(1, num_mqtt_connections(Config, 0))),
-        [Relay] = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_mqtt, local_connection_pids, []),
-        Large = {binary, <<16#30, 16#f3, 16#93, 16#09, 0, 1, $t, 0:1_200_000>>},
-        Waiting = {current_function, {rabbit_web_mqtt_stream_handler, await_sync, 3}},
-        Wait = fun() ->
-                       gun:ws_send(ConnPid, StreamRef, Large),
-                       Waiting =:= rabbit_ct_broker_helpers:rpc(Config, 0, erlang, process_info,
-                                                                [Relay, current_function])
-               end,
-        rabbit_ct_helpers:await_condition(Wait, 30_000),
-        Publish = {binary, <<16#30, 103, 0, 1, $t, 0:800>>},
-        gun:ws_send(ConnPid, StreamRef, lists:duplicate(100_000, Publish)),
-        timer:sleep(2000),
-        Waiting = rabbit_ct_broker_helpers:rpc(Config, 0, erlang, process_info, [Relay, current_function]),
-        {messages, Msgs} = rabbit_ct_broker_helpers:rpc(Config, 0, erlang, process_info, [Relay, messages]),
-        Queued = lists:sum([iolist_size(Data) || {'$cowboy_relay_data', _, _, Data} <- Msgs]),
-        ct:pal("~b bytes of incoming data are queued", [Queued]),
-        ?assert(Queued < 4_000_000),
-        ok = gun:close(ConnPid)
-    after
-        ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env, [rabbitmq_web_mqtt, stream_buffer_full_timeout, 30_000]),
-        [ok = rabbit_ct_broker_helpers:rpc(Config, 0, ranch, set_protocol_options, [Ref, O]) || {Ref, O} <- Opts]
-    end.
-
 stream_handler_send_buffer_full(_Config) ->
     M = rabbit_web_mqtt_stream_handler,
     ok = application:set_env(rabbitmq_web_mqtt, stream_buffer_full_timeout, 500),
@@ -346,12 +308,11 @@ stream_handler_send_buffer_full(_Config) ->
                               #{data_delivery => relay, data_delivery_pid => self()}}, S0),
         Stream = {self(), 1},
         receive {stream_buffer_sync, {Stream, 0}} -> ok after 1000 -> ct:fail(no_sync_state) end,
-        {ok, {Stream, 10}} = M:sync(<<0:80>>, {Stream, 0}, true),
+        {ok, {Stream, 10}} = M:sync(<<0:80>>, {Stream, 0}),
         {[], _} = M:info(1, stream_buffer_sync, S1),
         receive stream_buffer_synced -> ok after 1000 -> ct:fail(not_synced) end,
         {[], S2} = M:info(1, {alarm, stream_buffer_full, on}, S1),
         {[], S2a} = M:info(1, stream_buffer_sync, S2),
-        receive stream_buffer_full -> ok after 1000 -> ct:fail(not_full) end,
         receive stream_buffer_synced -> ct:fail(synced_while_full) after 100 -> ok end,
         {[], S3} = M:info(1, {alarm, stream_buffer_full, off}, S2a),
         receive stream_buffer_synced -> ok after 1000 -> ct:fail(not_resumed) end,
@@ -359,11 +320,8 @@ stream_handler_send_buffer_full(_Config) ->
         after 700 -> ok
         end,
         {[], S4} = M:info(1, {alarm, stream_buffer_full, on}, S3),
-        self() ! stream_buffer_full,
-        send_buffer_limit_reached = M:sync(<<0:8_000_000>>, {Stream, 0}, true),
+        send_buffer_limit_reached = M:sync(<<0:8_000_000>>, {Stream, 0}),
         receive {Stream, stream_buffer_sync} -> ok after 1000 -> ct:fail(no_sync) end,
-        receive {'$cowboy_relay_command', Stream, passive} -> ok after 1000 -> ct:fail(not_passive) end,
-        receive {'$cowboy_relay_command', Stream, active} -> ok after 1000 -> ct:fail(not_active) end,
         {[{internal_error, buffer_full, _}], _} = M:info(1, {'EXIT', self(), normal}, S4),
         {[], _} = M:info(1, {alarm, connection_buffer_full, on}, S1),
         receive send_buffer_limit_reached -> ok after 1000 -> ct:fail(not_stopped) end,

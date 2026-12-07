@@ -254,7 +254,7 @@ websocket_info({stream_buffer_sync, StreamBuffer}, State) ->
 websocket_info({send, Msg}, State=#state{frame_type=FrameType, stream_buffer=StreamBuffer0}) ->
     case reply_before_login(State) of
         {ok, State1} ->
-            case rabbit_web_stomp_stream_handler:sync(Msg, StreamBuffer0, State1#state.state =/= blocked) of
+            case rabbit_web_stomp_stream_handler:sync(Msg, StreamBuffer0) of
                 {ok, StreamBuffer} -> {reply, {FrameType, Msg}, State1#state{stream_buffer = StreamBuffer}};
                 Limit -> websocket_info(Limit, State1)
             end;
