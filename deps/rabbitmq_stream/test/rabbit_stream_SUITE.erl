@@ -92,6 +92,7 @@ groups() ->
        test_consumer_with_too_long_reference_errors,
        declare_publisher_max_reached,
        subscribe_max_reached,
+       subscribe_max_properties_exceeded,
        subscribe_unsubscribe_should_create_events,
        oversized_frame_rejected_pre_auth,
        oversized_frame_rejected_pre_auth_below_configured_ceiling,
@@ -2004,6 +2005,19 @@ subscribe_max_reached(Config) ->
 
   C5 = test_delete_stream(T, S, Stream, C4),
   test_close(T, S, C5),
+  ok.
+
+subscribe_max_properties_exceeded(Config) ->
+  T = gen_tcp,
+  Stream = atom_to_binary(?FUNCTION_NAME, utf8),
+  {S, C0} = connect_and_authenticate(T, Config),
+  C1 = test_create_stream(T, S, Stream, C0),
+  Props = fun(N) -> #{integer_to_binary(I) => <<>> || I <- lists:seq(1, N)} end,
+  C2 = test_subscribe(T, S, 0, Stream, Props(513),
+                      ?RESPONSE_CODE_PRECONDITION_FAILED, C1),
+  C3 = test_subscribe(T, S, 0, Stream, Props(512), ?RESPONSE_CODE_OK, C2),
+  C4 = test_delete_stream(T, S, Stream, C3),
+  test_close(T, S, C4),
   ok.
 
 subscribe_unsubscribe_should_create_events(Config) ->
