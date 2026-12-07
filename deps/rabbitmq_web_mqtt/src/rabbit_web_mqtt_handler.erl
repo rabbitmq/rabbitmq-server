@@ -41,7 +41,6 @@
           connection_state = running :: running | blocked,
           blocked_by = sets:new([{version, 2}]) :: sets:set(rabbit_alarm:resource_alarm_source()),
           pings = {undefined, 0} :: {integer() | undefined, non_neg_integer()},
-          stream_buffer :: {{pid(), cowboy_stream:streamid()}, non_neg_integer()} | undefined,
           stats_timer :: option(rabbit_event:state()),
           keepalive = rabbit_mqtt_keepalive:init() :: rabbit_mqtt_keepalive:state(),
           conn_name :: option(binary())
@@ -210,19 +209,11 @@ websocket_info({conserve_resources, Source, Conserve},
                         sets:del_element(Source, BlockedBy0)
                 end,
     handle_credits(State#state{blocked_by = BlockedBy});
-%% A non-`normal` exit reason makes `cowboy_stream_h` reset the HTTP/2 stream.
-websocket_info(send_buffer_limit_reached, State) ->
-    {[{shutdown_reason, send_buffer_full}, close], State};
 websocket_info({bump_credit, Msg}, State) ->
     credit_flow:handle_bump_msg(Msg),
     handle_credits(State);
-websocket_info({stream_buffer_sync, StreamBuffer}, State) ->
-    {[], State#state{stream_buffer = StreamBuffer}, hibernate};
-websocket_info({reply, Data}, State = #state{stream_buffer = StreamBuffer0, connection_state = CS}) ->
-    case rabbit_web_mqtt_stream_handler:sync(Data, StreamBuffer0, CS =:= running) of
-        {ok, StreamBuffer} -> {[{binary, Data}], State#state{stream_buffer = StreamBuffer}, hibernate};
-        Msg -> websocket_info(Msg, State)
-    end;
+websocket_info({reply, Data}, State) ->
+    {[{binary, Data}], State, hibernate};
 websocket_info({stop, CloseCode, Error, SendWill}, State) ->
     stop({SendWill, State}, CloseCode, Error);
 websocket_info({'EXIT', _, _}, State) ->
@@ -372,10 +363,8 @@ check_origin(Req) ->
 
 handle_data(Data, State0 = #state{}) ->
     case handle_data1(Data, State0) of
-        %% `rabbit_web_mqtt_stream_handler:sync/3` relies on Cowboy being active
-        %% exactly when the connection is running.
-        {ok, State1 = #state{connection_state = CS}, hibernate} ->
-            {[{active, CS =:= running}], State1, hibernate};
+        {ok, State1 = #state{connection_state = blocked}, hibernate} ->
+            {[{active, false}], State1, hibernate};
         Other ->
             Other
     end.
