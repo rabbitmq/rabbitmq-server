@@ -808,8 +808,10 @@ do_start_rabbitmq_node(Config, NodeConfig, I) ->
         false -> SrcDir
     end,
     ok = peer:call(PeerPid, file, set_cwd, [SetCwdPath]),
-    %% Boot RabbitMQ.
-    try peer:call(PeerPid, rabbit, boot, [], 120_000) of
+    %% Boot RabbitMQ. A testsuite can boot the node through the same
+    %% module as the scripts (`rabbit_boot') by setting `rmq_boot_module'.
+    BootModule = rabbit_ct_helpers:get_config(Config, rmq_boot_module, rabbit),
+    try peer:call(PeerPid, BootModule, boot, [], 120_000) of
         ok ->
             store_peer_pid(Nodename, PeerPid),
             NodeConfig1 = rabbit_ct_helpers:set_config(
