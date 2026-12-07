@@ -269,26 +269,6 @@
   [{rabbitmq_web_mqtt,[{cowboy_opts,[{max_keepalive, 10}]}]}],
   [rabbitmq_web_mqtt]},
 
- {cowboy_max_stream_buffer_size,
-  "web_mqtt.cowboy_opts.max_stream_buffer_size = 1MB",
-  [{rabbitmq_web_mqtt,[{cowboy_opts,[{max_stream_buffer_size, 1048576}]}]}],
-  [rabbitmq_web_mqtt]},
-
- {cowboy_max_connection_buffer_size,
-  "web_mqtt.cowboy_opts.max_connection_buffer_size = 2000000",
-  [{rabbitmq_web_mqtt,[{cowboy_opts,[{max_connection_buffer_size, 2000000}]}]}],
-  [rabbitmq_web_mqtt]},
-
- {cowboy_enable_connect_protocol,
-  "web_mqtt.cowboy_opts.enable_connect_protocol = false",
-  [{rabbitmq_web_mqtt,[{cowboy_opts,[{enable_connect_protocol, false}]}]}],
-  [rabbitmq_web_mqtt]},
-
- {stream_buffer_full_timeout,
-  "web_mqtt.stream_buffer_full_timeout = 10000",
-  [{rabbitmq_web_mqtt,[{stream_buffer_full_timeout, 10000}]}],
-  [rabbitmq_web_mqtt]},
-
  {cowboy_timeout,
   "web_mqtt.cowboy_opts.timeout = 10000",
   [{rabbitmq_web_mqtt,[{cowboy_opts,[{idle_timeout, 10000}]}]}],

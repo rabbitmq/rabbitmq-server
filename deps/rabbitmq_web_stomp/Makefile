@@ -9,7 +9,6 @@ define PROJECT_ENV
 	    {num_tcp_acceptors, 10},
 	    {num_ssl_acceptors, 10},
 	    {cowboy_opts, []},
-	    {stream_buffer_full_timeout, 30000},
 	    {proxy_protocol, false},
 	    {ws_frame, text},
 	    {use_http_auth, false}

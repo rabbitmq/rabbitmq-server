@@ -31,7 +31,6 @@
          takeover/7]).
 
 -define(APP, rabbitmq_web_mqtt).
--define(MAX_PINGS_PER_SECOND, 10).
 
 -record(state, {
           socket :: {rabbit_proxy_socket, any(), any()} | rabbit_net:socket(),
@@ -40,8 +39,6 @@
                                                      rabbit_mqtt_processor:state(),
           connection_state = running :: running | blocked,
           blocked_by = sets:new([{version, 2}]) :: sets:set(rabbit_alarm:resource_alarm_source()),
-          pings = {undefined, 0} :: {integer() | undefined, non_neg_integer()},
-          stream_buffer :: {{pid(), cowboy_stream:streamid()}, non_neg_integer()} | undefined,
           stats_timer :: option(rabbit_event:state()),
           keepalive = rabbit_mqtt_keepalive:init() :: rabbit_mqtt_keepalive:state(),
           conn_name :: option(binary())
@@ -166,9 +163,7 @@ websocket_init(State0 = #state{socket = Sock}) ->
             State = State0#state{conn_name = ConnName,
                                  blocked_by = sets:from_list(Alarms, [{version, 2}])},
             process_flag(trap_exit, true),
-            %% A non-`normal` exit reason makes `cowboy_stream_h` reset the HTTP/2 stream,
-            %% which discards replies the client has not read yet.
-            {[{shutdown_reason, unauthenticated}], State, hibernate};
+            {[], State, hibernate};
         {error, Reason} ->
             {[{shutdown_reason, Reason}], State0}
     end.
@@ -185,13 +180,12 @@ conserve_resources(Pid, Source, {_, Conserve, _}) ->
     {cowboy_websocket:commands(), State, hibernate}.
 websocket_handle({binary, Data}, State) ->
     handle_data(Data, State);
-websocket_handle({ping, _}, State) ->
-    count_ping(State);
-websocket_handle(ping, State) ->
-    count_ping(State);
-websocket_handle({pong, _}, State) ->
+%% Silently ignore ping and pong frames as Cowboy will automatically reply to ping frames.
+websocket_handle({Ping, _}, State)
+  when Ping =:= ping orelse Ping =:= pong ->
     {[], State, hibernate};
-websocket_handle(pong, State) ->
+websocket_handle(Ping, State)
+  when Ping =:= ping orelse Ping =:= pong ->
     {[], State, hibernate};
 %% Log and close connection when receiving any other unexpected frames.
 websocket_handle(Frame, State) ->
@@ -210,19 +204,11 @@ websocket_info({conserve_resources, Source, Conserve},
                         sets:del_element(Source, BlockedBy0)
                 end,
     handle_credits(State#state{blocked_by = BlockedBy});
-%% A non-`normal` exit reason makes `cowboy_stream_h` reset the HTTP/2 stream.
-websocket_info(send_buffer_limit_reached, State) ->
-    {[{shutdown_reason, send_buffer_full}, close], State};
 websocket_info({bump_credit, Msg}, State) ->
     credit_flow:handle_bump_msg(Msg),
     handle_credits(State);
-websocket_info({stream_buffer_sync, StreamBuffer}, State) ->
-    {[], State#state{stream_buffer = StreamBuffer}, hibernate};
-websocket_info({reply, Data}, State = #state{stream_buffer = StreamBuffer0, connection_state = CS}) ->
-    case rabbit_web_mqtt_stream_handler:sync(Data, StreamBuffer0, CS =:= running) of
-        {ok, StreamBuffer} -> {[{binary, Data}], State#state{stream_buffer = StreamBuffer}, hibernate};
-        Msg -> websocket_info(Msg, State)
-    end;
+websocket_info({reply, Data}, State) ->
+    {[{binary, Data}], State, hibernate};
 websocket_info({stop, CloseCode, Error, SendWill}, State) ->
     stop({SendWill, State}, CloseCode, Error);
 websocket_info({'EXIT', _, _}, State) ->
@@ -323,7 +309,7 @@ websocket_info(login_timeout, State) ->
 websocket_info(increase_max_frame_size, State) ->
     MaxFrameSize = persistent_term:get(
         ?PERSISTENT_TERM_MAX_PACKET_SIZE_AUTHENTICATED) + 4096,
-    {[{set_options, #{max_frame_size => MaxFrameSize}}, {shutdown_reason, normal}], State, hibernate};
+    {[{set_options, #{max_frame_size => MaxFrameSize}}], State, hibernate};
 websocket_info(Msg, State) ->
     ?LOG_WARNING("Web MQTT: unexpected message ~tp", [Msg]),
     {[], State, hibernate}.
@@ -372,10 +358,8 @@ check_origin(Req) ->
 
 handle_data(Data, State0 = #state{}) ->
     case handle_data1(Data, State0) of
-        %% `rabbit_web_mqtt_stream_handler:sync/3` relies on Cowboy being active
-        %% exactly when the connection is running.
-        {ok, State1 = #state{connection_state = CS}, hibernate} ->
-            {[{active, CS =:= running}], State1, hibernate};
+        {ok, State1 = #state{connection_state = blocked}, hibernate} ->
+            {[{active, false}], State1, hibernate};
         Other ->
             Other
     end.
@@ -465,16 +449,6 @@ stop(State) ->
 stop(State, CloseCode, Error0) ->
     Error = rabbit_data_coercion:to_binary(Error0),
     {[{close, CloseCode, Error}], State}.
-
-count_ping(State = #state{pings = {Second, N}}) ->
-    case erlang:monotonic_time(second) of
-        Second when N >= ?MAX_PINGS_PER_SECOND ->
-            stop(State, ?CLOSE_PROTOCOL_ERROR, <<"too many pings">>);
-        Second ->
-            {[], State#state{pings = {Second, N + 1}}, hibernate};
-        Now ->
-            {[], State#state{pings = {Now, 1}}, hibernate}
-    end.
 
 handle_credits(State0) ->
     State = #state{connection_state = CS} = control_throttle(State0),

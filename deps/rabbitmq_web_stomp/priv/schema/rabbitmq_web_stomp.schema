@@ -144,14 +144,6 @@ end}.
     [{datatype, integer}]}.
 {mapping, "web_stomp.cowboy_opts.max_request_line_length", "rabbitmq_web_stomp.cowboy_opts.max_request_line_length",
     [{datatype, integer}]}.
-{mapping, "web_stomp.cowboy_opts.max_stream_buffer_size", "rabbitmq_web_stomp.cowboy_opts.max_stream_buffer_size",
-    [{datatype, bytesize}]}.
-{mapping, "web_stomp.cowboy_opts.max_connection_buffer_size", "rabbitmq_web_stomp.cowboy_opts.max_connection_buffer_size",
-    [{datatype, bytesize}]}.
-{mapping, "web_stomp.cowboy_opts.enable_connect_protocol", "rabbitmq_web_stomp.cowboy_opts.enable_connect_protocol",
-    [{datatype, boolean}]}.
-{mapping, "web_stomp.stream_buffer_full_timeout", "rabbitmq_web_stomp.stream_buffer_full_timeout",
-    [{datatype, {integer, non_negative}}]}.
 
 %% backwards compatibility
 {mapping, "web_stomp.cowboy_opts.timeout", "rabbitmq_web_stomp.cowboy_opts.idle_timeout",

@@ -29,7 +29,6 @@
 
 -define(TCP_PROTOCOL, 'http/web-mqtt').
 -define(TLS_PROTOCOL, 'https/web-mqtt').
--define(MAX_STREAM_BUFFER_SIZE, 8_000_000).
 
 %%
 %% API
@@ -82,9 +81,7 @@ emit_connection_info(Items, Ref, AggregatorPid, Pids) ->
 %%
 
 mqtt_init() ->
-    CowboyOpts0  = maps:merge(#{max_stream_buffer_size => ?MAX_STREAM_BUFFER_SIZE,
-                                max_connection_buffer_size => persistent_term:get(max_message_size) + 8 * 1024 * 1024},
-                              maps:from_list(get_env(cowboy_opts, []))),
+    CowboyOpts0  = maps:from_list(get_env(cowboy_opts, [])),
     CowboyWsOpts = maps:from_list(get_env(cowboy_ws_opts, [])),
     TcpConfig = get_env(tcp_config, []),
     SslConfig = get_env(ssl_config, []),
