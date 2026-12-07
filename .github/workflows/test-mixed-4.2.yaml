@@ -1,4 +1,4 @@
-name: Test mixed clusters with 4.2.x
+name: Test mixed clusters 4.2.x <-> 5.0.x
 on:
   schedule:
     # at 3:20am on Sundays
