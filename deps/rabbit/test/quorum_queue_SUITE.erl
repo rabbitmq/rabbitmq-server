@@ -445,6 +445,15 @@ init_per_testcase(Testcase, Config) ->
                               | deleting_state_tests()]) andalso
       not rabbit_ct_broker_helpers:is_feature_flag_enabled(
             Config, quorum_queue_deleting_state)),
+    NoUIds = (
+      lists:member(Testcase, [declare_with_leftover_members,
+                              declare_with_terminating_member,
+                              delete_during_declare,
+                              stale_declare_keeps_redeclared_queue,
+                              stale_declare_with_older_ra_keeps_redeclared_queue,
+                              add_member_with_leftover_member]) andalso
+      not rabbit_ct_broker_helpers:is_feature_flag_enabled(
+            Config, track_qq_members_uids)),
     case Testcase of
         leader_locator_balanced_random_maintenance when IsMixed ->
             {skip, "leader_locator_balanced_random_maintenance isn't mixed "
@@ -457,6 +466,8 @@ init_per_testcase(Testcase, Config) ->
              "machine versions"};
         _ when NoDeletingState ->
             {skip, "requires the quorum_queue_deleting_state feature flag"};
+        _ when NoUIds ->
+            {skip, "requires the track_qq_members_uids feature flag"};
         _ ->
             Config1 = rabbit_ct_helpers:testcase_started(Config, Testcase),
             rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, delete_queues, []),
@@ -5368,6 +5379,15 @@ delete_redeclared_deletes_leftovers_(Config) ->
     ok.
 
 declare_after_partial_delete_and_heal(Config) ->
+    case rabbit_ct_broker_helpers:is_feature_flag_enabled(
+           Config, track_qq_members_uids) of
+        true ->
+            declare_after_partial_delete_and_heal_(Config);
+        false ->
+            {skip, "requires the track_qq_members_uids feature flag"}
+    end.
+
+declare_after_partial_delete_and_heal_(Config) ->
     [Server1, _, Server3] = Servers =
         rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
     Ch = rabbit_ct_client_helpers:open_channel(Config, Server1),
