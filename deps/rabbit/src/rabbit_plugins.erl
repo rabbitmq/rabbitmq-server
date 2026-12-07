@@ -19,6 +19,9 @@
 
 % Export for testing purpose.
 -export([is_version_supported/2, validate_plugins/2]).
+-ifdef(TEST).
+-export([prepare_dir_plugin/1]).
+-endif.
 %%----------------------------------------------------------------------------
 
 -export_type([

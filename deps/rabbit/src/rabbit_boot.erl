@@ -63,6 +63,10 @@
          patch_ebin/1,
          dir_to_app/1]).
 
+-ifdef(TEST).
+-export([add_patch_paths/1]).
+-endif.
+
 -define(FORMAT_VERSION, 1).
 -define(PT_PATCH_EBINS, {rabbit_boot, patch_ebins}).
 -define(PT_INSTALLED_VSN, {rabbit_boot, installed_vsn}).
