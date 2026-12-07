@@ -267,6 +267,7 @@ handle(Transport, Sock, Tester, Routes) ->
     ok = setopts(Transport, Sock, [{packet, raw}]),
     case proplists:get_value(<<"content-length">>, Headers) of
         undefined -> ok;
+        <<"0">> -> ok;
         Len -> {ok, _} = recv(Transport, Sock, binary_to_integer(Len))
     end,
     Tester ! {request, Method, Path, Headers},
