@@ -850,7 +850,7 @@ apply_(#{system_time := Ts} = Meta,
                           E = [{send_msg, Pid,
                                 {released, QName, Tag, MsgIdsSorted, timeout},
                                 ra_event} | E0],
-                          return_multiple(Meta, CKey, Con, MsgIdsSorted, false,
+                          return_multiple(Meta, CKey, Con, MsgIdsSorted, true,
                                           #{}, E, S0)
                   end
           end, {State0, []}, maps:iterator(Cons0, ordered)),
