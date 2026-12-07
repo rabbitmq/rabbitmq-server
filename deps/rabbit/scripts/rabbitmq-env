@@ -164,6 +164,16 @@ fi
 
 [ "x" = "x$RABBITMQ_BOOT_MODULE" ] && RABBITMQ_BOOT_MODULE=${BOOT_MODULE}
 
+# rabbit_boot finds the applied patches file next to the enabled
+# plugins file and can only read the process environment. Export the
+# variables it uses so a value set only in rabbitmq-env.conf is
+# visible. The values are left as they are: a prefixed variable still
+# takes precedence over the unprefixed one, and an empty value is
+# treated as unset (and is not exported).
+[ -n "$RABBITMQ_ENABLED_PLUGINS_FILE" ] && export RABBITMQ_ENABLED_PLUGINS_FILE
+[ -n "$ENABLED_PLUGINS_FILE" ] && export ENABLED_PLUGINS_FILE
+[ -n "$SYS_PREFIX" ] && export SYS_PREFIX
+
 ##--- End of overridden <var_name> variables
 
 _rmq_env_set_erl_libs()
