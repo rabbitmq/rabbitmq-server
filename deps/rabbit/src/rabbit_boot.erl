@@ -42,8 +42,9 @@
 %% reason it cannot call `rabbit_env' and has its own, minimal,
 %% resolution of the enabled plugins file: the `RABBITMQ_ENABLED_PLUGINS_FILE'
 %% or `ENABLED_PLUGINS_FILE' environment variable, else the default
-%% location. A value that is only set in `rabbitmq-env.conf' is not seen,
-%% because `rabbit_env' loads that file later (during `rabbit:boot/0').
+%% location. The scripts export those variables, and `SYS_PREFIX' or
+%% `RABBITMQ_BASE', after loading `rabbitmq-env.conf', so a value set
+%% only there is visible here.
 %%
 %% The patched ebin directories are also stored in a persistent term so
 %% that `rabbit_env:context_to_code_path/1', which puts the plugins
