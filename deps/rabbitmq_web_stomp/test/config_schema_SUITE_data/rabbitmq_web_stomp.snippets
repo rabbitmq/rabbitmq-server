@@ -285,11 +285,6 @@
   [{rabbitmq_web_stomp,[{cowboy_opts,[{enable_connect_protocol, false}]}]}],
   [rabbitmq_web_stomp]},
 
- {stream_buffer_full_timeout,
-  "web_stomp.stream_buffer_full_timeout = 10000",
-  [{rabbitmq_web_stomp,[{stream_buffer_full_timeout, 10000}]}],
-  [rabbitmq_web_stomp]},
-
  {cowboy_timeout,
   "web_stomp.cowboy_opts.timeout = 10000",
   [{rabbitmq_web_stomp,[{cowboy_opts,[{idle_timeout, 10000}]}]}],

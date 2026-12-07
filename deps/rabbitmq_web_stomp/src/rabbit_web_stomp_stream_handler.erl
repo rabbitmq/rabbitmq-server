@@ -15,9 +15,7 @@
 -export([early_error/5]).
 
 
--record(state, {next,
-                relay :: pid() | undefined,
-                timer :: reference() | undefined}).
+-record(state, {next}).
 
 init(StreamID, Req, Opts) ->
     {Commands, Next} = cowboy_stream:init(StreamID, Req, Opts),
@@ -28,25 +26,7 @@ data(StreamID, IsFin, Data, State = #state{next = Next0}) ->
     {Commands, State#state{next = Next}}.
 
 info(StreamID, {switch_protocol, Headers, _, InitialState}, State) ->
-    do_info(StreamID, {switch_protocol, inject_response_headers(Headers), rabbit_web_stomp_handler, InitialState},
-            State#state{relay = relay_pid(InitialState)});
-info(_StreamID, {alarm, stream_buffer_full, on}, State = #state{relay = Pid, timer = undefined}) when is_pid(Pid) ->
-    Timeout = application:get_env(rabbitmq_web_stomp, stream_buffer_full_timeout, 30_000),
-    {[], State#state{timer = erlang:send_after(Timeout, Pid, send_buffer_limit_reached)}};
-info(_StreamID, {alarm, stream_buffer_full, off}, State = #state{timer = TRef}) when is_reference(TRef) ->
-    _ = erlang:cancel_timer(TRef),
-    {[], State#state{timer = undefined}};
-info(_StreamID, {alarm, connection_buffer_full, on}, State = #state{relay = Pid}) when is_pid(Pid) ->
-    Pid ! send_buffer_limit_reached,
-    {[], State};
-info(_StreamID, {alarm, connection_buffer_full, on}, State) ->
-    {[reset_command()], State};
-%% Erlang delivers the relay's messages before its exit signal, so the stream can be reset.
-info(_StreamID, {'EXIT', Pid, _}, State = #state{relay = Pid, timer = TRef}) when is_reference(TRef) ->
-    _ = erlang:cancel_timer(TRef),
-    {[reset_command()], State#state{relay = undefined, timer = undefined}};
-info(StreamID, Info = {'EXIT', Pid, _}, State = #state{relay = Pid}) ->
-    do_info(StreamID, Info, State#state{relay = undefined});
+    do_info(StreamID, {switch_protocol, inject_response_headers(Headers), rabbit_web_stomp_handler, InitialState}, State);
 info(StreamID, Info, State) ->
     do_info(StreamID, Info, State).
 
@@ -59,12 +39,6 @@ terminate(StreamID, Reason, #state{next = Next}) ->
 
 early_error(StreamID, Reason, PartialReq, Resp, Opts) ->
     cowboy_stream:early_error(StreamID, Reason, PartialReq, Resp, Opts).
-
-reset_command() ->
-    {internal_error, buffer_full, 'Send buffer size limit reached.'}.
-
-relay_pid(#{data_delivery := relay, data_delivery_pid := Pid}) -> Pid;
-relay_pid(_) -> undefined.
 
 inject_response_headers(Headers) ->
     case application:get_env(rabbitmq_web_stomp, strict_transport_security) of

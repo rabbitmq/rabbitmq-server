@@ -13,8 +13,7 @@ all() ->
     [
         get_tcp_conf,
         get_tcp_port,
-        get_binding_address,
-        stream_handler_send_buffer_full
+        get_binding_address
     ].
 
 
@@ -55,26 +54,3 @@ get_binding_address(_Config) ->
     "192.168.1.10" = rabbit_web_stomp_listener:get_binding_address([{ip, "192.168.1.10"}]),
     "192.168.1.10" = rabbit_web_stomp_listener:get_binding_address([{ip, {192, 168, 1, 10}}]),
     ok.
-
-stream_handler_send_buffer_full(_Config) ->
-    M = rabbit_web_stomp_stream_handler,
-    ok = application:set_env(rabbitmq_web_stomp, stream_buffer_full_timeout, 100),
-    try
-        {[], S0} = M:init(1, #{}, #{stream_handlers => []}),
-        {[], S1} = M:info(1, {switch_protocol, #{}, undefined,
-                              #{data_delivery => relay, data_delivery_pid => self()}}, S0),
-        {[], S2} = M:info(1, {alarm, stream_buffer_full, on}, S1),
-        {[], S3} = M:info(1, {alarm, stream_buffer_full, off}, S2),
-        receive send_buffer_limit_reached -> ct:fail(timer_not_cancelled)
-        after 300 -> ok
-        end,
-        {[], S4} = M:info(1, {alarm, stream_buffer_full, on}, S3),
-        receive send_buffer_limit_reached -> ok after 1000 -> ct:fail(no_timeout) end,
-        {[{internal_error, buffer_full, _}], _} = M:info(1, {'EXIT', self(), normal}, S4),
-        {[], _} = M:info(1, {alarm, connection_buffer_full, on}, S1),
-        receive send_buffer_limit_reached -> ok after 1000 -> ct:fail(not_stopped) end,
-        {[], S5} = M:info(1, {'EXIT', self(), normal}, S1),
-        {[{internal_error, buffer_full, _}], _} = M:info(1, {alarm, connection_buffer_full, on}, S5)
-    after
-        ok = application:unset_env(rabbitmq_web_stomp, stream_buffer_full_timeout)
-    end.

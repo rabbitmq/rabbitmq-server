@@ -141,8 +141,6 @@ end}.
     [{datatype, bytesize}]}.
 {mapping, "web_mqtt.cowboy_opts.enable_connect_protocol", "rabbitmq_web_mqtt.cowboy_opts.enable_connect_protocol",
     [{datatype, boolean}]}.
-{mapping, "web_mqtt.stream_buffer_full_timeout", "rabbitmq_web_mqtt.stream_buffer_full_timeout",
-    [{datatype, {integer, non_negative}}]}.
 {mapping, "web_mqtt.cowboy_opts.timeout", "rabbitmq_web_mqtt.cowboy_opts.idle_timeout",
     [{datatype, integer}]}.
 

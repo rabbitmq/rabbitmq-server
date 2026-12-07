@@ -263,9 +263,6 @@ websocket_info({conserve_resources, Source, Conserve},
                         sets:del_element(Source, BlockedBy0)
                 end,
     handle_credits(State#state{blocked_by = BlockedBy});
-%% A non-`normal` exit reason makes `cowboy_stream_h` reset the HTTP/2 stream.
-websocket_info(send_buffer_limit_reached, State) ->
-    {[{shutdown_reason, send_buffer_full}, close], State};
 websocket_info({bump_credit, Msg}, State) ->
     credit_flow:handle_bump_msg(Msg),
     handle_credits(State);
