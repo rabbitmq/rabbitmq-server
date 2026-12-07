@@ -1998,7 +1998,7 @@ handle_frame_post_auth(Transport,
                                               MaxUncompressedSubEntryBatchSize} =
                            Connection,
                        State,
-                       {publish, Version, PublisherId, MessageCount, Messages}) ->
+                       {publish, Version, PublisherId, _MessageCount, Messages}) ->
     case Publishers of
         #{PublisherId := Publisher} ->
             #publisher{reference = Reference,
@@ -2007,8 +2007,7 @@ handle_frame_post_auth(Transport,
                        stream = Stream,
                        message_counters = Counters} =
                 Publisher,
-                increase_messages_received(Counters, MessageCount),
-                RejectedPublishingIds =
+                {WrittenCount, RejectedPublishingIds} =
                     rabbit_stream_utils:write_messages(Version, Leader,
                                                        Reference,
                                                        PublisherId,
@@ -2031,10 +2030,11 @@ handle_frame_post_auth(Transport,
                             increase_protocol_counter(?PRECONDITION_FAILED),
                             length(RejectedPublishingIds)
                     end,
-                %% credits are returned to the connection only when osiris
-                %% confirms a write, so only debit the entries that were
-                %% actually written, not the rejected ones
-                sub_credits(Credits, MessageCount - RejectedCount),
+                increase_messages_received(Counters,
+                                           WrittenCount + RejectedCount),
+                %% The frame's message count is client-controlled, so debit
+                %% what osiris will confirm.
+                sub_credits(Credits, WrittenCount),
                 {Connection, State};
         _ ->
             PublishingIds = publishing_ids_from_messages(Version, Messages),
