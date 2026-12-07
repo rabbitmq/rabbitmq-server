@@ -5417,7 +5417,12 @@ consumer_timeout_test(Config) ->
                                                          checked_out = Ch,
                                                          credit = 1}},
                           next_consumer_timeout = Timeout2}
-               when map_size(Ch) == 1),
+               when map_size(Ch) == 1,
+             fun (#rabbit_fifo{returns = Returns}) ->
+                     ?assertMatch([?MSG(_, #{acquired_count := 1,
+                                             delivery_count := 1})],
+                                  lqueue:to_list(Returns))
+             end),
      {Timeout2 + 1, {timeout, evaluate_consumer_timeout}},
      ?ASSERT(#rabbit_fifo{consumers = #{CK1 := #consumer{status = {timeout, up},
                                                          checked_out = Ch,
@@ -5429,7 +5434,6 @@ consumer_timeout_test(Config) ->
      %% for srme reason does not happen we need to re-enable the consumer if
      %% it returns any activity, even if it is for a different message????
      {Timeout2 + 2, rabbit_fifo:make_settle(CK1, [0])},
-     %% TODO: check delivery count is incremented, timeouts should do this
      ?ASSERT(#rabbit_fifo{consumers = #{CK1 := #consumer{status = {timeout, up},
                                                          checked_out = Ch,
                                                          credit = 2}},
@@ -5444,6 +5448,44 @@ consumer_timeout_test(Config) ->
                     map_size(Ch) == 2 andalso
                     is_map_key(2, Ch) andalso
                     is_map_key(3, Ch))
+    ],
+    {_State1, _} = run_log(Config, State0, Entries),
+    ok.
+
+consumer_timeout_delivery_limit_test(Config) ->
+    R = rabbit_misc:r("/", queue, ?FUNCTION_NAME_B),
+    State0 = init(#{name => ?FUNCTION_NAME,
+                    queue_resource => R,
+                    delivery_limit => 1}),
+
+    {CK1, C1} = {0, {?LINE_B, test_util:fake_pid(n1)}},
+    {CK2, C2} = {1, {?LINE_B, test_util:fake_pid(n1)}},
+    EnqIdx = 2,
+    Timeout = EnqIdx + 1000,
+    Timeout2 = Timeout + 1 + 1000,
+
+    Entries =
+    [
+     {CK1, make_checkout(C1, {auto, {simple_prefetch, 1}},
+                         #{timeout => 1000})},
+     {CK2, make_checkout(C2, {auto, {simple_prefetch, 1}},
+                         #{timeout => 1000})},
+     {EnqIdx, rabbit_fifo:make_enqueue(self(), 1, one)},
+     ?ASSERT(#rabbit_fifo{consumers = #{CK1 := #consumer{checked_out = Ch}}}
+               when map_size(Ch) == 1),
+     {Timeout + 1, {timeout, evaluate_consumer_timeout}},
+     ?ASSERT(#rabbit_fifo{consumers = #{CK1 := #consumer{status = {timeout, up}},
+                                        CK2 := #consumer{checked_out = Ch}}}
+               when map_size(Ch) == 1),
+     {Timeout2 + 1, {timeout, evaluate_consumer_timeout}},
+     ?ASSERT(#rabbit_fifo{consumers = #{CK1 := #consumer{status = {timeout, up}},
+                                        CK2 := #consumer{status = {timeout, up},
+                                                         checked_out = Ch}}}
+               when map_size(Ch) == 0,
+             fun (State) ->
+                     ?assertMatch(#{num_messages := 0},
+                                  rabbit_fifo:overview(State))
+             end)
     ],
     {_State1, _} = run_log(Config, State0, Entries),
     ok.
