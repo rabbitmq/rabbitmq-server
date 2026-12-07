@@ -199,16 +199,20 @@ create_super_stream_partition_limits(Config) ->
     ok.
 
 create_super_stream_binding_keys_limit(Config) ->
-    %% A binding-keys list exceeding the partition limit (default 1000) is rejected.
     OverLimit = iolist_to_binary(
                   lists:join(
                     <<",">>,
                     [<<"k", (integer_to_binary(N))/binary>>
-                     || N <- lists:seq(0, 1000)])),
+                     || N <- lists:seq(0, ?TEST_MAX_SUPER_STREAM_PARTITIONS)])),
     http_put(Config, "/stream/super-streams/%2F/too-many-binding-keys",
              #{'binding-keys' => OverLimit}, ?BAD_REQUEST),
+    AtLimit = iolist_to_binary(
+                lists:join(
+                  <<",">>,
+                  [integer_to_binary(N)
+                   || N <- lists:seq(1, ?TEST_MAX_SUPER_STREAM_PARTITIONS)])),
     http_put(Config, "/stream/super-streams/%2F/max-binding-keys",
-             #{'binding-keys' => <<"1,2,3,4,5,6,7,8,9,10">>}, {group, '2xx'}),
+             #{'binding-keys' => AtLimit}, {group, '2xx'}),
     ok.
 
 stream_tracking_requires_vhost_access(Config) ->
