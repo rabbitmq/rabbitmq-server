@@ -202,6 +202,7 @@ all_tests() ->
      declare_invalid_arg_3,
      declare_invalid_consumer_timeout,
      declare_invalid_consumer_disconnected_timeout,
+     declare_invalid_acquired_limit,
      relaxed_argument_equivalence_checks_on_qq_redeclare,
      consume_invalid_arg_1,
      consume_invalid_arg_2,
@@ -248,6 +249,8 @@ all_tests() ->
      subscribe_redelivery_policy,
      delivery_limit_policy_update,
      subscribe_redelivery_limit_with_dead_letter,
+     acquired_limit_nack,
+     acquired_limit_policy,
      purge,
      consumer_metrics,
      invalid_policy,
@@ -665,6 +668,17 @@ declare_invalid_consumer_disconnected_timeout(Config) ->
        {{shutdown, {server_initiated_close, 406, _}}, _},
        declare(Ch, Q, [{<<"x-queue-type">>, longstr, <<"quorum">>},
                        {<<"x-consumer-disconnected-timeout">>, long, -1}])).
+
+declare_invalid_acquired_limit(Config) ->
+    check_quorum_queues_v10_compat(Config),
+    Server = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
+    Ch = rabbit_ct_client_helpers:open_channel(Config, Server),
+    Q = ?config(queue_name, Config),
+
+    ?assertExit(
+       {{shutdown, {server_initiated_close, 406, _}}, _},
+       declare(Ch, Q, [{<<"x-queue-type">>, longstr, <<"quorum">>},
+                       {<<"x-acquired-limit">>, long, -1}])).
 
 
 relaxed_argument_equivalence_checks_on_qq_redeclare(Config) ->
@@ -6003,6 +6017,82 @@ subscribe_redelivery_limit_with_dead_letter(Config) ->
     wait_for_messages(Config, [[QQ, <<"0">>, <<"0">>, <<"0">>]]),
     wait_for_messages(Config, [[DLX, <<"1">>, <<"1">>, <<"0">>]]).
 
+acquired_limit_nack(Config) ->
+    check_quorum_queues_v10_compat(Config),
+    [Server | _] = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+
+    Ch = rabbit_ct_client_helpers:open_channel(Config, Server),
+    QQ = ?config(queue_name, Config),
+    DLX = <<"acquired_limit_nack_dlx">>,
+    ?assertEqual({'queue.declare_ok', QQ, 0, 0},
+                 declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>},
+                                  {<<"x-delivery-limit">>, long, -1},
+                                  {<<"x-acquired-limit">>, long, 1},
+                                  {<<"x-dead-letter-exchange">>, longstr, <<>>},
+                                  {<<"x-dead-letter-routing-key">>, longstr, DLX}
+                                 ])),
+    ?assertEqual({'queue.declare_ok', DLX, 0, 0},
+                 declare(Ch, DLX, [{<<"x-queue-type">>, longstr, <<"quorum">>}])),
+
+    publish(Ch, QQ),
+    wait_for_messages(Config, [[QQ, <<"1">>, <<"1">>, <<"0">>]]),
+    {#'basic.get_ok'{delivery_tag = DTag1,
+                     redelivered = false}, _} = basic_get(Ch, QQ, false, 300),
+    amqp_channel:cast(Ch, #'basic.nack'{delivery_tag = DTag1,
+                                        requeue = true}),
+    {#'basic.get_ok'{delivery_tag = DTag2,
+                     redelivered = true}, _} = basic_get(Ch, QQ, false, 300),
+    amqp_channel:cast(Ch, #'basic.nack'{delivery_tag = DTag2,
+                                        requeue = true}),
+
+    wait_for_messages(Config, [[QQ, <<"0">>, <<"0">>, <<"0">>]]),
+    wait_for_messages(Config, [[DLX, <<"1">>, <<"1">>, <<"0">>]]),
+    {#'basic.get_ok'{}, #amqp_msg{props = #'P_basic'{headers = H}}} =
+        basic_get(Ch, DLX, true, 300),
+    ?assertEqual({<<"x-first-death-reason">>, longstr, <<"delivery_limit">>},
+                 rabbit_basic:header(<<"x-first-death-reason">>, H)).
+
+acquired_limit_policy(Config) ->
+    check_quorum_queues_v10_compat(Config),
+    [Server | _] = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+
+    Ch = rabbit_ct_client_helpers:open_channel(Config, Server),
+    QQ = ?config(queue_name, Config),
+    ?assertEqual({'queue.declare_ok', QQ, 0, 0},
+                 declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>},
+                                  {<<"x-acquired-limit">>, long, 5}])),
+    RaName = ra_name(QQ),
+    ?awaitMatch({ok, #{machine := #{config := #{acquired_limit := 5}}}, _},
+                rpc:call(Server, ra, member_overview, [RaName]),
+                ?DEFAULT_AWAIT),
+
+    PolicyName = <<"acquired-limit-test">>,
+    ok = rabbit_ct_broker_helpers:set_policy(
+           Config, 0, PolicyName, QQ, <<"queues">>,
+           [{<<"acquired-limit">>, 2}]),
+    ?awaitMatch({ok, #{machine := #{config := #{acquired_limit := 2}}}, _},
+                rpc:call(Server, ra, member_overview, [RaName]),
+                ?DEFAULT_AWAIT),
+
+    ok = rabbit_ct_broker_helpers:set_policy(
+           Config, 0, PolicyName, QQ, <<"queues">>,
+           [{<<"acquired-limit">>, 10}]),
+    ?awaitMatch({ok, #{machine := #{config := #{acquired_limit := 5}}}, _},
+                rpc:call(Server, ra, member_overview, [RaName]),
+                ?DEFAULT_AWAIT),
+
+    ok = rabbit_ct_broker_helpers:set_policy(
+           Config, 0, PolicyName, QQ, <<"queues">>,
+           [{<<"acquired-limit">>, 1}]),
+    ?awaitMatch({ok, #{machine := #{config := #{acquired_limit := 1}}}, _},
+                rpc:call(Server, ra, member_overview, [RaName]),
+                ?DEFAULT_AWAIT),
+
+    ok = rabbit_ct_broker_helpers:clear_policy(Config, 0, PolicyName),
+    ?awaitMatch({ok, #{machine := #{config := #{acquired_limit := 5}}}, _},
+                rpc:call(Server, ra, member_overview, [RaName]),
+                ?DEFAULT_AWAIT).
+
 consume_redelivery_count(Config) ->
     [Server | _] = Servers = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
 
@@ -8416,6 +8506,9 @@ check_quorum_queues_v8_compat(Config) ->
 
 check_quorum_queues_v9_compat(Config) ->
     check_quorum_queues_vn_compat(9, Config).
+
+check_quorum_queues_v10_compat(Config) ->
+    check_quorum_queues_vn_compat(10, Config).
 
 min_mac_version(Config) ->
     Nodes = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),

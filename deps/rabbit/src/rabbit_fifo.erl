@@ -263,6 +263,7 @@ update_config(Conf, State) ->
                             DL
                     end,
 
+    AcquiredLimit = maps:get(acquired_limit, Conf, undefined),
     Expires = maps:get(expires, Conf, undefined),
     MsgTTL = maps:get(msg_ttl, Conf, undefined),
     ConsumerStrategy = case maps:get(single_active_consumer_on, Conf, false) of
@@ -289,6 +290,7 @@ update_config(Conf, State) ->
                                max_bytes = MaxBytes,
                                consumer_strategy = ConsumerStrategy,
                                delivery_limit = DeliveryLimit,
+                               acquired_limit = AcquiredLimit,
                                expires = Expires,
                                msg_ttl = MsgTTL,
                                consumer_disconnected_timeout = DisconnectedTimeout,
@@ -1245,24 +1247,21 @@ return_orphan(#{system_time := Ts}, Msg0, DeliveryFailed, Anns,
                        dlx = DlxState0,
                        reclaimable_bytes = ReclaimableBytes0,
                        last_command_time = LastTs,
-                       cfg = #cfg{delivery_limit = DeliveryLimit,
-                                  delayed_retry = DelayedRetry,
-                                  dead_letter_handler = DLH}} = State0,
+                       cfg = #cfg{delayed_retry = DelayedRetry,
+                                  dead_letter_handler = DLH} = Cfg} = State0,
                Effects0}) ->
     MonotonicTs = max(LastTs, Ts),
     Msg = incr_msg_headers(Msg0, DeliveryFailed, Anns),
     Header = get_msg_header(Msg),
-    case get_header(delivery_count, Header) of
-        DeliveryCount
-          when is_integer(DeliveryCount) andalso
-               DeliveryCount > DeliveryLimit ->
+    case is_limit_exceeded(Header, Cfg) of
+        true ->
             {DlxState, RetainedBytes, DlxEffects} =
                 discard_or_dead_letter([Msg], delivery_limit, DLH, DlxState0),
             State = State0#?STATE{dlx = DlxState,
                                   reclaimable_bytes =
                                       ReclaimableBytes0 - RetainedBytes},
             {drop_checked_out(Msg, State), [DlxEffects | Effects0]};
-        _ ->
+        false ->
             State = case should_delay(DeliveryFailed, DelayedRetry,
                                       MonotonicTs, Header, Anns) of
                         {true, ReadyAt, DeferralToken} ->
@@ -1661,8 +1660,10 @@ credit_reply_resend_effect(#?STATE{waiting_consumers = Waiting,
       end, [], maps:merge(Consumers, maps:from_list(Waiting))).
 
 convert_v9_to_v10(#{} = _Meta, StateV9) ->
-    %% Version 10 added the txns field.
-    erlang:append_element(StateV9, #txns{}).
+    %% Version 10 added the txns field, and `acquired_limit' in place of an
+    %% unused `cfg' field.
+    #?STATE{cfg = Cfg} = State = erlang:append_element(StateV9, #txns{}),
+    State#?STATE{cfg = Cfg#cfg{acquired_limit = undefined}}.
 
 purge_node(Meta, Node, State, Effects) ->
     lists:foldl(fun(Pid, {S0, E0}) ->
@@ -1907,6 +1908,7 @@ overview(#?STATE{consumers = Cons,
              expires => Cfg#cfg.expires,
              msg_ttl => Cfg#cfg.msg_ttl,
              delivery_limit => Cfg#cfg.delivery_limit,
+             acquired_limit => Cfg#cfg.acquired_limit,
              consumer_disconnected_timeout => Cfg#cfg.consumer_disconnected_timeout,
              delayed_retry => Cfg#cfg.delayed_retry},
     SacOverview = case active_consumer(Cons) of
@@ -2157,7 +2159,8 @@ handle_aux(_RaftState, cast, {#return{msg_ids = MsgIds,
                                       consumer_key = Key} = Ret, Corr, Pid},
            Aux0, RaAux0) ->
     case ra_aux:machine_state(RaAux0) of
-        #?STATE{cfg = #cfg{delivery_limit = undefined},
+        #?STATE{cfg = #cfg{delivery_limit = undefined,
+                           acquired_limit = undefined},
                 consumers = Consumers} ->
             case find_consumer(Key, Consumers) of
                 {ConsumerKey, #consumer{checked_out = Checked}} ->
@@ -2184,7 +2187,8 @@ handle_aux(_RaftState, cast, {#return{msg_ids = MsgIds,
                     {no_reply, Aux0, RaAux0}
             end;
         _ ->
-            %% for returns with a delivery limit set we can just return as before
+            %% for returns with a delivery or acquired limit set we can just
+            %% return as before
             {no_reply, Aux0, RaAux0, [{append, Ret, {notify, Corr, Pid}}]}
     end;
 
@@ -3218,9 +3222,8 @@ return_one(#{system_time := Ts} = Meta, MsgId,
                    dlx = DlxState0,
                    reclaimable_bytes = ReclaimableBytes0,
                    last_command_time = LastTs,
-                   cfg = #cfg{delivery_limit = DeliveryLimit,
-                              delayed_retry = DelayedRetry,
-                              dead_letter_handler = DLH}} = State0,
+                   cfg = #cfg{delayed_retry = DelayedRetry,
+                              dead_letter_handler = DLH} = Cfg} = State0,
            Effects0, ConsumerKey) ->
     %% Use monotonic timestamp to prevent message reordering due to
     %% non-monotonic Ra timestamps.
@@ -3229,10 +3232,8 @@ return_one(#{system_time := Ts} = Meta, MsgId,
     Msg = incr_msg_headers(Msg0, DeliveryFailed, Anns),
     Header = get_msg_header(Msg),
 
-    case get_header(delivery_count, Header) of
-        DeliveryCount
-          when is_integer(DeliveryCount) andalso
-               DeliveryCount > DeliveryLimit ->
+    case is_limit_exceeded(Header, Cfg) of
+        true ->
             {DlxState, RetainedBytes, DlxEffects} =
                 discard_or_dead_letter([Msg], delivery_limit, DLH, DlxState0),
             %% subtract retained bytes as complete/6 will add them on irrespective
@@ -3244,7 +3245,7 @@ return_one(#{system_time := Ts} = Meta, MsgId,
             {State, Effects} = complete(Meta, ConsumerKey, [MsgId],
                                         Con0, State1, Effects0),
             {State, Effects ++ DlxEffects};
-        _ ->
+        false ->
             Checked = maps:remove(MsgId, Checked0),
             Con = Con0#consumer{checked_out = Checked,
                                 credit = increase_credit(Con0, 1)},
@@ -3261,6 +3262,14 @@ return_one(#{system_time := Ts} = Meta, MsgId,
             State = update_or_remove_con(Meta, ConsumerKey, Con, State1),
             {add_bytes_return(Header, State), Effects0}
     end.
+
+is_limit_exceeded(Header, #cfg{delivery_limit = DeliveryLimit,
+                               acquired_limit = AcquiredLimit}) ->
+    is_count_over(get_header(delivery_count, Header), DeliveryLimit) orelse
+    is_count_over(get_header(acquired_count, Header), AcquiredLimit).
+
+is_count_over(Count, Limit) ->
+    is_integer(Count) andalso is_integer(Limit) andalso Count > Limit.
 
 get_delivery_time(Ts, Msg) ->
     case mc:is(Msg) of
