@@ -24,7 +24,6 @@
 
 -define(TCP_PROTOCOL, 'http/web-stomp').
 -define(TLS_PROTOCOL, 'https/web-stomp').
--define(MAX_STREAM_BUFFER_SIZE, 8_000_000).
 
 %%
 %% API
@@ -34,9 +33,7 @@
 init() ->
     logger:set_process_metadata(#{domain => ?RMQLOG_DOMAIN_CONN}),
     WsFrame = get_env(ws_frame, text),
-    CowboyOpts0 = maps:merge(#{max_stream_buffer_size => ?MAX_STREAM_BUFFER_SIZE,
-                               max_connection_buffer_size => persistent_term:get(max_message_size) + 8 * 1024 * 1024},
-                             maps:from_list(get_env(cowboy_opts, []))),
+    CowboyOpts0 = maps:from_list(get_env(cowboy_opts, [])),
     CowboyOpts = CowboyOpts0#{proxy_header => get_env(proxy_protocol, false),
                               stream_handlers => [rabbit_web_stomp_stream_handler, cowboy_stream_h]},
     CowboyWsOpts = maps:from_list(get_env(cowboy_ws_opts, [])),
