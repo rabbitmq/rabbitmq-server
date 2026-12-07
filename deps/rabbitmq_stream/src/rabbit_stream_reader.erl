@@ -2037,6 +2037,8 @@ handle_frame_post_auth(Transport,
                     end,
                 increase_messages_received(Counters,
                                            WrittenCount + RejectedCount),
+                %% The frame's message count is client-controlled, so debit
+                %% what osiris will confirm.
                 sub_credits(Credits, WrittenCount),
                 {Connection, State};
         _ ->

@@ -51,7 +51,7 @@ groups() ->
        sub_entry_batch_validation,
        sub_entry_batch_validation_fail_fast_partial_write,
        credit_accounting_after_sub_entry_batch_rejection,
-       credit_restored_after_publish_confirm,
+       credit_accounting_ignores_publish_message_count,
        publish_v2_no_filter_value_to_unknown_publisher,
        test_super_stream_creation_deletion,
        test_gc_consumers,
@@ -691,7 +691,7 @@ credit_accounting_after_sub_entry_batch_rejection(Config) ->
     closed = wait_for_socket_close(Transport, S, 10),
     ok.
 
-credit_restored_after_publish_confirm(Config) ->
+credit_accounting_ignores_publish_message_count(Config) ->
     Stream = atom_to_binary(?FUNCTION_NAME, utf8),
     Transport = gen_tcp,
     Port = get_stream_port(Config),
@@ -705,10 +705,17 @@ credit_restored_after_publish_confirm(Config) ->
     C4 = test_declare_publisher(Transport, S, PublisherId, Stream, C3),
     Credits = connection_credits(Config, S),
 
-    ok = Transport:send(S, frame({publish, PublisherId, 1, [<<1:64, 0:1, 5:31, "hello">>]})),
-    {Cmd, C5} = receive_commands(Transport, S, C4),
-    ?assertMatch({publish_confirm, PublisherId, [1]}, Cmd),
-    ?assertEqual(Credits, connection_credits(Config, S)),
+    C5 = lists:foldl(
+           fun({PublishingId, MessageCount}, C) ->
+                   Entry = <<PublishingId:64, 0:1, 5:31, "hello">>,
+                   ok = Transport:send(S, frame({publish, PublisherId,
+                                                 MessageCount, [Entry]})),
+                   {Cmd, CNext} = receive_commands(Transport, S, C),
+                   ?assertEqual({publish_confirm, PublisherId, [PublishingId]},
+                                Cmd),
+                   ?assertEqual(Credits, connection_credits(Config, S)),
+                   CNext
+           end, C4, [{1, 0}, {2, 10}]),
 
     C6 = test_delete_stream(Transport, S, Stream, C5),
     _C7 = test_close(Transport, S, C6),
