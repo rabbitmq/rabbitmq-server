@@ -2,7 +2,7 @@
 
 set SASL_BOOT_FILE=start_sasl
 set CLEAN_BOOT_FILE=start_clean
-set BOOT_MODULE=rabbit
+set BOOT_MODULE=rabbit_boot
 
 if "!RABBITMQ_BASE!"=="" (
     set RABBITMQ_BASE=!APPDATA!\RabbitMQ
