@@ -659,7 +659,8 @@ capabilities() ->
                                <<"max-age">>, <<"stream-max-segment-size-bytes">>,
                                <<"initial-cluster-size">>,
                                %% Quorum policies
-                               <<"delivery-limit">>, <<"dead-letter-strategy">>,
+                               <<"delivery-limit">>, <<"acquired-limit">>,
+                               <<"dead-letter-strategy">>,
                                <<"max-in-memory-length">>, <<"max-in-memory-bytes">>, <<"target-group-size">>,
                                %% JMS policies
                                <<"selector-fields">>,

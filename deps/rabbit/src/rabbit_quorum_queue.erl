@@ -729,6 +729,7 @@ gather_policy_config(Q, IsQueueDeclaration) ->
     Overflow = overflow(OverflowBin, drop_head, QName),
     MaxBytes = args_policy_lookup(<<"max-length-bytes">>, fun min/2, Q),
     DeliveryLimit = get_delivery_limit(Q, IsQueueDeclaration),
+    AcquiredLimit = get_acquired_limit(Q),
     Expires = args_policy_lookup(<<"expires">>, fun min/2, Q),
     MsgTTL = args_policy_lookup(<<"message-ttl">>, fun min/2, Q),
     DeadLetterHandler = dead_letter_handler(Q, Overflow),
@@ -738,6 +739,7 @@ gather_policy_config(Q, IsQueueDeclaration) ->
       max_length => MaxLength,
       max_bytes => MaxBytes,
       delivery_limit => DeliveryLimit,
+      acquired_limit => AcquiredLimit,
       overflow_strategy => Overflow,
       expires => Expires,
       msg_ttl => MsgTTL,
@@ -928,6 +930,7 @@ capabilities() ->
                           <<"x-quorum-initial-group-size">>,
                           <<"x-member-placement-tag">>,
                           <<"x-delivery-limit">>,
+                          <<"x-acquired-limit">>,
                           <<"x-message-ttl">>,
                           <<"x-queue-leader-locator">>,
                           <<"x-consumer-disconnected-timeout">>,
@@ -1071,6 +1074,13 @@ handle_tick(QName,
                            {single_active_consumer_pid, SacPid},
                            {leader, node()},
                            {delivery_limit, case maps:get(delivery_limit, Cfg,
+                                                          undefined) of
+                                                undefined ->
+                                                    unlimited;
+                                                Limit ->
+                                                    Limit
+                                            end},
+                           {acquired_limit, case maps:get(acquired_limit, Cfg,
                                                           undefined) of
                                                 undefined ->
                                                     unlimited;
@@ -2997,6 +3007,9 @@ get_delivery_limit({handle_policy_value, Limit}, _Q, _ShouldLog) when is_integer
 get_delivery_limit({handle_policy_value, _Other}, _Q, _ShouldLog) ->
     ?DEFAULT_DELIVERY_LIMIT.
 
+get_acquired_limit(Q) ->
+    args_policy_lookup(<<"acquired-limit">>, fun min/2, Q).
+
 i(name,        Q) when ?is_amqqueue(Q) -> amqqueue:get_name(Q);
 i(durable,     Q) when ?is_amqqueue(Q) -> amqqueue:is_durable(Q);
 i(auto_delete, Q) when ?is_amqqueue(Q) -> amqqueue:is_auto_delete(Q);
@@ -3132,6 +3145,13 @@ i(message_bytes_dlx, Q) when ?is_amqqueue(Q) ->
     end;
 i(delivery_limit, Q) when ?is_amqqueue(Q) ->
     get_delivery_limit(Q);
+i(acquired_limit, Q) when ?is_amqqueue(Q) ->
+    case get_acquired_limit(Q) of
+        undefined ->
+            unlimited;
+        Limit ->
+            Limit
+    end;
 i(_K, _Q) -> ''.
 
 open_files(Name) ->
@@ -3246,7 +3266,8 @@ format_policy_fields(Q, Ctx) ->
             [{policy, i(policy, Q)},
              {operator_policy, i(operator_policy, Q)},
              {effective_policy_definition, i(effective_policy_definition, Q)},
-             {delivery_limit, i(delivery_limit, Q)}];
+             {delivery_limit, i(delivery_limit, Q)},
+             {acquired_limit, i(acquired_limit, Q)}];
         false ->
             []
     end.

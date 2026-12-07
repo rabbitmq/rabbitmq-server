@@ -1196,6 +1196,43 @@ return_checked_out_limit_test(Config) ->
     ?assertEqual(1, rabbit_fifo:query_messages_total(State)),
     ok.
 
+return_checked_out_acquired_limit_test(Config) ->
+    Cid = {<<"cid">>, self()},
+    Init = init(#{name => test,
+                  queue_resource => rabbit_misc:r("/", queue,
+                                                  atom_to_binary(test, utf8)),
+                  delivery_limit => -1,
+                  acquired_limit => 1}),
+    {State0, _} = enq(Config, 1, 1, first, Init),
+    {State1, #{key := CKey,
+               next_msg_id := MsgId}, _} =
+        checkout(Config, ?LINE, Cid, 1, State0),
+    {State2, ok, Effects2} =
+        apply(meta(Config, 3), rabbit_fifo:make_return(CKey, [MsgId]), State1),
+    ?ASSERT_EFF({log_ext, [1], _Fun, _Local}, Effects2),
+    [{_, {_, #{acquired_count := 1}}}] =
+        rabbit_fifo:get_checked_out(CKey, MsgId + 1, MsgId + 1, State2),
+    {State, ok, _} =
+        apply(meta(Config, 4), rabbit_fifo:make_return(CKey, [MsgId + 1]), State2),
+    ?assertEqual(0, rabbit_fifo:query_messages_total(State)),
+    ok.
+
+acquired_limit_config_test(Config) ->
+    Conf = #{name => ?FUNCTION_NAME,
+             queue_resource => rabbit_misc:r("/", queue, ?FUNCTION_NAME_B)},
+    S0 = init(Conf),
+    ?assertMatch(#{config := #{acquired_limit := undefined}},
+                 rabbit_fifo:overview(S0)),
+    {S1, ok, _} = apply(meta(Config, 1),
+                        rabbit_fifo:make_update_config(Conf#{acquired_limit => 3}),
+                        S0),
+    ?assertMatch(#{config := #{acquired_limit := 3}},
+                 rabbit_fifo:overview(S1)),
+    {S2, ok, _} = apply(meta(Config, 2), rabbit_fifo:make_update_config(Conf), S1),
+    ?assertMatch(#{config := #{acquired_limit := undefined}},
+                 rabbit_fifo:overview(S2)),
+    ok.
+
 down_checked_out_limit_test(Config) ->
     Cid = {<<"cid">>, self()},
     Init = init(#{name => test,
@@ -4539,6 +4576,22 @@ aux_test(_) ->
     meck:unload(),
     ok.
 
+aux_return_test(_) ->
+    _ = ra_machine_ets:start_link(),
+    Aux = init_aux(?FUNCTION_NAME),
+    Conf = #{name => ?FUNCTION_NAME,
+             queue_resource => rabbit_misc:r("/", queue, ?FUNCTION_NAME_B),
+             delivery_limit => -1},
+    Ret = rabbit_fifo:make_return(?LINE, [0]),
+    Cmd = {Ret, 1, self()},
+    %% Without a limit the return becomes a requeue, which needs the consumer.
+    RaAux0 = #{machine_state => init(Conf)},
+    ?assertMatch({no_reply, _, _}, handle_aux(leader, cast, Cmd, Aux, RaAux0)),
+    RaAux1 = #{machine_state => init(Conf#{acquired_limit => 1})},
+    ?assertMatch({no_reply, _, _, [{append, Ret, {notify, 1, _}}]},
+                 handle_aux(leader, cast, Cmd, Aux, RaAux1)),
+    ok.
+
 aux_decorators_test(_) ->
     _ = ra_machine_ets:start_link(),
     Aux0 = init_aux(?FUNCTION_NAME),
@@ -6333,7 +6386,8 @@ convert_v9_to_v10_test(Config) ->
     {S1, _, _} = rabbit_fifo_v9:apply(meta(ConfigV9, 1, 0, {notify, 1, self()}),
                                       rabbit_fifo_v9:make_enqueue(self(), 1, m1), S0),
     {S2, ok, _} = rabbit_fifo:apply(meta(ConfigV10, 2), {machine_version, 9, 10}, S1),
-    ?assertMatch(#rabbit_fifo{txns = #txns{}}, S2),
+    ?assertMatch(#rabbit_fifo{cfg = #cfg{acquired_limit = undefined},
+                              txns = #txns{}}, S2),
     ?assertMatch(#{num_messages := 1,
                    num_pending_txns := 0}, rabbit_fifo:overview(S2)),
     {S3, ok, _} = txn_enq(ConfigV10, 3, 2, m2, <<"txn">>, S2),

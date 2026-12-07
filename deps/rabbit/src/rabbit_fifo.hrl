@@ -234,7 +234,8 @@
 -record(cfg,
         {name :: atom(),
          resource :: rabbit_types:r('queue'),
-         unused_1 = ?NIL,
+         %% the maximum number of returns, of any kind, permitted
+         acquired_limit :: option(non_neg_integer()),
          dead_letter_handler :: dead_letter_handler(),
          become_leader_handler :: option(applied_mfa()),
          overflow_strategy = drop_head :: drop_head | reject_publish,
@@ -396,6 +397,7 @@
                     overflow_strategy => drop_head | reject_publish,
                     single_active_consumer_on => boolean(),
                     delivery_limit => non_neg_integer() | -1,
+                    acquired_limit => non_neg_integer(),
                     expires => non_neg_integer(),
                     msg_ttl => non_neg_integer(),
                     created => non_neg_integer(),

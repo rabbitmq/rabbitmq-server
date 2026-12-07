@@ -49,6 +49,12 @@
         <td><%= fmt_string(queue.delivery_limit) %></td>
       </tr>
       <% } %>
+      <% if (queue.hasOwnProperty('acquired_limit')) { %>
+      <tr>
+        <th>Acquired limit <span class="help" id="queue-acquired-limit"></th>
+        <td><%= fmt_string(queue.acquired_limit) %></td>
+      </tr>
+      <% } %>
     </tbody>
     </table>
 

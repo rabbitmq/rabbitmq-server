@@ -773,24 +773,26 @@ snapshots(_Config) ->
     run_proper(
       fun () ->
               ?FORALL({Length, Bytes, SingleActiveConsumer,
-                       DeliveryLimit, Overflow, DeadLetterHandler},
-                      frequency([{10, {0, 0, false, 0, drop_head, undefined}},
+                       DeliveryLimit, AcquiredLimit, Overflow, DeadLetterHandler},
+                      frequency([{10, {0, 0, false, 0, undefined, drop_head, undefined}},
                                  {5, {oneof([range(1, 10), undefined]),
                                       oneof([range(1, 1000), undefined]),
                                       boolean(),
                                       oneof([range(1, 3), undefined]),
+                                      oneof([range(0, 3), undefined]),
                                       oneof([drop_head, reject_publish]),
                                       oneof([undefined,
                                              {at_most_once, {?MODULE, banana, []}}])
                                      }}]),
                       begin
-                          Config = config(?FUNCTION_NAME,
-                                          Length,
-                                          Bytes,
-                                          SingleActiveConsumer,
-                                          DeliveryLimit,
-                                          Overflow,
-                                          DeadLetterHandler),
+                          Config0 = config(?FUNCTION_NAME,
+                                           Length,
+                                           Bytes,
+                                           SingleActiveConsumer,
+                                           DeliveryLimit,
+                                           Overflow,
+                                           DeadLetterHandler),
+                          Config = Config0#{acquired_limit => AcquiredLimit},
                           ?FORALL(O, ?LET(Ops, log_gen(256), expand(Ops, Config)),
                                   collect({log_size, length(O)},
                                           snapshots_prop(Config, O)))
@@ -828,21 +830,24 @@ snapshots_dlx(_Config) ->
     Size = 256,
     run_proper(
       fun () ->
-              ?FORALL({Length, Bytes, SingleActiveConsumer, DeliveryLimit},
-                      frequency([{10, {0, 0, false, 0}},
+              ?FORALL({Length, Bytes, SingleActiveConsumer, DeliveryLimit,
+                       AcquiredLimit},
+                      frequency([{10, {0, 0, false, 0, undefined}},
                                  {5, {oneof([range(1, 10), undefined]),
                                       oneof([range(1, 1000), undefined]),
                                       boolean(),
-                                      oneof([range(1, 1000), undefined])
+                                      oneof([range(1, 1000), undefined]),
+                                      oneof([range(0, 3), undefined])
                                      }}]),
                       begin
-                          Config = config(?FUNCTION_NAME,
-                                          Length,
-                                          Bytes,
-                                          SingleActiveConsumer,
-                                          DeliveryLimit,
-                                          reject_publish,
-                                          at_least_once),
+                          Config0 = config(?FUNCTION_NAME,
+                                           Length,
+                                           Bytes,
+                                           SingleActiveConsumer,
+                                           DeliveryLimit,
+                                           reject_publish,
+                                           at_least_once),
+                          Config = Config0#{acquired_limit => AcquiredLimit},
                           ?FORALL(O, ?LET(Ops, log_gen_dlx(Size), expand(Ops, Config)),
                                   collect({log_size, length(O)},
                                           snapshots_prop(Config, O)))
@@ -907,19 +912,21 @@ messages_total(_Config) ->
     Size = 256,
     run_proper(
       fun () ->
-              ?FORALL({Length, Bytes, DeliveryLimit, SingleActive},
-                      frequency([{5, {undefined, undefined, undefined, false}},
+              ?FORALL({Length, Bytes, DeliveryLimit, AcquiredLimit, SingleActive},
+                      frequency([{5, {undefined, undefined, undefined, undefined, false}},
                                  {5, {oneof([range(1, 10), undefined]),
                                       oneof([range(1, 1000), undefined]),
                                       oneof([range(1, 3), undefined]),
+                                      oneof([range(0, 3), undefined]),
                                       oneof([true, false])
                                      }}]),
                       begin
-                          Config  = config(?FUNCTION_NAME,
+                          Config0 = config(?FUNCTION_NAME,
                                            Length,
                                            Bytes,
                                            SingleActive,
                                            DeliveryLimit),
+                          Config = Config0#{acquired_limit => AcquiredLimit},
                       ?FORALL(O, ?LET(Ops, log_gen(Size), expand(Ops, Config)),
                               collect({log_size, length(O)},
                                       messages_total_prop(Config, O)))
