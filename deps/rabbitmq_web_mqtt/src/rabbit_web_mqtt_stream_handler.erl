@@ -13,14 +13,11 @@
 -export([info/3]).
 -export([terminate/3]).
 -export([early_error/5]).
--export([sync/2]).
 
--define(SYNC_BYTES, 1_000_000).
 
 -record(state, {next,
                 relay :: pid() | undefined,
-                timer :: reference() | undefined,
-                sync_pending = false :: boolean()}).
+                timer :: reference() | undefined}).
 
 init(StreamID, Req, Opts) ->
     {Commands, Next} = cowboy_stream:init(StreamID, Req, Opts),
@@ -32,22 +29,13 @@ data(StreamID, IsFin, Data, State = #state{next = Next0}) ->
 
 info(StreamID, {switch_protocol, Headers, _, InitialState}, State) ->
     do_info(StreamID, {switch_protocol, inject_response_headers(Headers), rabbit_web_mqtt_handler, InitialState},
-            init_relay(StreamID, relay_pid(InitialState), State));
+            State#state{relay = relay_pid(InitialState)});
 info(_StreamID, {alarm, stream_buffer_full, on}, State = #state{relay = Pid, timer = undefined}) when is_pid(Pid) ->
     Timeout = application:get_env(rabbitmq_web_mqtt, stream_buffer_full_timeout, 30_000),
     {[], State#state{timer = erlang:send_after(Timeout, Pid, send_buffer_limit_reached)}};
-info(_StreamID, {alarm, stream_buffer_full, off}, State = #state{relay = Pid, timer = TRef, sync_pending = Pending}) when is_reference(TRef) ->
+info(_StreamID, {alarm, stream_buffer_full, off}, State = #state{timer = TRef}) when is_reference(TRef) ->
     _ = erlang:cancel_timer(TRef),
-    _ = case Pending of
-            true -> Pid ! stream_buffer_synced;
-            false -> ok
-        end,
-    {[], State#state{timer = undefined, sync_pending = false}};
-info(_StreamID, stream_buffer_sync, State = #state{relay = Pid, timer = undefined}) when is_pid(Pid) ->
-    Pid ! stream_buffer_synced,
-    {[], State};
-info(_StreamID, stream_buffer_sync, State) ->
-    {[], State#state{sync_pending = true}};
+    {[], State#state{timer = undefined}};
 info(_StreamID, {alarm, connection_buffer_full, on}, State = #state{relay = Pid}) when is_pid(Pid) ->
     Pid ! send_buffer_limit_reached,
     {[], State};
@@ -71,30 +59,6 @@ terminate(StreamID, Reason, #state{next = Next}) ->
 
 early_error(StreamID, Reason, PartialReq, Resp, Opts) ->
     cowboy_stream:early_error(StreamID, Reason, PartialReq, Resp, Opts).
-
-%% Called by the relay before it sends `Data`. Relayed data bypasses the stream
-%% handlers, so the relay periodically waits for the connection process to
-%% catch up, and while the stream buffer is full.
-sync(_Data, undefined) ->
-    {ok, undefined};
-sync(Data, {Stream = {ConnPid, _}, Bytes0}) ->
-    case Bytes0 + iolist_size(Data) of
-        Bytes when Bytes < ?SYNC_BYTES ->
-            {ok, {Stream, Bytes}};
-        _ ->
-            ConnPid ! {Stream, stream_buffer_sync},
-            receive
-                stream_buffer_synced -> {ok, {Stream, iolist_size(Data)}};
-                send_buffer_limit_reached -> send_buffer_limit_reached;
-                Exit = {'EXIT', ConnPid, _} -> Exit
-            end
-    end.
-
-init_relay(_StreamID, undefined, State) ->
-    State;
-init_relay(StreamID, Pid, State) ->
-    Pid ! {stream_buffer_sync, {{self(), StreamID}, 0}},
-    State#state{relay = Pid}.
 
 reset_command() ->
     {internal_error, buffer_full, 'Send buffer size limit reached.'}.

@@ -33,7 +33,6 @@ groups() ->
             wss_http2,
             wss_http2_send_buffer_soft_limit,
             wss_http2_send_buffer_hard_limit,
-            wss_http2_backlog,
             wss_http2_closed_before_login,
             ping_rate_limit,
             frames_before_login
@@ -440,25 +439,6 @@ wss_http2_send_buffer_limit(Config, Limit, Grace) ->
         ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env, [rabbitmq_web_stomp, stream_buffer_full_timeout, Timeout]),
         [ok = rabbit_ct_broker_helpers:rpc(Config, 0, ranch, set_protocol_options, [Ref, O]) || {Ref, O} <- Opts]
     end.
-
-wss_http2_backlog(Config) ->
-    Connect = {text, stomp:marshal("CONNECT", [{"login","guest"}, {"passcode", "guest"}])},
-    Send = stomp:marshal("SEND", [{"destination", "/queue/backlog"}], binary:copy(<<"x">>, 50_000)),
-    {ConnPid1, StreamRef1} = open_wss_http2(Config),
-    gun:ws_send(ConnPid1, StreamRef1,
-                [Connect | lists:duplicate(799, {text, Send})] ++
-                [{text, stomp:marshal("SEND", [{"destination", "/queue/backlog"}, {"receipt", "r"}], <<>>)}]),
-    {ws, {text, <<"CONNECTED", _/binary>>}} = gun:await(ConnPid1, StreamRef1),
-    {ws, {text, <<"RECEIPT", _/binary>>}} = gun:await(ConnPid1, StreamRef1, 30_000),
-    ok = gun:close(ConnPid1),
-
-    {ConnPid2, StreamRef2} = open_wss_http2(Config),
-    gun:ws_send(ConnPid2, StreamRef2,
-                [Connect,
-                 {text, stomp:marshal("SUBSCRIBE", [{"destination", "/queue/backlog"}, {"id", "1"}, {"ack", "auto"}])}]),
-    {ws, {text, <<"CONNECTED", _/binary>>}} = gun:await(ConnPid2, StreamRef2),
-    [{ws, {text, <<"MESSAGE", _/binary>>}} = gun:await(ConnPid2, StreamRef2, 10_000) || _ <- lists:seq(1, 800)],
-    ok = gun:close(ConnPid2).
 
 wss_http2_closed_before_login(Config) ->
     {ConnPid, StreamRef} = open_wss_http2(Config, #{initial_stream_window_size => 0}),

@@ -41,7 +41,6 @@
           connection_state = running :: running | blocked,
           blocked_by = sets:new([{version, 2}]) :: sets:set(rabbit_alarm:resource_alarm_source()),
           pings = {undefined, 0} :: {integer() | undefined, non_neg_integer()},
-          stream_buffer :: {{pid(), cowboy_stream:streamid()}, non_neg_integer()} | undefined,
           stats_timer :: option(rabbit_event:state()),
           keepalive = rabbit_mqtt_keepalive:init() :: rabbit_mqtt_keepalive:state(),
           conn_name :: option(binary())
@@ -216,13 +215,8 @@ websocket_info(send_buffer_limit_reached, State) ->
 websocket_info({bump_credit, Msg}, State) ->
     credit_flow:handle_bump_msg(Msg),
     handle_credits(State);
-websocket_info({stream_buffer_sync, StreamBuffer}, State) ->
-    {[], State#state{stream_buffer = StreamBuffer}, hibernate};
-websocket_info({reply, Data}, State = #state{stream_buffer = StreamBuffer0}) ->
-    case rabbit_web_mqtt_stream_handler:sync(Data, StreamBuffer0) of
-        {ok, StreamBuffer} -> {[{binary, Data}], State#state{stream_buffer = StreamBuffer}, hibernate};
-        Msg -> websocket_info(Msg, State)
-    end;
+websocket_info({reply, Data}, State) ->
+    {[{binary, Data}], State, hibernate};
 websocket_info({stop, CloseCode, Error, SendWill}, State) ->
     stop({SendWill, State}, CloseCode, Error);
 websocket_info({'EXIT', _, _}, State) ->

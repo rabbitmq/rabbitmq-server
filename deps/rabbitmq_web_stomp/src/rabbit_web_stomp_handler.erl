@@ -42,7 +42,6 @@
     blocked_by = sets:new([{version, 2}]) :: sets:set(rabbit_alarm:resource_alarm_source()),
     replies_before_login = 0 :: non_neg_integer(),
     pings = {undefined, 0} :: {integer() | undefined, non_neg_integer()},
-    stream_buffer :: {{pid(), cowboy_stream:streamid()}, non_neg_integer()} | undefined,
     socket,
     peername,
     auth_hd,
@@ -249,15 +248,9 @@ websocket_handle({ping, _}, State) ->
 websocket_handle(_Frame, State) ->
     {ok, State}.
 
-websocket_info({stream_buffer_sync, StreamBuffer}, State) ->
-    {ok, State#state{stream_buffer = StreamBuffer}};
-websocket_info({send, Msg}, State=#state{frame_type=FrameType, stream_buffer=StreamBuffer0}) ->
+websocket_info({send, Msg}, State=#state{frame_type=FrameType}) ->
     case reply_before_login(State) of
-        {ok, State1} ->
-            case rabbit_web_stomp_stream_handler:sync(Msg, StreamBuffer0) of
-                {ok, StreamBuffer} -> {reply, {FrameType, Msg}, State1#state{stream_buffer = StreamBuffer}};
-                Limit -> websocket_info(Limit, State1)
-            end;
+        {ok, State1} -> {reply, {FrameType, Msg}, State1};
         Stop -> Stop
     end;
 

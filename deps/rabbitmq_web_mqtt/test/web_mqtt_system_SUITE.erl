@@ -30,7 +30,6 @@ groups() ->
        ,wss_http2
        ,wss_http2_send_buffer_soft_limit
        ,wss_http2_send_buffer_hard_limit
-       ,wss_http2_backlog
        ,wss_http2_closed_before_login
        ,stream_handler_send_buffer_full
        ,ping_rate_limit
@@ -273,55 +272,20 @@ wss_http2_send_buffer_limit(Config, Limit, Grace) ->
         [ok = rabbit_ct_broker_helpers:rpc(Config, 0, ranch, set_protocol_options, [Ref, O]) || {Ref, O} <- Opts]
     end.
 
-wss_http2_backlog(Config) ->
-    ClientId = <<"backlog">>,
-    MqttOpts = [{host, "localhost"},
-                {port, rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_mqtt)},
-                {proto_ver, v4}],
-    {ok, Sub} = emqtt:start_link([{clientid, ClientId}, {clean_start, false} | MqttOpts]),
-    {ok, _} = emqtt:connect(Sub),
-    {ok, _, [0]} = emqtt:subscribe(Sub, <<"t">>, qos0),
-    ok = emqtt:disconnect(Sub),
-    {ok, Pub} = emqtt:start_link(MqttOpts),
-    {ok, _} = emqtt:connect(Pub),
-    Payload = binary:copy(<<"x">>, 50_000),
-    try
-        [{ok, _} = emqtt:publish(Pub, <<"t">>, Payload, qos1) || _ <- lists:seq(1, 800)],
-        ok = emqtt:disconnect(Pub),
-        {ConnPid, StreamRef} = open_wss_http2(Config),
-        gun:ws_send(ConnPid, StreamRef, {binary, <<16#10, 19, 0, 4, "MQTT", 4, 0, 0, 60, 0, 7, ClientId/binary>>}),
-        {ws, {binary, <<16#20, 2, 1, 0>>}} = gun:await(ConnPid, StreamRef),
-        [{ws, {binary, <<16#30, _/binary>>}} = gun:await(ConnPid, StreamRef, 10_000) || _ <- lists:seq(1, 800)],
-        ok = gun:close(ConnPid)
-    after
-        {ok, Clean} = emqtt:start_link([{clientid, ClientId}, {clean_start, true} | MqttOpts]),
-        {ok, _} = emqtt:connect(Clean),
-        ok = emqtt:disconnect(Clean)
-    end.
-
 stream_handler_send_buffer_full(_Config) ->
     M = rabbit_web_mqtt_stream_handler,
-    ok = application:set_env(rabbitmq_web_mqtt, stream_buffer_full_timeout, 500),
+    ok = application:set_env(rabbitmq_web_mqtt, stream_buffer_full_timeout, 100),
     try
         {[], S0} = M:init(1, #{}, #{stream_handlers => []}),
         {[], S1} = M:info(1, {switch_protocol, #{}, undefined,
                               #{data_delivery => relay, data_delivery_pid => self()}}, S0),
-        Stream = {self(), 1},
-        receive {stream_buffer_sync, {Stream, 0}} -> ok after 1000 -> ct:fail(no_sync_state) end,
-        {ok, {Stream, 10}} = M:sync(<<0:80>>, {Stream, 0}),
-        {[], _} = M:info(1, stream_buffer_sync, S1),
-        receive stream_buffer_synced -> ok after 1000 -> ct:fail(not_synced) end,
         {[], S2} = M:info(1, {alarm, stream_buffer_full, on}, S1),
-        {[], S2a} = M:info(1, stream_buffer_sync, S2),
-        receive stream_buffer_synced -> ct:fail(synced_while_full) after 100 -> ok end,
-        {[], S3} = M:info(1, {alarm, stream_buffer_full, off}, S2a),
-        receive stream_buffer_synced -> ok after 1000 -> ct:fail(not_resumed) end,
+        {[], S3} = M:info(1, {alarm, stream_buffer_full, off}, S2),
         receive send_buffer_limit_reached -> ct:fail(timer_not_cancelled)
-        after 700 -> ok
+        after 300 -> ok
         end,
         {[], S4} = M:info(1, {alarm, stream_buffer_full, on}, S3),
-        send_buffer_limit_reached = M:sync(<<0:8_000_000>>, {Stream, 0}),
-        receive {Stream, stream_buffer_sync} -> ok after 1000 -> ct:fail(no_sync) end,
+        receive send_buffer_limit_reached -> ok after 1000 -> ct:fail(no_timeout) end,
         {[{internal_error, buffer_full, _}], _} = M:info(1, {'EXIT', self(), normal}, S4),
         {[], _} = M:info(1, {alarm, connection_buffer_full, on}, S1),
         receive send_buffer_limit_reached -> ok after 1000 -> ct:fail(not_stopped) end,
