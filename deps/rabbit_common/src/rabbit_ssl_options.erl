@@ -13,7 +13,6 @@
 
 -export([
     fix/1,
-    fix_for_server/1,
     fix_client/1,
     wrap_password_opt/1,
     check_file/1,
@@ -81,10 +80,6 @@ fix(Config) ->
       fix_ssl_protocol_versions(
         fix_log_level(
           hibernate_after(Config)))).
-
--spec fix_for_server(rabbit_types:infos()) -> rabbit_types:infos().
-fix_for_server(Config) ->
-    disable_client_renegotiation(fix(Config)).
 
 -spec fix_client(rabbit_types:infos()) -> rabbit_types:infos().
 fix_client(Config) ->
@@ -171,16 +166,6 @@ fix_ssl_protocol_versions(Config) ->
                              Vs        -> Vs
                          end,
             rabbit_misc:pset(versions, Configured -- ?BAD_SSL_PROTOCOL_VERSIONS, Config)
-    end.
-
-%% `ssl` rejects `client_renegotiation` when only TLS 1.3 is enabled.
-disable_client_renegotiation(Config) ->
-    Versions = rabbit_misc:pget(versions, Config,
-                                rabbit_misc:pget(available, ssl:versions(), [])),
-    case proplists:is_defined(client_renegotiation, Config)
-         orelse not lists:any(fun(V) -> V =/= 'tlsv1.3' end, Versions) of
-        true  -> Config;
-        false -> [{client_renegotiation, false} | Config]
     end.
 
 hibernate_after(Config) ->
