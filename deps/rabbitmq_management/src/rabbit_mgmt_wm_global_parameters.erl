@@ -30,7 +30,8 @@ to_json(ReqData, Context = #context{user = #user{tags = Tags}}) ->
                  true  -> basic();
                  false -> [P || P <- basic(),
                                 not rabbit_mgmt_wm_global_parameter:requires_administrator_for_reads(
-                                      proplists:get_value(name, P))]
+                                      rabbit_data_coercion:to_binary(
+                                        proplists:get_value(name, P)))]
              end,
     rabbit_mgmt_util:reply_list(Params, ReqData, Context).
 
