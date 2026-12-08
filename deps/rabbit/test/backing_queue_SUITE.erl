@@ -64,6 +64,7 @@ groups() ->
         v2_delete_segment_file_partially_acked_with_holes,
         v2_keep_write_segment_file_completely_acked,
         v2_variable_queue_empty_write_segment_files,
+        v2_variable_queue_crash_with_empty_write_segment,
         v2_reset_state_no_slash_accumulation
     ],
     [
@@ -3011,7 +3012,8 @@ v2_delete_segment_file_completely_acked1(_Config) ->
               SegmentSize = length(SeqIdsMsgIds),
               %% Segment 0 is not deleted while it is the write segment.
               {Qi1, _} = queue_index_publish([SegmentSize], true, Qi1a),
-              {0, _, Qi2} = IndexMod:bounds(Qi1, undefined),
+              {0, HiSeqId, Qi2} = IndexMod:bounds(Qi1, undefined),
+              HiSeqId = 2 * SegmentSize,
               %% Confirm that the file exists on disk.
               Path = IndexMod:segment_file(0, Qi2),
               true = filelib:is_file(Path),
@@ -3041,7 +3043,8 @@ v2_delete_segment_file_partially_acked1(_Config) ->
               SeqIdsLen = length(SeqIdsMsgIds),
               %% Segment 0 is not deleted while it is the write segment.
               {Qi1, _} = queue_index_publish([SegmentSize], true, Qi1a),
-              {0, _, Qi2} = IndexMod:bounds(Qi1, undefined),
+              {0, HiSeqId, Qi2} = IndexMod:bounds(Qi1, undefined),
+              HiSeqId = 2 * SegmentSize,
               %% Confirm that the file exists on disk.
               Path = IndexMod:segment_file(0, Qi2),
               true = filelib:is_file(Path),
@@ -3073,7 +3076,8 @@ v2_delete_segment_file_partially_acked_with_holes1(_Config) ->
               SeqIdsLen = length(SeqIdsMsgIdsA) + length(SeqIdsMsgIdsB),
               %% Segment 0 is not deleted while it is the write segment.
               {Qi2, _} = queue_index_publish([SegmentSize], true, Qi2a),
-              {0, _, Qi3} = IndexMod:bounds(Qi2, undefined),
+              {0, HiSeqId, Qi3} = IndexMod:bounds(Qi2, undefined),
+              HiSeqId = 2 * SegmentSize,
               %% Confirm that the file exists on disk.
               Path = IndexMod:segment_file(0, Qi3),
               true = filelib:is_file(Path),
@@ -3121,11 +3125,9 @@ v2_keep_write_segment_file_completely_acked1(_Config) ->
               {[], Qi7} = IndexMod:ack([SegmentSize], Qi6),
               Path1 = IndexMod:segment_file(1, Qi7),
               true = filelib:is_file(Path1),
-              NextSegmentSeqId = 2 * SegmentSize,
-              {[1], NextSegmentSeqId, Qi8} =
-                  IndexMod:delete_empty_write_segment(SegmentSize + 1, Qi7),
+              {[1], Qi8} = IndexMod:delete_empty_write_segment(Qi7),
               false = filelib:is_file(Path1),
-              {[], 10, Qi9} = IndexMod:delete_empty_write_segment(10, Qi8),
+              {[], Qi9} = IndexMod:delete_empty_write_segment(Qi8),
               Qi9
       end),
 
@@ -3138,15 +3140,9 @@ v2_variable_queue_empty_write_segment_files(Config) ->
 v2_variable_queue_empty_write_segment_files1(_Config) ->
     with_fresh_variable_queue(fun v2_variable_queue_empty_write_segment_files2/2).
 
-v2_variable_queue_empty_write_segment_files2(VQ0, QName = #resource{virtual_host = VHost}) ->
+v2_variable_queue_empty_write_segment_files2(VQ0, QName) ->
     SegmentSize = segment_entry_count(),
-    Dir = rabbit_classic_queue_index_v2:queue_dir(
-            rabbit_vhost:msg_store_dir_path(VHost), QName),
-    Exist = fun(Segment) ->
-                    N = integer_to_list(Segment),
-                    {filelib:is_file(filename:join(Dir, N ++ ".qi")),
-                     filelib:is_file(filename:join(Dir, N ++ ".qs"))}
-            end,
+    Exist = fun(Segment) -> segment_files_exist(QName, Segment) end,
     PublishSyncAck =
         fun(Count, VQA) ->
                 VQB = rabbit_variable_queue:timeout(
@@ -3184,11 +3180,55 @@ v2_variable_queue_empty_write_segment_files2(VQ0, QName = #resource{virtual_host
     Terms = variable_queue_read_terms(QName),
     {2, Segments} = proplists:get_value(v2_index_state, Terms),
     0 = map_size(Segments),
-    NextSeqId = 4 * SegmentSize,
+    NextSeqId = 3 * SegmentSize + 2,
     NextSeqId = proplists:get_value(next_seq_id, Terms),
     VQ10 = variable_queue_init(test_amqqueue(QName, true), Terms),
     true = rabbit_variable_queue:is_empty(VQ10),
     VQ10.
+
+v2_variable_queue_crash_with_empty_write_segment(Config) ->
+    passed = rabbit_ct_broker_helpers:rpc(Config, 0,
+      ?MODULE, v2_variable_queue_crash_with_empty_write_segment1, [Config]).
+
+v2_variable_queue_crash_with_empty_write_segment1(_Config) ->
+    QName = test_queue(),
+    ok = unin_empty_test_queue(QName),
+    Q = test_amqqueue(QName, true),
+    Parent = self(),
+    {Pid, MRef} = spawn_monitor(
+      fun() ->
+              VQ0 = variable_queue_init(Q, false),
+              %% The message is synced so that only its ack can be lost.
+              VQ1 = rabbit_variable_queue:timeout(
+                      variable_queue_publish(true, 1, VQ0)),
+              {VQ2, AckTags} = variable_queue_fetch(1, true, false, 1, VQ1),
+              {[_], _} = rabbit_variable_queue:ack(AckTags, VQ2),
+              Parent ! {self(), acked},
+              receive stop -> ok end
+      end),
+    try
+        receive
+            {Pid, acked} -> ok;
+            {'DOWN', MRef, process, Pid, Reason} -> exit(Reason)
+        end,
+        {true, true} = segment_files_exist(QName, 0)
+    after
+        exit(Pid, kill),
+        receive {'DOWN', MRef, process, Pid, _} -> ok end
+    end,
+
+    VQ = variable_queue_init(Q, true),
+    true = rabbit_variable_queue:is_empty(VQ),
+    {false, false} = segment_files_exist(QName, 0),
+    _ = rabbit_variable_queue:delete_and_terminate(shutdown, VQ),
+    passed.
+
+segment_files_exist(QName = #resource{virtual_host = VHost}, Segment) ->
+    Dir = rabbit_classic_queue_index_v2:queue_dir(
+            rabbit_vhost:msg_store_dir_path(VHost), QName),
+    N = integer_to_list(Segment),
+    {filelib:is_file(filename:join(Dir, N ++ ".qi")),
+     filelib:is_file(filename:join(Dir, N ++ ".qs"))}.
 
 v2_reset_state_no_slash_accumulation(Config) ->
     passed = rabbit_ct_broker_helpers:rpc(Config, 0,
