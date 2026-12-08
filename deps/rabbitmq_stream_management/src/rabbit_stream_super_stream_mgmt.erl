@@ -170,7 +170,7 @@ validate_partitions_or_binding_keys(undefined, BindingKeysBin, ReqData, Context)
   when is_binary(BindingKeysBin) ->
     %% Fast-fail approximation shield, protect against OOM
     %% (doesn't account for <<",,,">> or <<"   ,   ,   ">>)
-    ApproxKeys = length(binary:matches(BindingKeysBin, <<",">>)) + 1,
+    ApproxKeys = count_commas(BindingKeysBin, 0) + 1,
     case rabbit_stream_utils:validate_super_stream_max_partitions(ApproxKeys) of
         true ->
             %% Bounded exact validation.
@@ -194,6 +194,13 @@ validate_partitions_or_binding_keys(undefined, _, _, _) ->
     ok;
 validate_partitions_or_binding_keys(_, _, ReqData, Context) ->
     rabbit_mgmt_util:bad_request("Specify partitions or binding keys, not both", ReqData, Context).
+
+count_commas(<<$,, Rest/binary>>, N) ->
+    count_commas(Rest, N + 1);
+count_commas(<<_, Rest/binary>>, N) ->
+    count_commas(Rest, N);
+count_commas(<<>>, N) ->
+    N.
 
 validate_partitions(PartitionsBin, ReqData, Context) ->
     try
