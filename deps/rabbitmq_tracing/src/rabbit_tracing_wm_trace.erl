@@ -33,10 +33,11 @@ allowed_methods(ReqData, Context) ->
     {[<<"HEAD">>, <<"GET">>, <<"PUT">>, <<"DELETE">>], ReqData, Context}.
 
 resource_exists(ReqData, Context) ->
-    {case trace(ReqData, Context) of
-         not_found -> false;
-         _         -> true
-     end, ReqData, Context}.
+    case trace(ReqData, Context) of
+        not_found           -> {false, ReqData, Context};
+        {stop, _, _} = Stop -> Stop;
+        _                   -> {true, ReqData, Context}
+    end.
 
 to_json(ReqData, Context) ->
     rabbit_mgmt_util:reply(trace(ReqData, Context), ReqData, Context).
