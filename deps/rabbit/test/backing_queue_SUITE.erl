@@ -63,6 +63,7 @@ groups() ->
         v2_delete_segment_file_partially_acked,
         v2_delete_segment_file_partially_acked_with_holes,
         v2_keep_write_segment_file_completely_acked,
+        v2_keep_recovered_write_segment_file,
         v2_variable_queue_empty_write_segment_files,
         v2_variable_queue_crash_with_empty_write_segment,
         v2_reset_state_no_slash_accumulation
@@ -3129,6 +3130,28 @@ v2_keep_write_segment_file_completely_acked1(_Config) ->
               false = filelib:is_file(Path1),
               {[], Qi9} = IndexMod:delete_empty_write_segment(Qi8),
               Qi9
+      end),
+
+    passed.
+
+v2_keep_recovered_write_segment_file(Config) ->
+    passed = rabbit_ct_broker_helpers:rpc(Config, 0,
+      ?MODULE, v2_keep_recovered_write_segment_file1, [Config]).
+
+v2_keep_recovered_write_segment_file1(_Config) ->
+    IndexMod = rabbit_classic_queue_index_v2,
+
+    with_empty_test_queue(
+      fun (Qi0, QName) ->
+              {Qi1, _} = queue_index_publish(lists:seq(0, 9), true, Qi0),
+              {10, 100, Qi2} = restart_test_queue(Qi1, QName),
+              Path = IndexMod:segment_file(0, Qi2),
+              {Qi3, _} = queue_index_publish([10], true, Qi2),
+              {[], Qi4} = IndexMod:ack(lists:seq(0, 10), Qi3),
+              true = filelib:is_file(Path),
+              {[0], Qi5} = IndexMod:delete_empty_write_segment(Qi4),
+              false = filelib:is_file(Path),
+              Qi5
       end),
 
     passed.

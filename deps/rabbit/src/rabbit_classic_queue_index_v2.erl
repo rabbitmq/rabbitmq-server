@@ -140,7 +140,7 @@
     %% operations may never hit the disk to begin with.
     segments = #{} :: #{non_neg_integer() => pos_integer()},
 
-    %% The segment last created by `publish/7`. When it is fully acked, it is
+    %% The segment `publish/7` last wrote to. When it is fully acked, it is
     %% removed from `segments` but its file is kept, because deleting and
     %% recreating the same file in a loop leads to `eacces` on Windows.
     write_segment = undefined :: undefined | non_neg_integer(),
@@ -463,7 +463,8 @@ publish(MsgId, SeqId, Location, Props, IsPersistent, ShouldConfirm,
         undefined ->
             new_segment_file(ThisSegment, SegmentEntryCount, State1);
         ThisSegmentCount ->
-            {[], State1#qi{ segments = Segments#{ ThisSegment => ThisSegmentCount + 1 }}}
+            {[], State1#qi{ segments = Segments#{ ThisSegment => ThisSegmentCount + 1 },
+                            write_segment = ThisSegment }}
     end,
     %% When publisher confirms have been requested for this
     %% message we mark the message as unconfirmed.
