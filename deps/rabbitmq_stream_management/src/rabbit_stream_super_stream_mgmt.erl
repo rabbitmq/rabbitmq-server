@@ -88,7 +88,10 @@ maybe_create_super_stream(ReqData0, Context, VHost, Name) ->
                   ok ->
                       Arguments = rabbit_mgmt_format:copy_binaries(
                                     maps:get(arguments, BodyMap, #{})),
-                      case get_node(BodyMap) of
+                      case rabbit_mgmt_util:get_node(BodyMap) of
+                          {error, invalid_node} ->
+                              rabbit_mgmt_util:bad_request(
+                                <<"Invalid node name">>, ReqData, Context);
                           {error, not_member} ->
                               N = maps:get(<<"node">>, BodyMap, <<>>),
                               Msg = list_to_binary(
@@ -128,12 +131,6 @@ maybe_create_super_stream(ReqData0, Context, VHost, Name) ->
 
 
 %%-------------------------------------------------------------------
-get_node(Props) ->
-    case maps:get(<<"node">>, Props, undefined) of
-        undefined -> {ok, node()};
-        N         -> rabbit_nodes:resolve_member(binary_to_list(N))
-    end.
-
 check_and_create_super_stream(NodeName, VHost, SuperStream, Streams,
                               Arguments, RoutingKeys, ReqData,
                               #context{user = User} = Context) ->
