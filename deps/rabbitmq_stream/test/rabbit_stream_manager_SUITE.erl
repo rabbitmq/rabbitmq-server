@@ -38,7 +38,9 @@ groups() ->
        reset_offset,
        create_stream_with_initial_offset,
        create_stream_with_negative_initial_offset,
-       create_stream_with_too_large_initial_offset]}].
+       create_stream_with_too_large_initial_offset,
+       create_stream_with_invalid_max_age,
+       create_super_stream_with_max_age]}].
 
 %% -------------------------------------------------------------------
 %% Testsuite setup/teardown.
@@ -369,6 +371,28 @@ create_stream_with_too_large_initial_offset(Config) ->
                  create_stream(Config, S,
                                #{<<"stream-initial-offset">> => TooLarge})).
 
+create_stream_with_invalid_max_age(Config) ->
+    S = atom_to_binary(?FUNCTION_NAME, utf8),
+    Padded = <<(binary:copy(<<"0">>, 255))/binary, "1D">>,
+    [?assertEqual({error, validation_failed},
+                  create_stream(Config, S, #{<<"max-age">> => MaxAge}))
+     || MaxAge <- [[1, 2, 3], Padded, <<"7days">>]].
+
+create_super_stream_with_max_age(Config) ->
+    Ss = atom_to_binary(?FUNCTION_NAME, utf8),
+    Partitions = [<<Ss/binary, "-0">>, <<Ss/binary, "-1">>],
+    ?assertEqual(ok,
+                 create_super_stream(Config, Ss, Partitions, [<<"0">>, <<"1">>],
+                                     #{<<"max-age">> => <<"1D">>})),
+    [begin
+         {ok, Q} = rpc(Config, rabbit_amqqueue, lookup,
+                       [rabbit_misc:r(<<"/">>, queue, P)]),
+         ?assertEqual({longstr, <<"1D">>},
+                      rabbit_misc:table_lookup(amqqueue:get_arguments(Q),
+                                               <<"x-max-age">>))
+     end || P <- Partitions],
+    ?assertEqual(ok, delete_super_stream(Config, Ss)).
+
 resolve_offset_spec(Config, Pid, OffsetSpec) ->
     rpc(Config, osiris, resolve_offset_spec, [Pid, OffsetSpec, #{}]).
 
@@ -382,8 +406,11 @@ reset_offset(Config, S, Ref) ->
     rpc(Config, rabbit_stream_manager, reset_offset, [<<"/">>, S, Ref]).
 
 create_super_stream(Config, Name, Partitions, RKs) ->
+    create_super_stream(Config, Name, Partitions, RKs, #{}).
+
+create_super_stream(Config, Name, Partitions, RKs, Arguments) ->
     rpc(Config, rabbit_stream_manager, create_super_stream,
-        [<<"/">>, Name, Partitions, #{}, RKs, <<"guest">>]).
+        [<<"/">>, Name, Partitions, Arguments, RKs, <<"guest">>]).
 
 delete_super_stream(Config, Name) ->
     rpc(Config, rabbit_stream_manager, delete_super_stream,
