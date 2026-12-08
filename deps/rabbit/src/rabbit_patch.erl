@@ -28,7 +28,7 @@
 -spec upgrade(App, Dir) -> {ok, Unpurged} | restart_emulator | {error, Reason}
     when App :: atom(),
          Dir :: file:filename(),
-         Unpurged :: [module()],
+         Unpurged :: [{module(), soft_purge | brutal_purge}],
          Reason :: term().
 
 upgrade(App, Dir0) when is_atom(App) ->
