@@ -399,7 +399,9 @@ to_amqp_array(L) ->
 type_val(M) when is_map(M)     -> {table,   to_amqp_table(M)};
 type_val(L) when is_list(L)    -> {array,   to_amqp_array(L)};
 type_val(X) when is_binary(X)  -> {longstr, X};
-type_val(X) when is_integer(X) -> {long,    X};
+type_val(X) when is_integer(X), X >= -16#8000000000000000, X =< 16#7FFFFFFFFFFFFFFF ->
+    {long, X};
+type_val(X) when is_integer(X) -> throw({error, integer_out_of_range});
 type_val(X) when is_number(X)  -> {double,  X};
 type_val(true)                 -> {bool, true};
 type_val(false)                -> {bool, false};

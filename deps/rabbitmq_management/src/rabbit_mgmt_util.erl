@@ -21,7 +21,7 @@
 -export([bad_request/3, bad_request/4, service_unavailable/3, bad_request_exception/4,
          internal_server_error/3, internal_server_error/4, precondition_failed/3,
          id/2, parse_bool/1, parse_int/1, redirect_to_home/3, timeout/2]).
--export([with_decode/4, with_ids/4, not_found/3, not_authorised/3]).
+-export([decode_json/1, with_decode/4, with_ids/4, not_found/3, not_authorised/3]).
 -export([with_channel/4, with_channel/5]).
 -export([props_to_method/2, props_to_method/4]).
 -export([all_or_one_vhost/2, reply/3, responder_map/1,
@@ -962,16 +962,31 @@ decode(Keys, Body) ->
     end.
 
 -define(DECODE_MAX_HEAP_SIZE_WORDS, 8_000_000).
+-define(DECODE_MAX_INTEGER_BYTES, 32).
 
 decode_with_heap_limit(Body) ->
     Previous = erlang:process_flag(max_heap_size,
                                    #{size => ?DECODE_MAX_HEAP_SIZE_WORDS,
                                      kill => true}),
     try
-        rabbit_json:decode(Body)
+        decode_json(Body)
     after
         erlang:process_flag(max_heap_size, Previous)
     end.
+
+-spec decode_json(binary()) -> json:decode_value().
+decode_json(Body) ->
+    {Val, ok, Rest} = json:decode(Body, ok, #{integer => fun decode_integer/1}),
+    ok = skip_whitespace(Rest),
+    Val.
+
+decode_integer(Bin) when byte_size(Bin) =< ?DECODE_MAX_INTEGER_BYTES ->
+    binary_to_integer(Bin).
+
+skip_whitespace(<<C, Rest/binary>>) when C =:= $\s; C =:= $\t; C =:= $\r; C =:= $\n ->
+    skip_whitespace(Rest);
+skip_whitespace(<<>>) ->
+    ok.
 
 -type parsed_json() :: map() | atom() | binary().
 -spec decode(binary()) -> {ok, parsed_json()} | {error, term()}.
