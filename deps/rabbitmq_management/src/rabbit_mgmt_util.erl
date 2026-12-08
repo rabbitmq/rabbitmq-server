@@ -17,7 +17,7 @@
          is_authorized_vhost_visible/2,
          is_authorized_vhost_visible_for_monitoring/2,
          is_authorized_global_parameters/2]).
--export([user/1]).
+-export([user/1, close_reason/1, get_node/1]).
 -export([bad_request/3, bad_request/4, service_unavailable/3, bad_request_exception/4,
          internal_server_error/3, internal_server_error/4, precondition_failed/3,
          id/2, parse_bool/1, parse_int/1, redirect_to_home/3, timeout/2]).
@@ -1022,7 +1022,25 @@ get_or_missing(K, L) ->
 get_node(Props) ->
     case maps:get(<<"node">>, Props, undefined) of
         undefined -> {ok, node()};
-        N         -> rabbit_nodes:resolve_member(binary_to_list(N))
+        N         -> resolve_node(N)
+    end.
+
+-spec resolve_node(term()) -> {ok, node()} | {error, not_member | invalid_node}.
+resolve_node(N) when not is_binary(N); byte_size(N) > 1020 ->
+    {error, invalid_node};
+resolve_node(N) ->
+    case unicode:characters_to_list(N) of
+        L when is_list(L), length(L) =< 255 ->
+            rabbit_nodes:resolve_member(binary_to_list(N));
+        _ ->
+            {error, invalid_node}
+    end.
+
+-spec close_reason(cowboy_req:req()) -> string().
+close_reason(ReqData) ->
+    case cowboy_req:header(<<"x-reason">>, ReqData) of
+        undefined -> "Closed via management plugin";
+        V         -> binary_to_list(binary:part(V, 0, min(255, byte_size(V))))
     end.
 
 direct_request(MethodName, Transformers, Extra, ErrorMsg, ReqData,
@@ -1031,6 +1049,8 @@ direct_request(MethodName, Transformers, Extra, ErrorMsg, ReqData,
       fun(VHost, Props, ReqData1) ->
               Method = props_to_method(MethodName, Props, Transformers, Extra),
               case get_node(Props) of
+              {error, invalid_node} ->
+                  bad_request(<<"Invalid node name">>, ReqData1, Context);
               {error, not_member} ->
                   N = maps:get(<<"node">>, Props, <<>>),
                   Msg = io_lib:format("Node ~ts is not a cluster member", [N]),
