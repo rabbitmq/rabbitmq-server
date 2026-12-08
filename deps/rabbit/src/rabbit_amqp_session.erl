@@ -111,6 +111,7 @@
 %% Management stats requests resolve one session at a time, so keep this short.
 -define(CONNECTION_PID_TIMEOUT, 1_000).
 -define(CAP_VOLATILE_QUEUE, <<"rabbitmq:volatile-queue">>).
+-define(CAP_RESUMABLE_LINK, <<"rabbitmq:resumable-link">>).
 
 %% The following capabilities are defined in amqp-bindmap-jms-v1.0-wd10 [5.2]
 %% and sent by Qpid JMS client.
@@ -285,7 +286,11 @@
           timeout_log_level :: warning | debug,
           %% Whether this link got established to unsubscribe a JMS durable subscription.
           %% see amqp-bindmap-jms-v1.0-wd10 8.8
-          is_jms_subscription_lookup = false :: boolean()
+          is_jms_subscription_lookup = false :: boolean(),
+          %% For a resumable link: the consumer key that delivery tags carry,
+          %% and the deliveries that are sent again with `resume = true'.
+          resume = none :: none | #{key := non_neg_integer(),
+                                    resuming := #{rabbit_amqqueue:msg_id() => true}}
          }).
 
 -record(outgoing_unsettled, {
@@ -1474,7 +1479,8 @@ handle_frame(Detach0 = #'v1_0.detach'{handle = ?UINT(HandleInt),
         {#outgoing_link{queue_name = QName,
                         queue_type = QType,
                         is_jms_subscription_lookup = IsJmsSubscriptionLookup,
-                        dynamic = Dynamic}, OutgoingLinks1} ->
+                        dynamic = Dynamic,
+                        resume = LinkResume}, OutgoingLinks1} ->
             Ctag = handle_to_ctag(HandleInt),
             {Unsettled1, Pending1} = remove_outgoing_link(Ctag, Unsettled0, Pending0),
             case Dynamic of
@@ -1507,8 +1513,14 @@ handle_frame(Detach0 = #'v1_0.detach'{handle = ?UINT(HandleInt),
                 false ->
                     case rabbit_amqqueue:lookup(QName) of
                         {ok, Q} ->
+                            Reason = case LinkResume of
+                                         #{} when Closed =/= true ->
+                                             detach;
+                                         _ ->
+                                             remove
+                                     end,
                             Spec = #{consumer_tag => Ctag,
-                                     reason => remove,
+                                     reason => Reason,
                                      user => Username},
                             case rabbit_queue_type:cancel(Q, Spec, QStates0) of
                                 {ok, QStates1} ->
@@ -1811,7 +1823,8 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                              snd_settle_mode = SndSettleMode,
                              rcv_settle_mode = RcvSettleMode,
                              max_message_size = MaybeMaxMessageSize,
-                             properties = Properties},
+                             unsettled = ClientUnsettled,
+                             properties = Properties} = Attach,
               State0 = #state{queue_states = QStates0,
                               outgoing_links = OutgoingLinks0,
                               permission_cache = PermCache0,
@@ -1884,7 +1897,7 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                                      filter => ConsumerFilter,
                                      ok_msg => undefined,
                                      acting_user => Username},
-                           Spec = case DesiredDistMode of
+                           Spec1 = case DesiredDistMode of
                                       undefined ->
                                           Spec0;
                                       _ ->
@@ -1892,8 +1905,19 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                                                    amqp10_util:dist_mode_to_atom(DesiredDistMode),
                                                    Spec0)
                                   end,
-                           case rabbit_queue_type:consume(Q, Spec, QStates0) of
-                               {ok, QStates} ->
+                           Spec = case asks_for_resumable_link(Attach) andalso
+                                       not SndSettled andalso
+                                       not IsJmsTopic andalso
+                                       QType =:= rabbit_quorum_queue of
+                                      true ->
+                                          resume_spec(Cfg#cfg.container_id,
+                                                      LinkNameBin, Source0,
+                                                      ClientUnsettled, Spec1);
+                                      false ->
+                                          Spec1
+                                  end,
+                           case consume(Q, Spec, QStates0) of
+                               {ok, QStates, ResumeInfo} ->
                                    EffectiveDistMode = effective_dist_mode(DesiredDistMode, QType),
                                    A = #'v1_0.attach'{
                                           name = LinkName,
@@ -1903,13 +1927,18 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                                           snd_settle_mode = EffectiveSndSettleMode,
                                           rcv_settle_mode = RcvSettleMode,
                                           %% "the sending endpoint sets the filter actually in place" [3.5.3]
-                                          source = Source#'v1_0.source'{
-                                                            filter = EffectiveFilter,
-                                                            distribution_mode = EffectiveDistMode,
-                                                            capabilities = source_capabilities(QType, SourceCaps)},
+                                          source = resume_source(
+                                                     ResumeInfo,
+                                                     Source#'v1_0.source'{
+                                                       filter = EffectiveFilter,
+                                                       distribution_mode = EffectiveDistMode,
+                                                       capabilities = source_capabilities(QType, SourceCaps)}),
                                           %% Echo back that we will respect the client's requested max-message-size.
                                           max_message_size = MaybeMaxMessageSize,
-                                          offered_capabilities = link_capabilities(QType)},
+                                          unsettled = resume_unsettled(ResumeInfo),
+                                          offered_capabilities = resume_capabilities(
+                                                                   ResumeInfo,
+                                                                   link_capabilities(QType))},
                                    L = #outgoing_link{
                                           name = LinkNameBin,
                                           source_address = SourceAddress,
@@ -1930,7 +1959,8 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                                                               drain = false},
                                           at_least_one_credit_req_in_flight = false,
                                           stashed_credit_req = none,
-                                          timeout_log_level = warning},
+                                          timeout_log_level = warning,
+                                          resume = resume_link_state(ResumeInfo)},
                                    OutgoingLinks = OutgoingLinks0#{HandleInt => L},
                                    State1 = State0#state{queue_states = QStates,
                                                          outgoing_links = OutgoingLinks,
@@ -2626,6 +2656,16 @@ handle_queue_actions(Actions, State) ->
               S#state{stashed_down = [QName | L]};
           ({queue_deleted, QName}, #state{stashed_eol = L} = S) ->
               S#state{stashed_eol = [QName | L]};
+          ({consumer_taken_over, _QName, CTag}, S) ->
+              %% "the first attach MUST then be closed with a link error of
+              %% stolen" [2.6.1]
+              detach_resumable_link(CTag, true, ?V_1_0_LINK_ERROR_STOLEN,
+                                    <<"the link was resumed by another connection">>,
+                                    S);
+          ({consumer_detached, _QName, CTag}, S) ->
+              detach_resumable_link(CTag, false, ?V_1_0_LINK_ERROR_DETACH_FORCED,
+                                    <<"the queue lost contact with this session">>,
+                                    S);
           ({txn_discharged, QName, TxnId}, S) ->
               txn_participant_discharged(QName, TxnId, S);
           ({txn_prepared, QName, TxnId}, S) ->
@@ -2664,13 +2704,27 @@ handle_deliver(ConsumerTag, AckRequired,
     case OutgoingLinks of
         #{Handle := #outgoing_link{queue_type = QType,
                                    send_settled = SendSettled,
-                                   max_message_size = MaxMessageSize}} ->
-            Dtag = delivery_tag(MsgId, SendSettled),
+                                   max_message_size = MaxMessageSize,
+                                   resume = Resume} = Link} ->
+            {Dtag, Resumed, State1} =
+                case Resume of
+                    none ->
+                        {delivery_tag(MsgId, SendSettled), false, State};
+                    #{key := Key, resuming := Resuming} ->
+                        {resume_delivery_tag(Key, MsgId),
+                         is_map_key(MsgId, Resuming),
+                         State#state{outgoing_links =
+                                     OutgoingLinks#{Handle :=
+                                                    Link#outgoing_link{
+                                                      resume = Resume#{resuming :=
+                                                                       maps:remove(MsgId, Resuming)}}}}}
+                end,
             Transfer = #'v1_0.transfer'{handle = ?UINT(Handle),
                                         delivery_id = ?UINT(DeliveryId),
                                         delivery_tag = {binary, Dtag},
                                         message_format = ?UINT(?MESSAGE_FORMAT),
                                         settled = SendSettled,
+                                        resume = Resumed,
                                         more = false},
             Mc1 = rabbit_msg_interceptor:intercept_outgoing(Mc0, MsgIcptCtx),
             Mc2 = mc:convert(mc_amqp, Mc1),
@@ -2687,8 +2741,8 @@ handle_deliver(ConsumerTag, AckRequired,
                                            queue_ack_required = AckRequired,
                                            delivery_id = DeliveryId,
                                            outgoing_unsettled = Del},
-            State#state{outgoing_pending = queue:in(PendingDel, Pending),
-                        outgoing_delivery_id = add(DeliveryId, 1)};
+            State1#state{outgoing_pending = queue:in(PendingDel, Pending),
+                         outgoing_delivery_id = add(DeliveryId, 1)};
         _ ->
             ?LOG_WARNING(
                "No link handle ~b exists for delivery with consumer tag ~p from queue ~tp",
@@ -5226,6 +5280,121 @@ effective_dist_mode(DesiredDistMode, QType) ->
             end
     end.
 
+detach_resumable_link(CTag, Closed, Condition, Description,
+                      #state{outgoing_links = OutgoingLinks} = State0) ->
+    HandleInt = ctag_to_handle(CTag),
+    case OutgoingLinks of
+        #{HandleInt := _} ->
+            Detach = #'v1_0.detach'{handle = ?UINT(HandleInt),
+                                    closed = Closed,
+                                    error = #'v1_0.error'{
+                                               condition = Condition,
+                                               description = {utf8, Description}}},
+            {ok, Frames, State} = handle_frame(Detach, State0),
+            send_frames(Frames, State),
+            State;
+        _ ->
+            State0
+    end.
+
+
+asks_for_resumable_link(
+  #'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
+                 source = #'v1_0.source'{
+                             durable = ?V_1_0_TERMINUS_DURABILITY_UNSETTLED_STATE,
+                             timeout = {uint, Timeout}}})
+  when Timeout > 0 ->
+    true;
+asks_for_resumable_link(#'v1_0.attach'{}) ->
+    false.
+
+consume(Q, Spec, QStates0) ->
+    case rabbit_queue_type:consume(Q, Spec, QStates0) of
+        {ok, QStates} ->
+            {ok, QStates, none};
+        Other ->
+            Other
+    end.
+
+resume_spec(ContainerId, LinkName, #'v1_0.source'{timeout = {uint, Secs}},
+            ClientUnsettled, Spec) ->
+    %% A link is identified by its name and the container ids of both ends,
+    %% and the broker's container id is the cluster name.
+    Id = <<(byte_size(ContainerId)):16, ContainerId/binary, LinkName/binary>>,
+    Spec1 = Spec#{resume => #{id => Id,
+                              timeout => Secs * 1000}},
+    case ClientUnsettled of
+        {map, Entries} ->
+            Spec1#{recover => recover_from_unsettled(Entries)};
+        _ ->
+            Spec1
+    end.
+
+%% A tag of another consumer with the same resume id is left out, so that
+%% both ends treat it as settled.
+recover_from_unsettled(Entries) ->
+    Decoded = [{Key, MsgId, amqp10_framing:decode(State)}
+               || {{binary, <<Key:64, MsgId:64>>}, State} <- Entries],
+    case Decoded of
+        [] ->
+            #{incarnation => undefined,
+              outcomes => [],
+              held => []};
+        [{Incarnation, _, _} | _] ->
+            Mine = [{MsgId, resume_outcome(State)}
+                    || {Key, MsgId, State} <- Decoded, Key =:= Incarnation],
+            #{incarnation => Incarnation,
+              outcomes => [{MsgId, O} || {MsgId, O} <- Mine, O =/= held],
+              held => [MsgId || {MsgId, held} <- Mine]}
+    end.
+
+resume_outcome(#'v1_0.accepted'{}) ->
+    accepted;
+resume_outcome(#'v1_0.rejected'{}) ->
+    rejected;
+resume_outcome(#'v1_0.released'{}) ->
+    released;
+resume_outcome(#'v1_0.modified'{} = Modified) ->
+    {modify, DelFailed, UndelHere, Anns} = settle_op_from_outcome(Modified),
+    {modified, DelFailed, UndelHere, Anns};
+resume_outcome(_NoOutcome) ->
+    held.
+
+resume_source(none, Source) ->
+    Source;
+resume_source(#{resumable := true, resume_timeout := Timeout}, Source) ->
+    Source#'v1_0.source'{durable = ?V_1_0_TERMINUS_DURABILITY_UNSETTLED_STATE,
+                         timeout = {uint, Timeout div 1000}};
+resume_source(#{resumable := false}, Source) ->
+    Source#'v1_0.source'{durable = ?V_1_0_TERMINUS_DURABILITY_NONE,
+                         expiry_policy = ?V_1_0_TERMINUS_EXPIRY_POLICY_LINK_DETACH,
+                         timeout = {uint, 0}}.
+
+%% The outcomes the client sent were applied before this reply, so the
+%% broker's map lists only the deliveries it resumes.
+resume_unsettled(#{resumable := true, resumed := true, key := Key,
+                   resume_pending := MsgIds}) ->
+    {map, [{{binary, resume_delivery_tag(Key, MsgId)}, null} || MsgId <- MsgIds]};
+resume_unsettled(#{resumable := true}) ->
+    {map, []};
+resume_unsettled(_) ->
+    undefined.
+
+resume_capabilities(#{resumable := true}, Caps) ->
+    Existing = amqp10_util:capabilities_to_list(Caps),
+    amqp10_util:capabilities_from_list(Existing ++ [?CAP_RESUMABLE_LINK]);
+resume_capabilities(_, Caps) ->
+    Caps.
+
+resume_link_state(#{resumable := true, key := Key} = Info) ->
+    #{key => Key,
+      resuming => maps:from_keys(maps:get(resume_pending, Info, []), true)};
+resume_link_state(_) ->
+    none.
+
+resume_delivery_tag(Key, MsgId) ->
+    <<Key:64, MsgId:64>>.
+
 link_capabilities(QType) ->
     Caps = rabbit_queue_type:amqp_link_capabilities(QType),
     amqp10_util:capabilities_from_list(Caps).
@@ -5365,8 +5534,13 @@ validate_attach(#'v1_0.attach'{target = #'v1_0.coordinator'{}} = Attach) ->
         false ->
             exit_not_implemented("Transactions not supported")
     end;
-validate_attach(#'v1_0.attach'{unsettled = {map, [_|_]}}) ->
-    exit_not_implemented("Link recovery not supported");
+validate_attach(#'v1_0.attach'{unsettled = {map, [_|_]}} = Attach) ->
+    case asks_for_resumable_link(Attach) of
+        true ->
+            validate_attach(Attach#'v1_0.attach'{unsettled = undefined});
+        false ->
+            exit_not_implemented("Link recovery not supported")
+    end;
 validate_attach(#'v1_0.attach'{incomplete_unsettled = true}) ->
     exit_not_implemented("Link recovery not supported");
 validate_attach(#'v1_0.attach'{snd_settle_mode = SndSettleMode,

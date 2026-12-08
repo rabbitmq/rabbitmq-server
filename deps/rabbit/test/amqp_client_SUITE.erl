@@ -57,6 +57,9 @@ groups() ->
       [
        reliable_send_receive_with_outcomes_classic_queue,
        reliable_send_receive_with_outcomes_quorum_queue,
+       resumable_link_quorum_queue,
+       resumable_link_takeover,
+       resumable_link_not_granted,
        sender_settle_mode_unsettled,
        sender_settle_mode_unsettled_fanout,
        sender_settle_mode_mixed,
@@ -7581,6 +7584,149 @@ footer_checksum(FooterOpt, Config) ->
 
 receive_many_made_available_over_time_classic_queue(Config) ->
     receive_many_made_available_over_time(<<"classic">>, Config).
+
+resumable_link_quorum_queue(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    Address = rabbitmq_amqp_address:queue(QName),
+    {_, Session0, LinkPair} = Init = init(Config),
+    {ok, _} = rabbitmq_amqp_client:declare_queue(
+                LinkPair, QName,
+                #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>},
+                                 <<"x-consumer-resume-timeout-max">> => {ulong, 60_000}}}),
+    {ok, Sender} = amqp10_client:attach_sender_link(Session0, <<"sender">>, Address),
+    ok = wait_for_credit(Sender),
+    ok = send_messages(Sender, 3, false),
+    ok = wait_for_accepts(3),
+    ok = amqp10_client:detach_link(Sender),
+
+    {Connection1, Session1} = resumable_session(Config),
+    {Receiver1, Attached1} = attach_resumable_receiver(Session1, Address, #{}),
+    #'v1_0.attach'{source = #'v1_0.source'{durable = {uint, 2},
+                                           timeout = {uint, 30}},
+                   offered_capabilities = {array, symbol, Caps1}} = Attached1,
+    ?assert(lists:member({symbol, <<"rabbitmq:resumable-link">>}, Caps1)),
+    ok = amqp10_client:flow_link_credit(Receiver1, 3, never),
+    [M1, M2, M3] = receive_messages(Receiver1, 3),
+    [T1, T2, _T3] = [amqp10_msg:delivery_tag(M) || M <- [M1, M2, M3]],
+    ok = close_connection_sync(Connection1),
+
+    {Connection2, Session2} = resumable_session(Config),
+    {Receiver2, Attached2} = attach_resumable_receiver(
+                               Session2, Address,
+                               #{T1 => accepted, T2 => null}),
+    #'v1_0.attach'{unsettled = {map, [{{binary, T2}, null}]}} = Attached2,
+    ok = amqp10_client:flow_link_credit(Receiver2, 5, never),
+    [R2, R3] = receive_messages(Receiver2, 2),
+    ?assertEqual(T2, amqp10_msg:delivery_tag(R2)),
+    ?assert(amqp10_msg:resumed(R2)),
+    ?assertEqual(amqp10_msg:body(M2), amqp10_msg:body(R2)),
+    ?assertNot(amqp10_msg:resumed(R3)),
+    ?assertEqual(amqp10_msg:body(M3), amqp10_msg:body(R3)),
+    ?assertMatch(#{delivery_count := 1}, amqp10_msg:headers(R3)),
+    ok = amqp10_client:accept_msg(Receiver2, R2),
+    ok = amqp10_client:accept_msg(Receiver2, R3),
+    ?awaitMatch({ok, #{message_count := 0}},
+                rabbitmq_amqp_client:get_queue(LinkPair, QName), 30_000),
+
+    ok = close_connection_sync(Connection2),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
+    ok = close(Init).
+
+resumable_link_takeover(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    Address = rabbitmq_amqp_address:queue(QName),
+    {_, Session0, LinkPair} = Init = init(Config),
+    {ok, _} = rabbitmq_amqp_client:declare_queue(
+                LinkPair, QName,
+                #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>},
+                                 <<"x-consumer-resume-timeout-max">> => {ulong, 60_000}}}),
+    {ok, Sender} = amqp10_client:attach_sender_link(Session0, <<"sender">>, Address),
+    ok = wait_for_credit(Sender),
+    ok = send_messages(Sender, 1, false),
+    ok = wait_for_accepts(1),
+
+    {Connection1, Session1} = resumable_session(Config),
+    {Receiver1, _} = attach_resumable_receiver(Session1, Address, #{}),
+    ok = amqp10_client:flow_link_credit(Receiver1, 1, never),
+    [M1] = receive_messages(Receiver1, 1),
+    T1 = amqp10_msg:delivery_tag(M1),
+
+    {Connection2, Session2} = resumable_session(Config),
+    {Receiver2, _} = attach_resumable_receiver(Session2, Address, #{T1 => null}),
+    receive {amqp10_event, {link, Receiver1, {detached, Detach}}} ->
+                ?assertMatch(#'v1_0.detach'{
+                                closed = true,
+                                error = #'v1_0.error'{
+                                           condition = ?V_1_0_LINK_ERROR_STOLEN}},
+                             Detach)
+    after 30_000 -> ct:fail(missing_stolen_detach)
+    end,
+    ok = amqp10_client:flow_link_credit(Receiver2, 1, never),
+    [R1] = receive_messages(Receiver2, 1),
+    ?assert(amqp10_msg:resumed(R1)),
+    ?assertEqual(T1, amqp10_msg:delivery_tag(R1)),
+    _ = amqp10_client:accept_msg(Receiver1, M1),
+    assert_messages(QName, 1, 1, Config),
+    ok = amqp10_client:accept_msg(Receiver2, R1),
+    assert_messages(QName, 0, 0, Config),
+
+    ok = amqp10_client:detach_link(Sender),
+    ok = close_connection_sync(Connection1),
+    ok = close_connection_sync(Connection2),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
+    ok = close(Init).
+
+resumable_link_not_granted(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    Address = rabbitmq_amqp_address:queue(QName),
+    {_, _, LinkPair} = Init = init(Config),
+    {ok, _} = rabbitmq_amqp_client:declare_queue(
+                LinkPair, QName,
+                #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>}}}),
+    {Connection, Session} = resumable_session(Config),
+    {_, Attached} = attach_resumable_receiver(
+                      Session, Address,
+                      #{<<0:64, 0:64>> => accepted}),
+    #'v1_0.attach'{source = #'v1_0.source'{durable = {uint, 0},
+                                           timeout = {uint, 0}},
+                   unsettled = undefined,
+                   offered_capabilities = Caps} = Attached,
+    ?assertNot(lists:member({symbol, <<"rabbitmq:resumable-link">>},
+                            case Caps of
+                                {array, symbol, L} -> L;
+                                undefined -> []
+                            end)),
+    ok = close_connection_sync(Connection),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
+    ok = close(Init).
+
+resumable_session(Config) ->
+    OpnConf0 = connection_config(Config),
+    OpnConf = OpnConf0#{container_id => <<"resumable container">>,
+                        notify_with_performative => true},
+    {ok, Connection} = amqp10_client:open_connection(OpnConf),
+    receive {amqp10_event, {connection, Connection, {opened, _}}} -> ok
+    after 30_000 -> ct:fail(connection_not_opened)
+    end,
+    {ok, Session} = amqp10_client:begin_session_sync(Connection),
+    {Connection, Session}.
+
+attach_resumable_receiver(Session, Address, Unsettled) ->
+    Args0 = #{name => <<"resumable receiver">>,
+              role => {receiver, #{address => Address,
+                                   durable => unsettled_state,
+                                   timeout => 30}, self()},
+              snd_settle_mode => unsettled,
+              rcv_settle_mode => first},
+    Args = case map_size(Unsettled) of
+               0 -> Args0;
+               _ -> Args0#{unsettled => Unsettled}
+           end,
+    {ok, Receiver} = amqp10_client:attach_link(Session, Args),
+    receive {amqp10_event, {link, Receiver, {attached, Attach}}} ->
+                {Receiver, Attach}
+    after 30_000 -> ct:fail(missing_attached)
+    end.
 
 receive_many_made_available_over_time_quorum_queue(Config) ->
     receive_many_made_available_over_time(<<"quorum">>, Config).

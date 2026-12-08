@@ -163,8 +163,14 @@
                           ok_msg := term(),
                           acting_user := rabbit_types:username(),
                           timeout => non_neg_integer(),
-                          distribution_mode => distribution_mode()}.
--type cancel_reason() :: cancel | remove.
+                          distribution_mode => distribution_mode(),
+                          %% Quorum queues only.
+                          resume => #{id := binary(),
+                                      timeout := non_neg_integer()},
+                          recover => map()}.
+-type consume_info() :: #{resumable := boolean(),
+                          atom() => term()}.
+-type cancel_reason() :: cancel | remove | detach.
 -type cancel_spec() :: #{consumer_tag := rabbit_types:ctag(),
                          reason => cancel_reason(),
                          ok_msg => term(),
@@ -258,6 +264,8 @@
                   consume_spec(),
                   queue_state()) ->
     {ok, queue_state()} |
+    %% Only when the spec asks for a resumable consumer.
+    {ok, queue_state(), consume_info()} |
     {error, Type :: atom(), Format :: string(), FormatArgs :: [term()]}.
 
 -callback cancel(amqqueue:amqqueue(),
@@ -638,6 +646,7 @@ new(Q, State) when ?is_amqqueue(Q) ->
 
 -spec consume(amqqueue:amqqueue(), consume_spec(), state()) ->
     {ok, state()} |
+    {ok, state(), consume_info()} |
     {error, Type :: atom(), Format :: string(), FormatArgs :: [term()]}.
 consume(Q, Spec0, State) ->
     #ctx{state = CtxState0} = Ctx = get_ctx(Q, State),
@@ -649,6 +658,8 @@ consume(Q, Spec0, State) ->
     case Mod:consume(Q, Spec, CtxState0) of
         {ok, CtxState} ->
             {ok, set_ctx(Q, Ctx#ctx{state = CtxState}, State)};
+        {ok, CtxState, Info} ->
+            {ok, set_ctx(Q, Ctx#ctx{state = CtxState}, State), Info};
         {error, _Type, _Fmt, _FmtArgs} = Err->
             Err
     end.

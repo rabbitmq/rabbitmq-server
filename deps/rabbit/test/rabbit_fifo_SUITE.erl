@@ -1472,6 +1472,282 @@ down_with_noconnection_marks_suspect_and_node_is_monitored_test(Config) ->
     ?assertEqual(#{}, CH2),
     ok.
 
+resumable_init() ->
+    init(#{name => ?FUNCTION_NAME,
+           queue_resource => rabbit_misc:r("/", queue, <<"resumable">>),
+           consumer_resume_timeout_max => 60_000}).
+
+resumable_meta(Id) ->
+    #{username => <<"user">>,
+      timeout => 30_000,
+      resume => #{id => Id, timeout => 10_000}}.
+
+resumable_checkout(Config, Idx, Ts, Cid, Meta, State) ->
+    checkout_reply(
+      apply(meta(Config, Idx, Ts),
+            rabbit_fifo:make_checkout(Cid, {auto, {simple_prefetch, 10}}, Meta),
+            State)).
+
+resumable_enq(Config, State0) ->
+    lists:foldl(fun (N, S0) ->
+                        {S, _} = enq(Config, N, N, N, S0),
+                        S
+                end, State0, [1, 2, 3]).
+
+resumable_consumer_resume_test(Config) ->
+    P1 = spawn(fun() -> ok end),
+    P2 = spawn(fun() -> ok end),
+    State0 = resumable_enq(Config, resumable_init()),
+    {State1, #{key := CKey, resumable := true, resume_timeout := 10_000}, _} =
+        resumable_checkout(Config, 10, 0, {<<"t1">>, P1},
+                           resumable_meta(<<"r1">>), State0),
+    #consumer{checked_out = #{0 := _, 1 := _, 2 := _}} =
+        maps:get(CKey, State1#rabbit_fifo.consumers),
+
+    {State2, _, Effs2} = apply(meta(Config, 11, 1_000), {down, P1, normal},
+                               State1),
+    ?ASSERT_EFF({timer, {consumer_resume_timeout, K}, 11_000, {abs, true}},
+                K == CKey, Effs2),
+    #consumer{status = {detached, 11_000, up},
+              credit = 0,
+              checked_out = #{0 := _, 1 := _, 2 := _}} =
+        maps:get(CKey, State2#rabbit_fifo.consumers),
+
+    Recover = #{incarnation => CKey,
+                outcomes => [{0, accepted}],
+                held => [1]},
+    {State3, Reply, Effs3} =
+        resumable_checkout(Config, 12, 2_000, {<<"t2">>, P2},
+                           (resumable_meta(<<"r1">>))#{recover => Recover},
+                           State2),
+    ?assertMatch(#{key := CKey,
+                   resumed := true,
+                   applied := [0],
+                   resume_pending := [1],
+                   dropped := [],
+                   last_msg_id := 2}, Reply),
+    ?ASSERT_EFF({timer, {consumer_resume_timeout, K}, infinity},
+                K == CKey, Effs3),
+    ?ASSERT_EFF({monitor, process, P}, P == P2, Effs3),
+    #consumer{cfg = #consumer_cfg{pid = P2, tag = <<"t2">>},
+              status = up,
+              checked_out = #{1 := ?C_MSG(?MSG(_, Hdr1)),
+                              3 := ?C_MSG(?MSG(_, Hdr3))} = Checked3} =
+        maps:get(CKey, State3#rabbit_fifo.consumers),
+    ?assertEqual(2, map_size(Checked3)),
+    ?assertMatch(#{acquired_count := 1}, Hdr1),
+    ?assertNot(is_map_key(delivery_count, Hdr1)),
+    ?assertMatch(#{delivery_count := 1}, Hdr3),
+    ?assertEqual(#{}, State3#rabbit_fifo.resume#resume.pending),
+
+    {State4, #{resumed := true, applied := []}, []} =
+        resumable_checkout(Config, 13, 2_000, {<<"t2">>, P2},
+                           (resumable_meta(<<"r1">>))#{recover => Recover},
+                           State3),
+    ?assertEqual(State3#rabbit_fifo.consumers, State4#rabbit_fifo.consumers),
+    ok.
+
+resumable_consumer_pending_uses_credit_test(Config) ->
+    P1 = spawn(fun() -> ok end),
+    P2 = spawn(fun() -> ok end),
+    State0 = resumable_enq(Config, resumable_init()),
+    Meta = resumable_meta(<<"r1">>),
+    {State1, #{key := CKey}, _} =
+        checkout_reply(
+          apply(meta(Config, 10, 0),
+                rabbit_fifo:make_checkout({<<"t1">>, P1},
+                                          {auto, {credited, 0}}, Meta),
+                State0)),
+    {State2, _} = credit(Config, CKey, 11, 3, 0, false, State1),
+    {State3, _, _} = apply(meta(Config, 12, 1_000), {down, P1, normal}, State2),
+    Recover = #{incarnation => CKey, outcomes => [], held => [0, 1, 2]},
+    {State4, #{resume_pending := [0, 1, 2]}, _} =
+        checkout_reply(
+          apply(meta(Config, 13, 2_000),
+                rabbit_fifo:make_checkout({<<"t2">>, P2},
+                                          {auto, {credited, 0}},
+                                          Meta#{recover => Recover}),
+                State3)),
+    ?assertEqual(#{CKey => [0, 1, 2]}, State4#rabbit_fifo.resume#resume.pending),
+    {State5, _} = credit(Config, CKey, 14, 2, 0, false, State4),
+    ?assertEqual(#{CKey => [2]}, State5#rabbit_fifo.resume#resume.pending),
+    #consumer{credit = 0} = maps:get(CKey, State5#rabbit_fifo.consumers),
+    {State6, _} = credit(Config, CKey, 15, 1, 2, false, State5),
+    ?assertEqual(#{}, State6#rabbit_fifo.resume#resume.pending),
+    ok.
+
+resumable_consumer_expiry_test(Config) ->
+    P1 = spawn(fun() -> ok end),
+    State0 = resumable_enq(Config, resumable_init()),
+    {State1, #{key := CKey}, _} =
+        resumable_checkout(Config, 10, 0, {<<"t1">>, P1},
+                           resumable_meta(<<"r1">>), State0),
+    {State2, _, _} = apply(meta(Config, 11, 1_000), {down, P1, normal}, State1),
+    {_, ok, [{timer, {consumer_resume_timeout, CKey}, 11_000, {abs, true}}]} =
+        apply(meta(Config, 12, 5_000),
+              {timeout, {consumer_resume_timeout, CKey}}, State2),
+    {State3, _, _} = apply(meta(Config, 13, 11_000),
+                           {timeout, {consumer_resume_timeout, CKey}}, State2),
+    ?assertNot(is_map_key(CKey, State3#rabbit_fifo.consumers)),
+    ?assertEqual(#{}, State3#rabbit_fifo.resume#resume.ids),
+    ?assertEqual(3, lqueue:len(State3#rabbit_fifo.returns)),
+    ok.
+
+resumable_consumer_takeover_test(Config) ->
+    P1 = spawn(fun() -> receive stop -> ok end end),
+    P2 = spawn(fun() -> receive stop -> ok end end),
+    State0 = resumable_enq(Config, resumable_init()),
+    {State1, #{key := CKey}, _} =
+        resumable_checkout(Config, 10, 0, {<<"t1">>, P1},
+                           resumable_meta(<<"r1">>), State0),
+    {State2, #{resumed := true}, Effs2} =
+        resumable_checkout(Config, 11, 0, {<<"t2">>, P2},
+                           resumable_meta(<<"r1">>), State1),
+    ?ASSERT_EFF({send_msg, P, {consumer_taken_over, _, <<"t1">>}, ra_event},
+                P == P1, Effs2),
+    #consumer{cfg = #consumer_cfg{pid = P2},
+              checked_out = Checked2} =
+        maps:get(CKey, State2#rabbit_fifo.consumers),
+    [MsgId | _] = lists:sort(maps:keys(Checked2)),
+    {State3, ok} = apply(meta(Config, 12, 0, {notify, 1, P1}),
+                         rabbit_fifo:make_settle(CKey, [MsgId]), State2),
+    ?assertEqual(State2#rabbit_fifo.consumers, State3#rabbit_fifo.consumers),
+    {State4, _, _} = apply(meta(Config, 13, 0, {notify, 1, P2}),
+                           rabbit_fifo:make_settle(CKey, [MsgId]), State3),
+    #consumer{checked_out = Checked4} =
+        maps:get(CKey, State4#rabbit_fifo.consumers),
+    ?assertNot(is_map_key(MsgId, Checked4)),
+    [P ! stop || P <- [P1, P2]],
+    ok.
+
+resumable_consumer_noconnection_test(Config) ->
+    P1 = spawn(fun() -> receive stop -> ok end end),
+    State0 = resumable_enq(Config, resumable_init()),
+    {State1, #{key := CKey}, _} =
+        resumable_checkout(Config, 10, 0, {<<"t1">>, P1},
+                           resumable_meta(<<"r1">>), State0),
+    {State2, _, Effs2} = apply(meta(Config, 11, 1_000), {down, P1, noconnection},
+                               State1),
+    ?ASSERT_NO_EFF({timer, {consumer_disconnected_timeout, _}, _}, Effs2),
+    ?ASSERT_EFF({timer, {consumer_resume_timeout, K}, 11_000, {abs, true}},
+                K == CKey, Effs2),
+    #consumer{status = {detached, 11_000, up}} =
+        maps:get(CKey, State2#rabbit_fifo.consumers),
+    {State2b, ok} = apply(meta(Config, 12, 1_500, {notify, 1, P1}),
+                          rabbit_fifo:make_credit(CKey, 5, 0, false), State2),
+    ?assertEqual(State2#rabbit_fifo.consumers, State2b#rabbit_fifo.consumers),
+    {_, _, Effs3} = apply(meta(Config, 13, 2_000), {nodeup, node(P1)}, State2),
+    ?ASSERT_EFF({send_msg, P, {consumer_detached, _, <<"t1">>}, ra_event},
+                P == P1, Effs3),
+    LeaderEffs = rabbit_fifo:state_enter(leader, State2),
+    ?ASSERT_EFF({timer, {consumer_resume_timeout, K}, 11_000, {abs, true}},
+                K == CKey, LeaderEffs),
+    ?ASSERT_NO_EFF({monitor, process, P}, P == P1, LeaderEffs),
+    P1 ! stop,
+    ok.
+
+resumable_consumer_incarnation_mismatch_test(Config) ->
+    P1 = spawn(fun() -> ok end),
+    P2 = spawn(fun() -> ok end),
+    State0 = resumable_enq(Config, resumable_init()),
+    {State1, #{key := CKey}, _} =
+        resumable_checkout(Config, 10, 0, {<<"t1">>, P1},
+                           resumable_meta(<<"r1">>), State0),
+    {State2, _, _} = apply(meta(Config, 11, 1_000), {down, P1, normal}, State1),
+    Recover = #{incarnation => CKey + 1000,
+                outcomes => [{0, accepted}],
+                held => [1]},
+    {State3, #{applied := [], resume_pending := []}, _} =
+        resumable_checkout(Config, 12, 2_000, {<<"t2">>, P2},
+                           (resumable_meta(<<"r1">>))#{recover => Recover},
+                           State2),
+    #consumer{checked_out = Checked} = maps:get(CKey, State3#rabbit_fifo.consumers),
+    ?assertEqual([3, 4, 5], lists:sort(maps:keys(Checked))),
+    ok.
+
+resumable_consumer_acquired_limit_test(Config) ->
+    P1 = spawn(fun() -> ok end),
+    P2 = spawn(fun() -> ok end),
+    State00 = init(#{name => ?FUNCTION_NAME,
+                     queue_resource => rabbit_misc:r("/", queue, <<"r">>),
+                     consumer_resume_timeout_max => 60_000,
+                     acquired_limit => 0}),
+    State0 = resumable_enq(Config, State00),
+    {State1, #{key := CKey}, _} =
+        resumable_checkout(Config, 10, 0, {<<"t1">>, P1},
+                           resumable_meta(<<"r1">>), State0),
+    {State2, _, _} = apply(meta(Config, 11, 1_000), {down, P1, normal}, State1),
+    Recover = #{incarnation => CKey, outcomes => [], held => [0, 1, 2]},
+    {_State3, #{dropped := [0, 1, 2], resume_pending := []}, _} =
+        resumable_checkout(Config, 12, 2_000, {<<"t2">>, P2},
+                           (resumable_meta(<<"r1">>))#{recover => Recover},
+                           State2),
+    ok.
+
+resumable_consumer_not_allowed_test(Config) ->
+    P1 = spawn(fun() -> ok end),
+    {State1, #{resumable := false}, _} =
+        resumable_checkout(Config, 10, 0, {<<"t1">>, P1},
+                           resumable_meta(<<"r1">>), test_init(test)),
+    #consumer{cfg = #consumer_cfg{meta = Meta1}} =
+        hd(maps:values(State1#rabbit_fifo.consumers)),
+    ?assertNot(is_map_key(resume, Meta1)),
+    Sac = init(#{name => ?FUNCTION_NAME,
+                 queue_resource => rabbit_misc:r("/", queue, <<"sac">>),
+                 single_active_consumer_on => true,
+                 consumer_resume_timeout_max => 60_000}),
+    {_, #{resumable := false}, _} =
+        resumable_checkout(Config, 10, 0, {<<"t1">>, P1},
+                           resumable_meta(<<"r1">>), Sac),
+    {_, #{resumable := true, resume_timeout := 9_999}, _} =
+        resumable_checkout(Config, 10, 0, {<<"t1">>, P1},
+                           (resumable_meta(<<"r1">>))#{timeout => 10_000},
+                           resumable_init()),
+    ok.
+
+resumable_consumer_timeout_while_detached_test(Config) ->
+    P1 = spawn(fun() -> ok end),
+    P2 = spawn(fun() -> ok end),
+    State0 = resumable_enq(Config, resumable_init()),
+    {State1, #{key := CKey}, _} =
+        resumable_checkout(Config, 10, 0, {<<"t1">>, P1},
+                           resumable_meta(<<"r1">>), State0),
+    {State2, _, _} = apply(meta(Config, 11, 25_000), {down, P1, normal}, State1),
+    {State3, _, _} = apply(meta(Config, 12, 30_000),
+                           {timeout, evaluate_consumer_timeout}, State2),
+    #consumer{status = {detached, 35_000, {timeout, up}},
+              checked_out = Checked3} =
+        maps:get(CKey, State3#rabbit_fifo.consumers),
+    ?assertEqual(#{}, Checked3),
+    Recover = #{incarnation => CKey, outcomes => [{0, accepted}], held => [1]},
+    {State4, #{applied := [], resume_pending := []}, _} =
+        resumable_checkout(Config, 13, 31_000, {<<"t2">>, P2},
+                           (resumable_meta(<<"r1">>))#{recover => Recover},
+                           State3),
+    #consumer{status = up,
+              timed_out_msg_ids = [],
+              checked_out = Checked4} =
+        maps:get(CKey, State4#rabbit_fifo.consumers),
+    ?assertEqual(3, map_size(Checked4)),
+    ok.
+
+resumable_consumer_detach_spec_test(Config) ->
+    P1 = spawn(fun() -> receive stop -> ok end end),
+    State0 = resumable_enq(Config, resumable_init()),
+    {State1, #{key := CKey}, _} =
+        resumable_checkout(Config, 10, 0, {<<"t1">>, P1},
+                           resumable_meta(<<"r1">>), State0),
+    {State2, {ok, _}, _} = apply(meta(Config, 11, 1_000),
+                                 rabbit_fifo:make_checkout({<<"t1">>, P1},
+                                                           detach, #{}),
+                                 State1),
+    #consumer{status = {detached, 11_000, up}} =
+        maps:get(CKey, State2#rabbit_fifo.consumers),
+    {State3, _, _} = apply(meta(Config, 12, 2_000), {down, P1, normal}, State2),
+    ?assertEqual(State2#rabbit_fifo.consumers, State3#rabbit_fifo.consumers),
+    P1 ! stop,
+    ok.
+
 down_with_noproc_enqueuer_is_cleaned_up_test(Config) ->
     State00 = test_init(test),
     Pid = spawn(fun() -> ok end),

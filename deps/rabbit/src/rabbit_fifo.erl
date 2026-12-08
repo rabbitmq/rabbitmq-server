@@ -149,6 +149,12 @@
 
 -import(serial_number, [add/2, diff/2]).
 -define(ENQ_V2, e).
+%% A command for a resumable consumer from a process that is no longer the
+%% consumer's, after another connection took the consumer over.
+-define(IS_STALE_SENDER(Meta, Con),
+        (is_map_key(resume, Con#consumer.cfg#consumer_cfg.meta) andalso
+         element(1, map_get(reply_mode, Meta)) =:= notify andalso
+         element(3, map_get(reply_mode, Meta)) =/= Con#consumer.cfg#consumer_cfg.pid)).
 
 %% command records representing all the protocol actions that are supported
 -record(enqueue, {pid :: option(pid()),
@@ -274,7 +280,9 @@ update_config(Conf, State) ->
                        end,
     DisconnectedTimeout = maps:get(consumer_disconnected_timeout, Conf, 60_000),
     DelayedRetry = maps:get(delayed_retry, Conf, disabled),
+    ResumeMax = maps:get(consumer_resume_timeout_max, Conf, 0),
     Cfg = State#?STATE.cfg,
+    Resume = State#?STATE.resume,
 
     %% Only set last_active from 'created' during init, not during config updates.
     %% If last_active is already set, preserve it to avoid resetting queue TTL.
@@ -295,7 +303,8 @@ update_config(Conf, State) ->
                                msg_ttl = MsgTTL,
                                consumer_disconnected_timeout = DisconnectedTimeout,
                                delayed_retry = DelayedRetry},
-                 last_active = LastActive}.
+                 last_active = LastActive,
+                 resume = Resume#resume{timeout_max = ResumeMax}}.
 
 % msg_ids are scoped per consumer
 -spec apply(ra_machine:command_meta_data(), command(), state()) ->
@@ -345,6 +354,8 @@ apply_(Meta, #settle{msg_ids = MsgIds,
                      consumer_key = Key},
       #?STATE{consumers = Consumers} = State0) ->
     case find_consumer(Key, Consumers) of
+        {_, Con0} when ?IS_STALE_SENDER(Meta, Con0) ->
+            {State0, ok};
         {ConsumerKey, Con0} ->
             %% find_consumer/2 returns the actual consumer key even if
             %% if id was passed instead for example
@@ -357,6 +368,8 @@ apply_(Meta, #discard{consumer_key = ConsumerKey,
                       msg_ids = MsgIds},
       #?STATE{consumers = Consumers } = State0) ->
     case find_consumer(ConsumerKey, Consumers) of
+        {_, Con} when ?IS_STALE_SENDER(Meta, Con) ->
+            {State0, ok};
         {ActualConsumerKey, #consumer{} = Con} ->
             discard(Meta, MsgIds, ActualConsumerKey, Con, true, #{}, State0);
         _ ->
@@ -367,6 +380,8 @@ apply_(Meta, #return{consumer_key = ConsumerKey,
                      msg_ids = MsgIds},
        #?STATE{consumers = Cons} = State) ->
     case find_consumer(ConsumerKey, Cons) of
+        {_, Consumer} when ?IS_STALE_SENDER(Meta, Consumer) ->
+            {State, ok};
         {ActualConsumerKey, Consumer} ->
             return(Meta, ActualConsumerKey, Consumer, MsgIds, false,
                    #{}, [], State);
@@ -380,6 +395,8 @@ apply_(Meta, #modify{consumer_key = ConsumerKey,
                      msg_ids = MsgIds},
        #?STATE{consumers = Cons} = State) ->
     case find_consumer(ConsumerKey, Cons) of
+        {_, Consumer} when ?IS_STALE_SENDER(Meta, Consumer) ->
+            {State, ok};
         {ActualConsumerKey, Consumer}
           when UndelHere == false ->
             return(Meta, ActualConsumerKey, Consumer, MsgIds, DeliveryFailed,
@@ -420,6 +437,10 @@ apply_(#{index := Idx} = Meta,
 apply_(Meta, #credit{consumer_key = ConsumerKey} = Credit,
       #?STATE{consumers = Cons} = State) ->
     case Cons of
+        #{ConsumerKey := #consumer{status = {detached, _, _}}} ->
+            {State, ok};
+        #{ConsumerKey := Con} when ?IS_STALE_SENDER(Meta, Con) ->
+            {State, ok};
         #{ConsumerKey := Con} ->
             credit_active_consumer(Meta, Credit, Con, State);
         _ ->
@@ -490,6 +511,27 @@ apply_(#{index := Index,
                     {State, {dequeue, empty}, Effects}
             end
     end;
+apply_(Meta, #checkout{spec = detach,
+                       consumer_id = ConsumerId} = Cmd, State0) ->
+    case consumer_key_from_id(ConsumerId, State0) of
+        {ok, ConsumerKey} ->
+            case State0#?STATE.consumers of
+                #{ConsumerKey := #consumer{} = Con} ->
+                    case is_resumable(Con) of
+                        true ->
+                            {State, Effects} = detach_consumer(Meta, ConsumerKey,
+                                                               Con, State0, []),
+                            {State, {ok, consumer_cancel_info(ConsumerKey, State)},
+                             Effects};
+                        false ->
+                            apply_(Meta, Cmd#checkout{spec = remove}, State0)
+                    end;
+                _ ->
+                    apply_(Meta, Cmd#checkout{spec = remove}, State0)
+            end;
+        error ->
+            {State0, {error, consumer_not_found}, []}
+    end;
 apply_(Meta, #checkout{spec = Spec,
                        consumer_id = ConsumerId}, State0)
   when Spec == cancel orelse
@@ -508,7 +550,7 @@ apply_(Meta, #checkout{spec = Spec,
     end;
 apply_(#{index := Idx} = Meta,
        #checkout{spec = Spec0,
-                 meta = ConsumerMeta,
+                 meta = ConsumerMeta0,
                  consumer_id = {_, Pid} = ConsumerId}, State0) ->
     %% might be better to check machine_version
     IsV4 = tuple_size(Spec0) == 2,
@@ -521,27 +563,40 @@ apply_(#{index := Idx} = Meta,
                {Life, _Credit, credited} ->
                    {Life, credited}
            end,
-    Priority = get_consumer_priority(ConsumerMeta),
-    Timeout = get_consumer_timeout(ConsumerMeta, State0),
-    ConsumerKey = case consumer_key_from_id(ConsumerId, State0) of
-                      {ok, K} ->
-                          K;
-                      error when IsV4 ->
-                          %% if the consumer does not already exist use the
-                          %% raft index as it's unique identifier in future
-                          %% settle, credit, return and discard operations
-                          Idx;
-                      error ->
-                          ConsumerId
-                  end,
-    {Consumer, State1} = update_consumer(Meta, ConsumerKey, ConsumerId,
-                                         ConsumerMeta, Spec, Priority,
-                                         Timeout, State0),
-    {State2, Effs} = activate_next_consumer(State1, []),
+    Recover = maps:get(recover, ConsumerMeta0, undefined),
+    ConsumerMeta1 = maps:remove(recover, ConsumerMeta0),
+    Priority = get_consumer_priority(ConsumerMeta1),
+    Timeout = get_consumer_timeout(ConsumerMeta1, State0),
+    ConsumerMeta = accept_resume(ConsumerMeta1, Timeout, State0),
+    case find_resumable(ConsumerMeta, State0) of
+        {ok, ResumeKey} ->
+            resume_consumer(Meta, ResumeKey, ConsumerId, ConsumerMeta, Spec,
+                            Priority, Timeout, Recover, State0);
+        error ->
+            ConsumerKey = case consumer_key_from_id(ConsumerId, State0) of
+                              {ok, K} ->
+                                  K;
+                              error when IsV4 ->
+                                  %% if the consumer does not already exist use
+                                  %% the raft index as it's unique identifier in
+                                  %% future settle, credit, return and discard
+                                  %% operations
+                                  Idx;
+                              error ->
+                                  ConsumerId
+                          end,
+            {Consumer, State1} = update_consumer(Meta, ConsumerKey, ConsumerId,
+                                                 ConsumerMeta, Spec, Priority,
+                                                 Timeout, State0),
+            {State2, Effs} = activate_next_consumer(
+                               register_resume_id(ConsumerKey, ConsumerMeta,
+                                                  State1), []),
 
-    %% reply with a consumer infos
-    Reply = {ok, consumer_info(ConsumerKey, Consumer, State2)},
-    checkout(Meta, State0, State2, [{monitor, process, Pid} | Effs], Reply);
+            %% reply with a consumer infos
+            Reply = {ok, resume_info(ConsumerMeta,
+                                     consumer_info(ConsumerKey, Consumer, State2))},
+            checkout(Meta, State0, State2, [{monitor, process, Pid} | Effs], Reply)
+    end;
 apply_(#{index := Index}, #purge{},
        #?STATE{messages_total = Total,
                delayed = #delayed{tree = Tree},
@@ -642,12 +697,19 @@ apply_(#{system_time := Ts} = Meta,
         maps:fold(
           fun(CKey, #consumer{cfg = #consumer_cfg{pid = P}} = C0,
               {Cns0, Eff}) when P =:= Pid ->
-                  C = update_consumer_status(suspected_down, C0),
-                  Eff0 = [{timer, {consumer_disconnected_timeout, CKey},
-                           DisconnectedTimeout} | Eff],
-                  Eff1 = consumer_update_active_effects(State0, C, false,
-                                                        suspected_down, Eff0),
-                  {Cns0#{CKey => C}, Eff1};
+                  case is_resumable(C0) of
+                      true ->
+                          %% detached below, like after any other down
+                          {Cns0, Eff};
+                      false ->
+                          C = update_consumer_status(suspected_down, C0),
+                          Eff0 = [{timer, {consumer_disconnected_timeout, CKey},
+                                   DisconnectedTimeout} | Eff],
+                          Eff1 = consumer_update_active_effects(State0, C, false,
+                                                                suspected_down,
+                                                                Eff0),
+                          {Cns0#{CKey => C}, Eff1}
+                  end;
              (_, _, St) ->
                   St
           end, {Cons0, []}, maps:iterator(Cons0, ordered)),
@@ -666,11 +728,34 @@ apply_(#{system_time := Ts} = Meta,
                                                         waiting_consumers = WaitingConsumers,
                                                         consumers = Cons,
                                                         last_active = Ts}),
+    {State, DetachEffects} =
+        lists:foldl(fun(CKey, {S, E}) ->
+                            case S#?STATE.consumers of
+                                #{CKey := #consumer{status = {detached, _, _}}} ->
+                                    {S, E};
+                                #{CKey := Con} ->
+                                    detach_consumer(Meta, CKey, Con, S, E)
+                            end
+                    end, {State1, []},
+                    [K || K := #consumer{cfg = #consumer_cfg{pid = P}} = C
+                              <- Cons0, P =:= Pid, is_resumable(C)]),
     % Monitor the node so that we can "unsuspect" these processes when the node
     % comes back, then re-issue all monitors and discover the final fate of
     % these processes
-    Effects = [{monitor, node, Node} | TxnEffects ++ Effects1],
-    checkout(Meta, State0, State1, Effects);
+    Effects = [{monitor, node, Node} | TxnEffects ++ Effects1 ++ DetachEffects],
+    checkout(Meta, State0, State, Effects);
+apply_(#{system_time := Ts} = Meta, {timeout, {consumer_resume_timeout, CKey}},
+       #?STATE{consumers = Consumers} = State0) ->
+    case Consumers of
+        #{CKey := #consumer{status = {detached, ExpiresAt, _}}}
+          when Ts >= ExpiresAt ->
+            {State1, Effects1} = cancel_consumer(Meta, CKey, State0, [], down),
+            checkout(Meta, State0, State1, Effects1);
+        #{CKey := #consumer{status = {detached, ExpiresAt, _}}} ->
+            {State0, ok, [resume_timer(CKey, ExpiresAt)]};
+        _ ->
+            {State0, ok}
+    end;
 apply_(Meta, {timeout, {consumer_disconnected_timeout, CKey}},
        #?STATE{cfg = #cfg{consumer_strategy = competing},
                consumers = Consumers} = State0) ->
@@ -752,9 +837,16 @@ apply_(Meta, {nodeup, Node}, #?STATE{consumers = Cons0,
     %% send leader change events to all disconnected enqueuers to prompt them
     %% to resend any messages stuck during disconnection,
     %% ofc it may not be a leader change per se but it has the same effect
-    Effects0 = lists:flatten([[{monitor, process, P},
-                               {send_msg, P, leader_change, ra_event}]
-                              || P <- suspected_pids_for(Node, State0)]),
+    Effects00 = lists:flatten([[{monitor, process, P},
+                                {send_msg, P, leader_change, ra_event}]
+                               || P <- suspected_pids_for(Node, State0)]),
+    %% The session of a consumer that was detached on `noconnection' may still
+    %% be running. It resumes the link like after any other detach.
+    #?STATE{cfg = #cfg{resource = QName}} = State0,
+    Effects0 = [{send_msg, P, {consumer_detached, QName, Tag}, ra_event}
+                || _ := #consumer{cfg = #consumer_cfg{pid = P, tag = Tag},
+                                  status = {detached, _, _}} <- Cons0,
+                   node(P) =:= Node] ++ Effects00,
 
     Enqs1 = maps:map(fun(P, E) when node(P) =:= Node ->
                              E#enqueuer{status = up};
@@ -1660,9 +1752,11 @@ credit_reply_resend_effect(#?STATE{waiting_consumers = Waiting,
       end, [], maps:merge(Consumers, maps:from_list(Waiting))).
 
 convert_v9_to_v10(#{} = _Meta, StateV9) ->
-    %% Version 10 added the txns field, and `acquired_limit' in place of an
-    %% unused `cfg' field.
-    #?STATE{cfg = Cfg} = State = erlang:append_element(StateV9, #txns{}),
+    %% Version 10 added the txns and resume fields, and `acquired_limit' in
+    %% place of an unused `cfg' field.
+    #?STATE{cfg = Cfg} = State =
+        erlang:append_element(erlang:append_element(StateV9, #txns{}),
+                              #resume{}),
     State#?STATE{cfg = Cfg#cfg{acquired_limit = undefined}}.
 
 purge_node(Meta, Node, State, Effects) ->
@@ -1687,7 +1781,21 @@ handle_down(Meta, Pid, #?STATE{consumers = Cons0,
                                 end, Cons0),
     DownConsumerKeys = maps_ordered_keys(DownConsumers),
     lists:foldl(fun(ConsumerKey, {S, E}) ->
-                        cancel_consumer(Meta, ConsumerKey, S, E, down)
+                        case S#?STATE.consumers of
+                            #{ConsumerKey := #consumer{status = {detached, _, _}}} ->
+                                {S, E};
+                            #{ConsumerKey := #consumer{} = Con} ->
+                                case is_resumable(Con) of
+                                    true ->
+                                        detach_consumer(Meta, ConsumerKey, Con,
+                                                        S, E);
+                                    false ->
+                                        cancel_consumer(Meta, ConsumerKey, S, E,
+                                                        down)
+                                end;
+                            _ ->
+                                cancel_consumer(Meta, ConsumerKey, S, E, down)
+                        end
                 end, {State2, Effects1}, DownConsumerKeys).
 
 consumer_active_flag_update_function(
@@ -1760,13 +1868,22 @@ state_enter(leader,
                     txns = #txns{by_owner = TxnOwners}}) ->
     % return effects to monitor all current consumers and enqueuers,
     % and the owners of pending transactions
+    %% The process of a detached consumer is gone or, after a partition, is
+    %% told to resume on `nodeup', so only its node is monitored.
+    Detached = [{K, P, ExpiresAt}
+                || K := #consumer{cfg = #consumer_cfg{pid = P},
+                                  status = {detached, ExpiresAt, _}} <- Cons],
     Pids = lists:usort(maps:keys(Enqs)
-                       ++ [P || ?CONSUMER_PID(P) <- maps:values(Cons)]
+                       ++ [P || #consumer{cfg = #consumer_cfg{pid = P},
+                                          status = Status} <- maps:values(Cons),
+                                not is_detached(Status)]
                        ++ [P || {_, ?CONSUMER_PID(P)} <- WaitingConsumers]
                        ++ [P || P <- maps:keys(TxnOwners), is_pid(P)]),
     Mons = [{monitor, process, P} || P <- Pids],
     Nots = [{send_msg, P, leader_change, ra_event} || P <- Pids],
-    NodeMons = lists:usort([{monitor, node, node(P)} || P <- Pids]),
+    NodeMons = lists:usort([{monitor, node, node(P)}
+                            || P <- Pids ++ [P || {_, P, _} <- Detached]]),
+    ResumeTimers = [resume_timer(K, ExpiresAt) || {K, _, ExpiresAt} <- Detached],
     NotifyDecs = notify_decorators_startup(QRes),
     %% A previous leader might not have resolved these yet.
     TxnEffects = case [TxnId || _ := #pending_txn{txn_id = TxnId,
@@ -1775,7 +1892,8 @@ state_enter(leader,
                      [] -> [];
                      TxnIds -> [{aux, {resolve_txns, TxnIds}}]
                  end,
-    Effects = Mons ++ Nots ++ NodeMons ++ [NotifyDecs | TxnEffects],
+    Effects = Mons ++ Nots ++ NodeMons ++ ResumeTimers ++
+              [NotifyDecs | TxnEffects],
 
     case DLH of
         at_least_once ->
@@ -1909,6 +2027,8 @@ overview(#?STATE{consumers = Cons,
              msg_ttl => Cfg#cfg.msg_ttl,
              delivery_limit => Cfg#cfg.delivery_limit,
              acquired_limit => Cfg#cfg.acquired_limit,
+             consumer_resume_timeout_max =>
+                 State#?STATE.resume#resume.timeout_max,
              consumer_disconnected_timeout => Cfg#cfg.consumer_disconnected_timeout,
              delayed_retry => Cfg#cfg.delayed_retry},
     SacOverview = case active_consumer(Cons) of
@@ -1938,6 +2058,11 @@ overview(#?STATE{consumers = Cons,
                  config => Conf,
                  num_consumers => map_size(Cons),
                  num_active_consumers => query_consumer_count(State),
+                 num_detached_consumers =>
+                     maps:size(maps:filter(fun (_, #consumer{status = S}) ->
+                                                   is_tuple(S) andalso
+                                                   element(1, S) == detached
+                                           end, Cons)),
                  num_checked_out => num_checked_out(State),
                  num_enqueuers => maps:size(Enqs),
                  num_ready_messages => messages_ready(State),
@@ -2420,6 +2545,8 @@ query_consumers(#?STATE{consumers = Consumers,
                         case Status of
                             {suspected_down, _}  ->
                                 {false, suspected_down};
+                            {detached, _, _}  ->
+                                {false, detached};
                             _ ->
                                 {true, Status}
                         end
@@ -2782,7 +2909,9 @@ maybe_return_all(#{system_time := Ts} = Meta, ConsumerKey,
                                        Consumer1, Reason == down),
             case S1#?STATE.consumers of
                 #{ConsumerKey := _} ->
-                    S2 = release_deferred_claims(ConsumerKey, Consumer, S1),
+                    S2 = forget_resume(ConsumerKey, Consumer,
+                                       release_deferred_claims(ConsumerKey,
+                                                               Consumer, S1)),
                     {S2#?STATE{consumers = maps:remove(ConsumerKey,
                                                        S2#?STATE.consumers),
                                last_active = Ts},
@@ -3356,7 +3485,8 @@ checkout(#{index := Index} = Meta,
     %% Claimed deferred messages go out before the ready backlog is serviced:
     %% the client asked for these specific messages, so the credit it granted
     %% must reach them rather than being spent on whatever else is queued.
-    {State0, Effects0} = deliver_claimed(Meta, State00, Effects00),
+    {State01, Effects01} = deliver_claimed(Meta, State00, Effects00),
+    {State0, Effects0} = deliver_resumed(Meta, State01, Effects01),
     {#?STATE{cfg = #cfg{dead_letter_handler = DLH},
              dlx = DlxState0} = State1, _ExpiredMsg, Effects1} =
         checkout0(Meta, checkout_one(Meta, false, State0, Effects0), #{}),
@@ -5603,6 +5733,319 @@ handle_waiting_timedout_consumers(Meta, Key, MsgIds, State0) ->
             {State0, ok}
     end.
 
+is_resumable(#consumer{cfg = #consumer_cfg{meta = #{resume := _}}}) ->
+    true;
+is_resumable(#consumer{}) ->
+    false.
+
+is_detached({detached, _, _}) ->
+    true;
+is_detached(_) ->
+    false.
+
+resume_timer(ConsumerKey, ExpiresAt) ->
+    {timer, {consumer_resume_timeout, ConsumerKey}, ExpiresAt, {abs, true}}.
+
+accept_resume(#{resume := #{id := Id, timeout := Timeout},
+                username := Username} = Meta, ConsumerTimeout,
+              #?STATE{cfg = #cfg{consumer_strategy = competing},
+                      resume = #resume{timeout_max = Max}})
+  when is_binary(Id) andalso
+       is_binary(Username) andalso
+       is_integer(Timeout) andalso Timeout > 0 andalso
+       is_integer(Max) andalso Max > 0 ->
+    %% The resume timeout stays below the consumer timeout.
+    case lists:min([Timeout, Max, ConsumerTimeout - 1]) of
+        Effective when Effective > 0 ->
+            Meta#{resume := #{id => Id, timeout => Effective}};
+        _ ->
+            maps:remove(resume, Meta)
+    end;
+accept_resume(Meta, _ConsumerTimeout, _State) ->
+    maps:remove(resume, Meta).
+
+find_resumable(#{resume := #{id := Id}, username := Username},
+               #?STATE{consumers = Consumers,
+                       resume = #resume{ids = Ids}}) ->
+    case Ids of
+        #{{Username, Id} := ConsumerKey}
+          when is_map_key(ConsumerKey, Consumers) ->
+            {ok, ConsumerKey};
+        _ ->
+            error
+    end;
+find_resumable(_Meta, _State) ->
+    error.
+
+register_resume_id(ConsumerKey, #{resume := #{id := Id}, username := Username},
+                   #?STATE{resume = #resume{ids = Ids} = Resume} = State) ->
+    State#?STATE{resume = Resume#resume{ids = Ids#{{Username, Id} => ConsumerKey}}};
+register_resume_id(_ConsumerKey, _Meta, State) ->
+    State.
+
+forget_resume(ConsumerKey,
+              #consumer{cfg = #consumer_cfg{meta = #{resume := #{id := Id},
+                                                     username := Username}}},
+              #?STATE{resume = #resume{ids = Ids0,
+                                       pending = Pending} = Resume} = State) ->
+    Ids = case Ids0 of
+              #{{Username, Id} := ConsumerKey} ->
+                  maps:remove({Username, Id}, Ids0);
+              _ ->
+                  Ids0
+          end,
+    State#?STATE{resume = Resume#resume{ids = Ids,
+                                        pending = maps:remove(ConsumerKey,
+                                                              Pending)}};
+forget_resume(_ConsumerKey, #consumer{}, State) ->
+    State.
+
+set_resume_pending(ConsumerKey, [],
+                   #?STATE{resume = #resume{pending = Pending} = Resume} = State) ->
+    State#?STATE{resume = Resume#resume{pending = maps:remove(ConsumerKey,
+                                                              Pending)}};
+set_resume_pending(ConsumerKey, MsgIds,
+                   #?STATE{resume = #resume{pending = Pending} = Resume} = State) ->
+    State#?STATE{resume = Resume#resume{pending = Pending#{ConsumerKey => MsgIds}}}.
+
+resume_info(#{resume := #{timeout := Timeout}}, Info) ->
+    Info#{resumable => true,
+          resume_timeout => Timeout};
+resume_info(_Meta, Info) ->
+    Info#{resumable => false}.
+
+resume_reply(ConsumerKey, #consumer{cfg = #consumer_cfg{meta = Meta},
+                                    next_msg_id = NextMsgId} = Con,
+             Applied, Dropped, Pending, State) ->
+    Info = resume_info(Meta, consumer_info(ConsumerKey, Con, State)),
+    Info#{resumed => true,
+          applied => Applied,
+          dropped => Dropped,
+          resume_pending => Pending,
+          last_msg_id => NextMsgId - 1}.
+
+detach_consumer(_Meta, _ConsumerKey, #consumer{status = {detached, _, _}},
+                State, Effects) ->
+    {State, Effects};
+detach_consumer(#{system_time := Ts}, ConsumerKey,
+                #consumer{cfg = #consumer_cfg{meta = #{resume :=
+                                                       #{timeout := Timeout}}},
+                          status = Status} = Con0,
+                #?STATE{consumers = Consumers,
+                        resume = #resume{pending = Pending} = Resume} = State0,
+                Effects0) ->
+    ExpiresAt = Ts + Timeout,
+    Con = Con0#consumer{status = {detached, ExpiresAt, Status},
+                        credit = 0,
+                        drain = false},
+    State = State0#?STATE{consumers = Consumers#{ConsumerKey := Con},
+                          resume = Resume#resume{pending =
+                                                 maps:remove(ConsumerKey,
+                                                             Pending)},
+                          last_active = Ts},
+    Effects = consumer_update_active_effects(
+                State, Con, false, detached,
+                [resume_timer(ConsumerKey, ExpiresAt) | Effects0]),
+    {State, Effects}.
+
+resume_consumer(Meta, ConsumerKey, {Tag, Pid}, ConsumerMeta, {Life, Mode},
+                Priority, Timeout, Recover,
+                #?STATE{consumers = Consumers,
+                        cfg = #cfg{resource = QName},
+                        resume = #resume{pending = Pending0}} = State0) ->
+    #consumer{cfg = #consumer_cfg{pid = OldPid, tag = OldTag} = CCfg,
+              status = Status} = Con0 = maps:get(ConsumerKey, Consumers),
+    case OldPid == Pid andalso not is_detached(Status) of
+        true ->
+            %% The same resume, applied again after a leader change.
+            Pending = maps:get(ConsumerKey, Pending0, []),
+            {State0,
+             {ok, resume_reply(ConsumerKey, Con0, [], [], Pending, State0)}, []};
+        false ->
+            TakeoverEffects =
+                case is_detached(Status) of
+                    true ->
+                        [];
+                    false ->
+                        [{send_msg, OldPid,
+                          {consumer_taken_over, QName, OldTag}, ra_event}]
+                end,
+            Con1 = Con0#consumer{cfg = CCfg#consumer_cfg{pid = Pid,
+                                                         tag = Tag,
+                                                         meta = ConsumerMeta,
+                                                         credit_mode = Mode,
+                                                         lifetime = Life,
+                                                         priority = Priority,
+                                                         timeout = Timeout},
+                                 status = up,
+                                 timed_out_msg_ids = [],
+                                 credit = included_credit(Mode),
+                                 delivery_count = initial_delivery_count(Mode),
+                                 drain = false},
+            State1 = State0#?STATE{consumers = Consumers#{ConsumerKey := Con1}},
+            {State2, Applied, Pending, Dropped, Effects1} =
+                recover_consumer(Meta, ConsumerKey, Recover, State1,
+                                 TakeoverEffects),
+            Con2 = maps:get(ConsumerKey, State2#?STATE.consumers),
+            State = register_resume_id(
+                      ConsumerKey, ConsumerMeta,
+                      set_resume_pending(ConsumerKey, Pending,
+                                         update_or_remove_con(Meta, ConsumerKey,
+                                                              Con2, State2))),
+            Reply = {ok, resume_reply(ConsumerKey, Con2, Applied, Dropped,
+                                      Pending, State)},
+            Effects = [{monitor, process, Pid},
+                       {timer, {consumer_resume_timeout, ConsumerKey}, infinity}
+                       | Effects1],
+            checkout(Meta, State0, State, Effects, Reply)
+    end.
+
+%% Messages with a pending transactional settlement stay with their
+%% transaction.
+recover_consumer(Meta, ConsumerKey, Recover, State0, Effects0) ->
+    {Outcomes0, Held0} = case Recover of
+                             #{incarnation := ConsumerKey,
+                               outcomes := O,
+                               held := H} ->
+                                 {O, H};
+                             _ ->
+                                 {[], []}
+                         end,
+    Settling = settling_msg_ids(ConsumerKey, State0),
+    #consumer{checked_out = Checked0} =
+        maps:get(ConsumerKey, State0#?STATE.consumers),
+    Outcomes = [{Id, O} || {Id, O} <- Outcomes0,
+                           is_map_key(Id, Checked0),
+                           not is_map_key(Id, Settling)],
+    {State1, Effects1} =
+        lists:foldl(fun ({MsgId, Outcome}, {S, E}) ->
+                            apply_resume_outcome(Meta, ConsumerKey, MsgId,
+                                                 Outcome, S, E)
+                    end, {State0, Effects0}, Outcomes),
+    Held = [Id || Id <- lists:usort(Held0),
+                  is_map_key(Id, Checked0),
+                  not is_map_key(Id, Settling),
+                  not lists:keymember(Id, 1, Outcomes)],
+    {State2, Pending, Dropped, Effects2} =
+        hold_resumed(Meta, ConsumerKey, Held, State1, Effects1),
+    #consumer{checked_out = Checked2} = Con2 =
+        maps:get(ConsumerKey, State2#?STATE.consumers),
+    Rest = [Id || Id <- lists:sort(maps:keys(Checked2)),
+                  not lists:member(Id, Pending),
+                  not is_map_key(Id, Settling)],
+    {State3, Effects3} = return_multiple(Meta, ConsumerKey, Con2, Rest, true,
+                                         #{}, Effects2, State2),
+    {State3, [Id || {Id, _} <- Outcomes], Pending, Dropped, Effects3}.
+
+apply_resume_outcome(Meta, ConsumerKey, MsgId, Outcome, State0, Effects0) ->
+    Con = maps:get(ConsumerKey, State0#?STATE.consumers),
+    case Outcome of
+        accepted ->
+            complete(Meta, ConsumerKey, [MsgId], Con, State0, Effects0);
+        rejected ->
+            discard_msgs(Meta, ConsumerKey, Con, [MsgId], true, #{},
+                         State0, Effects0);
+        released ->
+            return_multiple(Meta, ConsumerKey, Con, [MsgId], false, #{},
+                            Effects0, State0);
+        {modified, DeliveryFailed, false, Anns} ->
+            return_multiple(Meta, ConsumerKey, Con, [MsgId], DeliveryFailed,
+                            Anns, Effects0, State0);
+        {modified, DeliveryFailed, true, Anns} ->
+            discard_msgs(Meta, ConsumerKey, Con, [MsgId], DeliveryFailed, Anns,
+                         State0, Effects0)
+    end.
+
+%% A held delivery is the same delivery attempt, so it counts as acquired
+%% again but not as failed. Its consumer timeout starts again.
+hold_resumed(#{system_time := Ts} = Meta, ConsumerKey, MsgIds,
+             #?STATE{cfg = #cfg{dead_letter_handler = DLH} = Cfg} = State0,
+             Effects0) ->
+    lists:foldl(
+      fun (MsgId, {S0, Pending, Dropped, E0}) ->
+              #consumer{checked_out = Checked,
+                        cfg = #consumer_cfg{timeout = Timeout}} = Con =
+                  maps:get(ConsumerKey, S0#?STATE.consumers),
+              ?C_MSG(Msg0) = maps:get(MsgId, Checked),
+              Msg = update_msg_header(acquired_count, fun incr/1, 1, Msg0),
+              case is_limit_exceeded(get_msg_header(Msg), Cfg) of
+                  true ->
+                      #?STATE{dlx = DlxState0,
+                              reclaimable_bytes = Recl} = S0,
+                      {DlxState, Retained, DlxEffects} =
+                          discard_or_dead_letter([Msg], delivery_limit, DLH,
+                                                 DlxState0),
+                      S1 = S0#?STATE{dlx = DlxState,
+                                     reclaimable_bytes = Recl - Retained},
+                      {S, E} = complete(Meta, ConsumerKey, [MsgId], Con, S1, E0),
+                      {S, Pending, Dropped ++ [MsgId], E ++ DlxEffects};
+                  false ->
+                      Con1 = Con#consumer{checked_out =
+                                          Checked#{MsgId := ?C_MSG(Ts + Timeout,
+                                                                   Msg)}},
+                      Consumers = S0#?STATE.consumers,
+                      {S0#?STATE{consumers = Consumers#{ConsumerKey := Con1}},
+                       Pending ++ [MsgId], Dropped, E0}
+              end
+      end, {State0, [], [], Effects0}, MsgIds).
+
+discard_msgs(Meta, ConsumerKey, #consumer{checked_out = Checked} = Con, MsgIds,
+             DeliveryFailed, Anns,
+             #?STATE{cfg = #cfg{dead_letter_handler = DLH},
+                     reclaimable_bytes = Recl,
+                     dlx = DlxState0} = State0, Effects0) ->
+    Msgs = [incr_msg_headers(Msg, DeliveryFailed, Anns)
+            || Id <- MsgIds, ?C_MSG(Msg) <- [maps:get(Id, Checked, undefined)]],
+    {DlxState, Retained, DlxEffects} =
+        discard_or_dead_letter(Msgs, rejected, DLH, DlxState0),
+    State1 = State0#?STATE{dlx = DlxState,
+                           reclaimable_bytes = Recl - Retained},
+    complete(Meta, ConsumerKey, MsgIds, Con, State1, Effects0 ++ DlxEffects).
+
+deliver_resumed(_Meta, #?STATE{resume = #resume{pending = Pending}} = State,
+                Effects)
+  when map_size(Pending) =:= 0 ->
+    {State, Effects};
+deliver_resumed(Meta, #?STATE{resume = #resume{pending = Pending0}} = State0,
+                Effects0) ->
+    maps:fold(
+      fun (ConsumerKey, MsgIds0, {S0, E0}) ->
+              case S0#?STATE.consumers of
+                  #{ConsumerKey := #consumer{status = up,
+                                             credit = Credit,
+                                             delivery_count = DelCnt,
+                                             checked_out = Checked} = Con0}
+                    when Credit > 0 ->
+                      MsgIds1 = [Id || Id <- MsgIds0, is_map_key(Id, Checked)],
+                      {Send, Rest} = lists:split(min(Credit, length(MsgIds1)),
+                                                 MsgIds1),
+                      Msgs = [{Id, Msg} || Id <- Send,
+                                           ?C_MSG(Msg) <- [maps:get(Id, Checked)]],
+                      N = length(Msgs),
+                      Con = Con0#consumer{credit = Credit - N,
+                                          delivery_count = add(DelCnt, N)},
+                      S1 = set_resume_pending(
+                             ConsumerKey, Rest,
+                             update_or_remove_con(Meta, ConsumerKey, Con, S0)),
+                      case Msgs of
+                          [] ->
+                              {S1, E0};
+                          _ ->
+                              {S1, E0 ++ [delivery_effect(ConsumerKey, Msgs, S1)]}
+                      end;
+                  #{ConsumerKey := _} ->
+                      {S0, E0};
+                  _ ->
+                      {set_resume_pending(ConsumerKey, [], S0), E0}
+              end
+      end, {State0, Effects0}, maps:iterator(Pending0, ordered)).
+
+update_consumer_status(timeout, #consumer{status = {detached, ExpiresAt,
+                                                     Status}} = C)
+  when is_atom(Status) ->
+    C#consumer{status = {detached, ExpiresAt, {timeout, Status}}};
+update_consumer_status(timeout, #consumer{status = {detached, _, _}} = C) ->
+    C;
 update_consumer_status(suspected_down, #consumer{status = Status} = C)
   when is_atom(Status) ->
     C#consumer{status = {suspected_down, Status}};

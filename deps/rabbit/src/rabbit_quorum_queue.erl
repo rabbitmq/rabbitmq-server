@@ -730,6 +730,8 @@ gather_policy_config(Q, IsQueueDeclaration) ->
     MaxBytes = args_policy_lookup(<<"max-length-bytes">>, fun min/2, Q),
     DeliveryLimit = get_delivery_limit(Q, IsQueueDeclaration),
     AcquiredLimit = get_acquired_limit(Q),
+    ResumeTimeoutMax = args_policy_lookup(<<"consumer-resume-timeout-max">>,
+                                          fun min/2, Q),
     Expires = args_policy_lookup(<<"expires">>, fun min/2, Q),
     MsgTTL = args_policy_lookup(<<"message-ttl">>, fun min/2, Q),
     DeadLetterHandler = dead_letter_handler(Q, Overflow),
@@ -740,6 +742,10 @@ gather_policy_config(Q, IsQueueDeclaration) ->
       max_bytes => MaxBytes,
       delivery_limit => DeliveryLimit,
       acquired_limit => AcquiredLimit,
+      consumer_resume_timeout_max => case ResumeTimeoutMax of
+                                         undefined -> 0;
+                                         _ -> ResumeTimeoutMax
+                                     end,
       overflow_strategy => Overflow,
       expires => Expires,
       msg_ttl => MsgTTL,
@@ -931,6 +937,7 @@ capabilities() ->
                           <<"x-member-placement-tag">>,
                           <<"x-delivery-limit">>,
                           <<"x-acquired-limit">>,
+                          <<"x-consumer-resume-timeout-max">>,
                           <<"x-message-ttl">>,
                           <<"x-queue-leader-locator">>,
                           <<"x-consumer-disconnected-timeout">>,
@@ -1867,7 +1874,7 @@ consume(Q, Spec, QState0) when ?amqqueue_is_quorum(Q) ->
     %% argument
     Timeout = maps:get(timeout, Spec),
 
-    ConsumerMeta = #{ack => AckRequired,
+    ConsumerMeta0 = #{ack => AckRequired,
                      prefetch => Prefetch,
                      args => Args,
                      username => ActingUser,
@@ -1876,6 +1883,7 @@ consume(Q, Spec, QState0) when ?amqqueue_is_quorum(Q) ->
                      %% We are >= 4.3.0 and can handle link state properties
                      %% in credit_reply
                      link_state_properties => true},
+    ConsumerMeta = maps:merge(ConsumerMeta0, maps:with([resume, recover], Spec)),
     case rabbit_fifo_client:checkout(ConsumerTag, Mode, ConsumerMeta, QState0) of
         {ok, Infos, QState} ->
             %% this info key was added in QQ v8
@@ -1897,7 +1905,7 @@ consume(Q, Spec, QState0) when ?amqqueue_is_quorum(Q) ->
                     rabbit_queue_type_util:notify_consumer_created(
                       ChPid, ConsumerTag, ExclusiveConsume, AckRequired,
                       QName, Prefetch, Args, none, ActingUser),
-                    {ok, QState};
+                    consume_result(Spec, Infos, QState);
                 false ->
                     rabbit_core_metrics:consumer_created(ChPid, ConsumerTag,
                                                          ExclusiveConsume,
@@ -1907,11 +1915,21 @@ consume(Q, Spec, QState0) when ?amqqueue_is_quorum(Q) ->
                     rabbit_queue_type_util:notify_consumer_created(
                       ChPid, ConsumerTag, ExclusiveConsume, AckRequired,
                       QName, Prefetch, Args, none, ActingUser),
-                    {ok, QState}
+                    consume_result(Spec, Infos, QState)
             end;
         Err ->
             consume_error(Err, QName)
     end.
+
+%% A version 9 machine ignores the resume request and replies without the
+%% resume fields, so the consumer is then not resumable.
+consume_result(#{resume := _}, Infos, QState) ->
+    {ok, QState, maps:merge(#{resumable => false},
+                            maps:with([key, resumable, resume_timeout, resumed,
+                                       applied, dropped, resume_pending],
+                                      Infos))};
+consume_result(_Spec, _Infos, QState) ->
+    {ok, QState}.
 
 consume_error({error, Reason}, QName) ->
     {error, internal_error,

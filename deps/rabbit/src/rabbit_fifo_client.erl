@@ -68,7 +68,9 @@
 -record(consumer, {key :: rabbit_fifo:consumer_key(),
                    % status = up :: up | cancelled,
                    last_msg_id :: seq() | -1 | undefined,
-                   ack = false :: boolean()
+                   ack = false :: boolean(),
+                   %% ids of a resumed consumer that are sent again
+                   resuming = [] :: [seq()]
                   }).
 
 -record(cfg, {servers = [] :: [ra:server_id()],
@@ -637,6 +639,9 @@ checkout(ConsumerTag, CreditMode, #{} = Meta,
     case try_process_command(Servers, Cmd, State0) of
         {ok, {ok, Reply}, Leader} ->
             LastMsgId = case Reply of
+                            #{resumed := true,
+                              last_msg_id := Last} ->
+                                Last;
                             #{num_checked_out := NumChecked,
                               next_msg_id := NextMsgId} ->
                                 case NumChecked > 0 of
@@ -653,11 +658,13 @@ checkout(ConsumerTag, CreditMode, #{} = Meta,
                                 end
                         end,
             ConsumerKey = maps:get(key, Reply, ConsumerId),
+            Resuming = maps:get(resume_pending, Reply, []),
             SDels = maps:update_with(ConsumerTag,
                                      fun (C) -> C#consumer{ack = Ack} end,
                                      #consumer{key = ConsumerKey,
                                                last_msg_id = LastMsgId,
-                                               ack = Ack},
+                                               ack = Ack,
+                                               resuming = Resuming},
                                      CDels0),
             {ok, Reply, State0#state{leader = Leader,
                                      consumers = SDels}};
@@ -1307,13 +1314,36 @@ handle_delivery(QName, Leader, {delivery, Tag, [{FstId, _} | _] = IdMsgs},
                     Cons = update_consumer(Tag, LastId, C, CDels0),
                     maybe_auto_ack(Ack, XDel, State0#state{consumers = Cons})
             end;
-        #consumer{last_msg_id = Prev}
+        #consumer{last_msg_id = Prev,
+                  resuming = Resuming} = C
           when FstId =< Prev ->
-            case lists:dropwhile(fun({Id, _}) -> Id =< Prev end, IdMsgs) of
+            {Resumed, IdMsgs1} = lists:partition(
+                                   fun({Id, _}) -> lists:member(Id, Resuming) end,
+                                   IdMsgs),
+            {ok, State1, Actions1} =
+                case Resumed of
+                    [] ->
+                        {ok, State0, []};
+                    _ ->
+                        ResumedIds = [Id || {Id, _} <- Resumed],
+                        Cons = maps:update(
+                                 Tag, C#consumer{resuming = Resuming -- ResumedIds},
+                                 CDels0),
+                        RDel = {deliver, Tag, Ack,
+                                transform_msgs(QName, QRef, Resumed)},
+                        maybe_auto_ack(Ack, RDel, State0#state{consumers = Cons})
+                end,
+            case lists:dropwhile(fun({Id, _}) -> Id =< Prev end, IdMsgs1) of
                 [] ->
-                    {ok, State0, []};
+                    {ok, State1, Actions1};
                 IdMsgs2 ->
-                    handle_delivery(QName, Leader, {delivery, Tag, IdMsgs2}, State0)
+                    case handle_delivery(QName, Leader, {delivery, Tag, IdMsgs2},
+                                         State1) of
+                        {ok, State2, Actions2} ->
+                            {ok, State2, Actions1 ++ Actions2};
+                        Err ->
+                            Err
+                    end
             end;
         C when FstId =:= 0 ->
             % the very first delivery
