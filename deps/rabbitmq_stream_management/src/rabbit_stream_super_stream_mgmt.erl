@@ -58,13 +58,19 @@ is_authorized(ReqData, Context) ->
 
 accept_content(ReqData0, #context{user = User} = Context) ->
     VHost = rabbit_mgmt_util:id(vhost, ReqData0),
-    Name = rabbit_mgmt_util:id(name, ReqData0),
-    case rabbit_stream_utils:check_super_stream_permitted(VHost, Name, User) of
+    case rabbit_stream_utils:enforce_correct_name(
+           rabbit_mgmt_util:id(name, ReqData0)) of
+        {ok, Name} ->
+            case rabbit_stream_utils:check_super_stream_permitted(VHost, Name, User) of
+                error ->
+                    rabbit_web_dispatch_access_control:not_authorised(
+                      <<"Access refused.">>, ReqData0, Context);
+                ok ->
+                    maybe_create_super_stream(ReqData0, Context, VHost, Name)
+            end;
         error ->
-            rabbit_web_dispatch_access_control:not_authorised(
-              <<"Access refused.">>, ReqData0, Context);
-        ok ->
-            maybe_create_super_stream(ReqData0, Context, VHost, Name)
+            rabbit_mgmt_util:bad_request(<<"Invalid super stream name">>,
+                                         ReqData0, Context)
     end.
 
 maybe_create_super_stream(ReqData0, Context, VHost, Name) ->
