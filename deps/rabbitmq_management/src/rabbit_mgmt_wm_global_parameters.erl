@@ -11,6 +11,7 @@
 -export([variances/2]).
 -export([basic/0]).
 
+-include_lib("rabbit_common/include/rabbit.hrl").
 -include_lib("rabbitmq_management_agent/include/rabbit_mgmt_records.hrl").
 
 %%--------------------------------------------------------------------
@@ -24,8 +25,15 @@ variances(Req, Context) ->
 content_types_provided(ReqData, Context) ->
    {rabbit_mgmt_util:responder_map(to_json), ReqData, Context}.
 
-to_json(ReqData, Context) ->
-    rabbit_mgmt_util:reply_list(basic(), ReqData, Context).
+to_json(ReqData, Context = #context{user = #user{tags = Tags}}) ->
+    Params = case rabbit_access_control:is_admin(Tags) of
+                 true  -> basic();
+                 false -> [P || P <- basic(),
+                                not rabbit_mgmt_wm_global_parameter:requires_administrator_for_reads(
+                                      rabbit_data_coercion:to_binary(
+                                        proplists:get_value(name, P)))]
+             end,
+    rabbit_mgmt_util:reply_list(Params, ReqData, Context).
 
 is_authorized(ReqData, Context) ->
     rabbit_mgmt_util:is_authorized_global_parameters(ReqData, Context).
