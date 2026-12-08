@@ -220,6 +220,8 @@ all_tests() -> [
     definitions_multipart_body_size_limit_test,
     publish_accept_json_test,
     publish_fail_test,
+    publish_input_limits_test,
+    node_name_length_test,
     publish_base64_test,
     publish_unrouted_test,
     publish_memory_alarm_test,
@@ -4061,6 +4063,31 @@ publish_accept_json_test(Config) ->
                                     {encoding, auto}], ?OK),
     assert_item(Msg, Msg3),
     http_delete(Config, "/queues/%2F/publish_accept_json_test", {group, '2xx'}),
+    passed.
+
+publish_input_limits_test(Config) ->
+    Msg = fun(RK, Props) ->
+                  [{routing_key,      RK},
+                   {properties,       Props},
+                   {payload,          <<"x">>},
+                   {payload_encoding, <<"string">>}]
+          end,
+    Path = "/exchanges/%2F/amq.default/publish",
+    http_post(Config, Path, Msg(binary:copy(<<"a">>, 256), #{}), ?BAD_REQUEST),
+    http_post(Config, Path, Msg(<<"q">>, #{headers => #{<<"CC">> => [binary:copy(<<"a">>, 16385)]}}),
+              ?BAD_REQUEST),
+    http_post(Config, Path, Msg(<<"q">>, #{headers => #{<<"BCC">> => [binary:copy(<<"a">>, 16385)]}}),
+              ?BAD_REQUEST),
+    http_post(Config, Path, Msg(binary:copy(<<"a">>, 255), #{}), ?OK),
+    passed.
+
+node_name_length_test(Config) ->
+    http_put(Config, "/exchanges/%2F/node_name_length_x",
+             [{type, <<"direct">>}, {node, binary:copy(<<"a">>, 256)}],
+             ?BAD_REQUEST),
+    http_put(Config, "/exchanges/%2F/node_name_length_x",
+             [{type, <<"direct">>}, {node, binary:copy(<<"a">>, 1021)}],
+             ?BAD_REQUEST),
     passed.
 
 publish_fail_test(Config) ->
