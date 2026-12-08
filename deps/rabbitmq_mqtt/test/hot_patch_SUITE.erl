@@ -29,7 +29,7 @@ all() ->
 
 groups() ->
     [
-     {tests, [], [
+     {tests, [sequence], [
                   patch_with_live_connection,
                   restart_keeps_patch
                  ]}
