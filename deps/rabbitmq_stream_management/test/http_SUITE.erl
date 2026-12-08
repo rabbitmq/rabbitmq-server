@@ -29,6 +29,7 @@ groups() ->
                                stream_management,
                                create_super_stream,
                                create_super_stream_requires_configure_permission,
+                               create_super_stream_name_with_cr_lf,
                                create_super_stream_partition_limits,
                                create_super_stream_binding_keys_limit,
                                stream_tracking_requires_vhost_access,
@@ -184,6 +185,29 @@ create_super_stream_requires_configure_permission(Config) ->
     http_put(Config, "/stream/super-streams/%2F/allowed-stream",
              #{partitions => 3},
              {group, '2xx'}),
+    rabbit_ct_broker_helpers:delete_user(Config, User),
+    ok.
+
+create_super_stream_name_with_cr_lf(Config) ->
+    User = <<"limited-configure">>,
+    Pass = <<"limited-configure">>,
+    rabbit_ct_broker_helpers:add_user(Config, User, Pass),
+    rabbit_ct_broker_helpers:set_user_tags(Config, 0, User, [management]),
+    rabbit_ct_broker_helpers:set_permissions(Config, User, <<"/">>,
+                                             <<"^(?!secret).*">>, <<".*">>, <<".*">>),
+    http_put(Config, "/stream/super-streams/%2F/%0Asecret",
+             #{partitions => 2},
+             User, Pass,
+             ?NOT_AUTHORISED),
+    http_put(Config, "/stream/super-streams/%2F/%0D%0Asecret",
+             #{partitions => 2},
+             User, Pass,
+             ?NOT_AUTHORISED),
+    http_put(Config, "/stream/super-streams/%2F/open%0Aname",
+             #{partitions => 2},
+             User, Pass,
+             {group, '2xx'}),
+    http_delete(Config, "/exchanges/%2F/openname", {group, '2xx'}),
     rabbit_ct_broker_helpers:delete_user(Config, User),
     ok.
 
