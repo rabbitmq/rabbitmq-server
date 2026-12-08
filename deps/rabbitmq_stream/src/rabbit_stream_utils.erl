@@ -87,10 +87,15 @@ check_name(_Name) ->
 -spec write_messages(rabbit_stream_core:command_version(), pid(),
                      undefined | binary(), byte(),
                      integer(), binary(), non_neg_integer(), binary()) ->
-    [integer()].
+    {Written :: non_neg_integer(), Rejected :: [integer()]}.
+write_messages(Version, ClusterLeader, PublisherRef, PublisherId, InternalId,
+               Messages, MaxUncompressedSize, Stream) ->
+    write_messages(Version, ClusterLeader, PublisherRef, PublisherId, InternalId,
+                   Messages, MaxUncompressedSize, Stream, 0).
+
 write_messages(_Version, _ClusterLeader, _PublisherRef, _PublisherId, _InternalId, <<>>,
-               _MaxUncompressedSize, _Stream) ->
-    [];
+               _MaxUncompressedSize, _Stream, Written) ->
+    {Written, []};
 write_messages(?VERSION_1 = V, ClusterLeader,
                PublisherRef,
                PublisherId,
@@ -100,9 +105,9 @@ write_messages(?VERSION_1 = V, ClusterLeader,
                  MessageSize:31,
                  Message:MessageSize/binary,
                  Rest/binary>>,
-               MaxUncompressedSize, Stream) ->
+               MaxUncompressedSize, Stream, Written) ->
     write_messages0(V, ClusterLeader, PublisherRef, PublisherId, InternalId,
-                    PublishingId, Message, Rest, MaxUncompressedSize, Stream);
+                    PublishingId, Message, Rest, MaxUncompressedSize, Stream, Written);
 write_messages(?VERSION_1 = V, ClusterLeader,
                PublisherRef,
                PublisherId,
@@ -116,21 +121,22 @@ write_messages(?VERSION_1 = V, ClusterLeader,
                  BatchSize:32,
                  Batch:BatchSize/binary,
                  Rest/binary>>,
-               MaxUncompressedSize, Stream) ->
+               MaxUncompressedSize, Stream, Written) ->
     case validate_compressed_sub_batch(CompressionType, MessageCount,
                                        UncompressedSize, BatchSize,
                                        MaxUncompressedSize) of
         ok ->
             Data = {batch, MessageCount, CompressionType, UncompressedSize, Batch},
             write_messages0(V, ClusterLeader, PublisherRef, PublisherId, InternalId,
-                            PublishingId, Data, Rest, MaxUncompressedSize, Stream);
+                            PublishingId, Data, Rest, MaxUncompressedSize, Stream,
+                            Written);
         {error, Reason} ->
             ?LOG_WARNING("Rejecting sub-entry batch published to stream '~ts' "
                          "by publisher ~tp: ~tp. The rest of the publish "
                          "frame is rejected as well to avoid a gap in the "
                          "publishing ID sequence.",
                          [Stream, PublisherId, Reason]),
-            [PublishingId | reject_remaining(V, Rest)]
+            {Written, [PublishingId | reject_remaining(V, Rest)]}
     end;
 write_messages(?VERSION_2 = V, ClusterLeader,
                PublisherRef,
@@ -142,9 +148,9 @@ write_messages(?VERSION_2 = V, ClusterLeader,
                  MessageSize:31,
                  Message:MessageSize/binary,
                  Rest/binary>>,
-               MaxUncompressedSize, Stream) ->
+               MaxUncompressedSize, Stream, Written) ->
     write_messages0(V, ClusterLeader, PublisherRef, PublisherId, InternalId,
-                    PublishingId, Message, Rest, MaxUncompressedSize, Stream);
+                    PublishingId, Message, Rest, MaxUncompressedSize, Stream, Written);
 write_messages(?VERSION_2 = V, ClusterLeader,
                PublisherRef,
                PublisherId,
@@ -155,12 +161,13 @@ write_messages(?VERSION_2 = V, ClusterLeader,
                  MessageSize:31,
                  Message:MessageSize/binary,
                  Rest/binary>>,
-               MaxUncompressedSize, Stream) ->
+               MaxUncompressedSize, Stream, Written) ->
     write_messages0(V, ClusterLeader, PublisherRef, PublisherId, InternalId,
-                    PublishingId, {FilterValue, Message}, Rest, MaxUncompressedSize, Stream).
+                    PublishingId, {FilterValue, Message}, Rest, MaxUncompressedSize, Stream,
+                    Written).
 
 write_messages0(Vsn, ClusterLeader, PublisherRef, PublisherId, InternalId, PublishingId, Data,
-                Rest, MaxUncompressedSize, Stream) ->
+                Rest, MaxUncompressedSize, Stream, Written) ->
     Corr = case PublisherRef of
                undefined ->
                    %% we add the internal ID to detect late confirms from a stale publisher
@@ -172,7 +179,7 @@ write_messages0(Vsn, ClusterLeader, PublisherRef, PublisherId, InternalId, Publi
            end,
     ok = osiris:write(ClusterLeader, PublisherRef, Corr, Data),
     write_messages(Vsn, ClusterLeader, PublisherRef, PublisherId, InternalId, Rest,
-                   MaxUncompressedSize, Stream).
+                   MaxUncompressedSize, Stream, Written + 1).
 
 %% Only the ?VERSION_1 compressed sub-batch shape is validated, so only that shape
 %% (and the plain ?VERSION_1 entry it can be interleaved with) can appear here.
