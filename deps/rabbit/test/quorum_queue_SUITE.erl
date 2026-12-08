@@ -4030,6 +4030,7 @@ delete_member(Config) ->
     ?assertEqual({'queue.declare_ok', QQ, 0, 0},
                  declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>}])),
     ?awaitMatch(NServers, count_online_nodes(Server, <<"/">>, QQ), ?DEFAULT_AWAIT),
+    await_cluster_change_permitted(Server, QQ),
     ?assertEqual(ok,
                  rpc:call(Server, rabbit_queue_type_ra, delete_member,
                           [<<"/">>, QQ, Server])).
@@ -4042,6 +4043,7 @@ delete_member_not_a_member(Config) ->
     ?assertEqual({'queue.declare_ok', QQ, 0, 0},
                  declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>}])),
     ?awaitMatch(NServers, count_online_nodes(Server, <<"/">>, QQ), ?DEFAULT_AWAIT),
+    await_cluster_change_permitted(Server, QQ),
     ?assertEqual(ok,
                  rpc:call(Server, rabbit_queue_type_ra, delete_member,
                           [<<"/">>, QQ, Server])),
@@ -4067,6 +4069,7 @@ delete_member_member_already_deleted_(Config) ->
     ?assertEqual({'queue.declare_ok', QQ, 0, 0},
                  declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>}])),
     ?awaitMatch(NServers, count_online_nodes(Server, <<"/">>, QQ), ?DEFAULT_AWAIT),
+    await_cluster_change_permitted(Server, QQ),
     ServerId = {RaName, Server},
     ServerId2 = {RaName, Server2},
     %% use are APU directory to simulate situation where the ra:remove_server/2
@@ -4170,6 +4173,7 @@ delete_member_during_node_down(Config) ->
     ?assertEqual({'queue.declare_ok', QQ, 0, 0},
                  declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>}])),
     ?awaitMatch(2, count_online_nodes(Server, <<"/">>, QQ), ?DEFAULT_AWAIT),
+    await_cluster_change_permitted(Server, QQ),
     ?assertEqual(ok, rpc:call(Server, rabbit_quorum_queue, delete_member,
                               [<<"/">>, QQ, Remove])),
 
@@ -7929,6 +7933,26 @@ count_online_nodes(Server, VHost, Q0) ->
     QNameRes = rabbit_misc:r(VHost, queue, Q0),
     Info = rpc:call(Server, rabbit_quorum_queue, infos, [QNameRes, [online]]),
     length(proplists:get_value(online, Info, [])).
+
+%% A new leader rejects membership changes until it has committed an entry
+%% in its term.
+await_cluster_change_permitted(Server, QQ) ->
+    RaName = ra_name(QQ),
+    rabbit_ct_helpers:await_condition(
+      fun() ->
+              case rpc:call(Server, ra, members, [{RaName, Server}]) of
+                  {ok, _, {_, LeaderNode} = Leader} ->
+                      case rpc:call(LeaderNode, ra, member_overview, [Leader]) of
+                          {ok, #{leader_id := Leader,
+                                 cluster_change_permitted := true}, _} ->
+                              true;
+                          _ ->
+                              false
+                      end;
+                  _ ->
+                      false
+              end
+      end).
 
 %% Delayed retry tests
 
