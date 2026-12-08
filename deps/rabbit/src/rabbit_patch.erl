@@ -17,9 +17,9 @@
 %% environment as it is: `upgrade_app/2' would reset it to the `.app'
 %% defaults because RabbitMQ sets its configuration at runtime.
 %%
-%% Once the upgrade succeeds the directory is recorded in the applied
-%% patches file (see `rabbit_boot'), which is read on the next start. The
-%% file is checked for writability before any code is touched.
+%% Once the code path has switched, the directory is recorded in the
+%% applied patches file (see `rabbit_boot'), which is read on the next
+%% start. The file is checked for writability before any code is touched.
 
 -module(rabbit_patch).
 
@@ -122,19 +122,36 @@ upgrade(App, NewVsn, Dir, Script) ->
     end.
 
 upgrade(App, NewVsn, Dir, Script, AppSpec, Staged) ->
+    case eval_upgrade(App, NewVsn, Dir, Script, Staged) of
+        {switched, Res, EnvBefore} ->
+            %% Commit outside the `catch' that discards the temporary
+            %% file. `eval_script/5' has already switched the code path,
+            %% so a later failure must leave the patch recorded.
+            case rabbit_boot:commit_patches(Staged) of
+                ok ->
+                    applied(AppSpec, EnvBefore, Res);
+                {error, Reason} ->
+                    {error, {upgrade_applied, Reason}}
+            end;
+        Other ->
+            Other
+    end.
+
+eval_upgrade(App, NewVsn, Dir, Script, Staged) ->
     try
         EnvBefore = application_controller:prep_config_change(),
         case release_handler_1:eval_script(Script, [],
                                            [{App, NewVsn, Dir}],
                                            [{App, NewVsn, Dir}], []) of
             {ok, _Unpurged} = Res ->
-                ok = application_controller:change_application_data(
-                       [AppSpec], current_config()),
-                _ = application_controller:config_change(EnvBefore),
-                case rabbit_boot:commit_patches(Staged) of
-                    ok              -> Res;
-                    {error, _} = Err -> Err
-                end;
+                {switched, Res, EnvBefore};
+            %% Returned only after `point_of_no_return'. The environment
+            %% is left for the restarted node to load.
+            restart_emulator = Res ->
+                {switched, Res, restart_emulator};
+            %% An instruction failed after `point_of_no_return'.
+            {'EXIT', Reason} ->
+                {switched, {error, {upgrade_applied, Reason}}, no_env};
             Other ->
                 ok = rabbit_boot:discard_patches(Staged),
                 Other
@@ -144,6 +161,16 @@ upgrade(App, NewVsn, Dir, Script, AppSpec, Staged) ->
             ok = rabbit_boot:discard_patches(Staged),
             erlang:raise(Class, Exception, Stacktrace)
     end.
+
+applied(_AppSpec, restart_emulator, restart_emulator = Res) ->
+    Res;
+applied(_AppSpec, no_env, Res) ->
+    Res;
+applied(AppSpec, EnvBefore, Res) ->
+    ok = application_controller:change_application_data(
+           [AppSpec], current_config()),
+    _ = application_controller:config_change(EnvBefore),
+    Res.
 
 %% `change_application_data/2' replaces the whole configuration of the
 %% application controller and resets the environment of the upgraded

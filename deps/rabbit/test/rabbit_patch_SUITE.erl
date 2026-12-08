@@ -29,11 +29,23 @@
 
 all() ->
     [
+     {group, local},
      {group, single_node}
     ].
 
 groups() ->
     [
+     %% No broker: the cases call `rabbit_patch' on this node.
+     {local, [], [
+                  upgrade_records_directory,
+                  restart_emulator_is_recorded,
+                  exit_after_point_of_no_return_is_recorded,
+                  overlapping_upgrades_keep_both_directories,
+                  killed_caller_still_commits,
+                  ambiguous_directory_is_refused,
+                  unlistable_ebin_is_not_ambiguous,
+                  bad_directory_name_is_refused
+                 ]},
      {single_node, [], [
                         installed_version_runs,
                         upgrade_changes_code_and_keeps_env,
@@ -50,12 +62,7 @@ groups() ->
                         upgrade_after_restart,
                         restart_ignores_patches_of_other_version,
                         upgrade_drops_patches_of_other_version,
-                        restart_fails_on_invalid_file,
-                        overlapping_upgrades_keep_both_directories,
-                        killed_caller_still_commits,
-                        ambiguous_directory_is_refused,
-                        unlistable_ebin_is_not_ambiguous,
-                        bad_directory_name_is_refused
+                        restart_fails_on_invalid_file
                        ]}
     ].
 
@@ -70,6 +77,12 @@ init_per_suite(Config) ->
 end_per_suite(Config) ->
     rabbit_ct_helpers:run_teardown_steps(Config).
 
+init_per_group(local, Config) ->
+    PrivDir = ?config(priv_dir, Config),
+    rabbit_ct_helpers:set_config(
+      Config,
+      [{plugins_dir, filename:join(PrivDir, "plugins")},
+       {patches_dir, filename:join(PrivDir, "patches")}]);
 init_per_group(Group, Config) ->
     PrivDir = ?config(priv_dir, Config),
     PluginsDir = filename:join(PrivDir, "plugins"),
@@ -87,6 +100,8 @@ init_per_group(Group, Config) ->
     rabbit_ct_helpers:run_steps(Config1,
                                 rabbit_ct_broker_helpers:setup_steps()).
 
+end_per_group(local, Config) ->
+    Config;
 end_per_group(_Group, Config) ->
     rabbit_ct_helpers:run_steps(Config,
                                 rabbit_ct_broker_helpers:teardown_steps()).
@@ -100,6 +115,102 @@ end_per_testcase(Testcase, Config) ->
 %% -------------------------------------------------------------------
 %% Testcases.
 %% -------------------------------------------------------------------
+
+%% The `local' group calls `rabbit_patch' on this node.
+
+upgrade_records_directory(Config) ->
+    with_running_app(Config, fun(App, Vsn) ->
+        ok = application:set_env(App, set_at_runtime, true),
+        Dir = make_patch(Config, App, "2.0", "1.0", "plain"),
+        ?assertEqual({ok, []}, rabbit_patch:upgrade(App, Dir)),
+        assert_recorded(Config, App, Vsn, Dir),
+        ?assertEqual(true, application:get_env(App, set_at_runtime, false)),
+        ?assertEqual("2.0", application:get_env(App, added_in, false))
+    end).
+
+%% `restart_emulator' is evaluated after `point_of_no_return'.
+%% The caller is told to restart, so the directory must already
+%% be recorded. This test does not restart the node.
+
+restart_emulator_is_recorded(Config) ->
+    with_running_app(Config, fun(App, Vsn) ->
+        Dir = make_patch(Config, App, "2.0", "1.0", "restart-emulator"),
+        ok = write_term(filename:join([Dir, "ebin",
+                                       atom_to_list(App) ++ ".appup"]),
+                        {"2.0",
+                         [{"1.0",
+                           [{load_module, lib(App), soft_purge, soft_purge, []},
+                            restart_emulator]}],
+                         [{"1.0", []}]}),
+        ?assertEqual(restart_emulator, rabbit_patch:upgrade(App, Dir)),
+        assert_recorded(Config, App, Vsn, Dir)
+    end).
+
+%% A failure after `point_of_no_return' has already switched the code
+%% path. `eval_script/5' returns `{'EXIT', _}'. The directory must be
+%% recorded, or the next start runs the installed modules.
+
+exit_after_point_of_no_return_is_recorded(Config) ->
+    with_running_app(Config, fun(App, Vsn) ->
+        Dir = make_patch(Config, App, "2.0", "1.0", "code-change-fails"),
+        Srv = srv(App),
+        Src = filename:join([Dir, "src", atom_to_list(Srv) ++ ".erl"]),
+        ok = file:write_file(Src, rejecting_srv(App)),
+        {ok, Srv} = compile:file(Src, [{outdir, ebin(Dir)}, debug_info,
+                                       return_errors]),
+        ?assertMatch({error, {upgrade_applied,
+                              {code_change_failed, _, _, _, {error, nope}}}},
+                     rabbit_patch:upgrade(App, Dir)),
+        assert_recorded(Config, App, Vsn, Dir)
+    end).
+
+with_running_app(Config, Fun) ->
+    App = ?APP_A,
+    SavedPath = code:get_path(),
+    SavedPluginsFile = os:getenv("RABBITMQ_ENABLED_PLUGINS_FILE"),
+    SavedVsn = persistent_term:get({rabbit_boot, installed_vsn}, undefined),
+    SavedEbins = persistent_term:get({rabbit_boot, patch_ebins}, undefined),
+    try
+        PluginsDir = ?config(plugins_dir, Config),
+        ok = make_app(PluginsDir, App, "1.0", none),
+        Installed = filename:join(PluginsDir, atom_to_list(App) ++ "-1.0"),
+        true = code:add_patha(ebin(Installed)),
+        {ok, _} = application:ensure_all_started(App),
+        true = os:putenv("RABBITMQ_ENABLED_PLUGINS_FILE",
+                         filename:join(?config(priv_dir, Config),
+                                       "enabled_plugins")),
+        Vsn = rabbit_boot:installed_vsn(),
+        ?assert(is_list(Vsn)),
+        Fun(App, Vsn)
+    after
+        %% `code_change' can fail while the server is suspended.
+        case whereis(srv(App)) of
+            undefined -> ok;
+            Pid -> exit(Pid, kill)
+        end,
+        _ = application:stop(App),
+        _ = application:unload(App),
+        [begin
+             _ = code:purge(Mod),
+             _ = code:delete(Mod),
+             _ = code:purge(Mod)
+         end || Mod <- [mod_app(App), sup(App), srv(App), lib(App)]],
+        true = code:set_path(SavedPath),
+        case SavedPluginsFile of
+            false -> os:unsetenv("RABBITMQ_ENABLED_PLUGINS_FILE");
+            _     -> os:putenv("RABBITMQ_ENABLED_PLUGINS_FILE", SavedPluginsFile)
+        end,
+        restore_pt({rabbit_boot, installed_vsn}, SavedVsn),
+        restore_pt({rabbit_boot, patch_ebins}, SavedEbins)
+    end.
+
+assert_recorded(Config, App, Vsn, Dir) ->
+    File = filename:join(?config(priv_dir, Config), "applied_patches"),
+    ?assertEqual({ok, [{applied_patches, 1, Vsn, [filename:absname(Dir)]}]},
+                 file:consult(File)),
+    ?assertEqual(filename:absname(Dir), code:lib_dir(App)),
+    ?assertEqual([App], rabbit_boot:patched_apps()),
+    ?assertNot(filelib:is_file(File ++ ".tmp")).
 
 installed_version_runs(Config) ->
     ?assertEqual(undefined, read_file_term(Config)),
@@ -518,6 +629,12 @@ bad_directory_name_is_refused(Config) ->
 rpc(Config, M, F, A) ->
     rabbit_ct_broker_helpers:rpc(Config, 0, M, F, A).
 
+restore_pt(Key, undefined) ->
+    _ = persistent_term:erase(Key),
+    ok;
+restore_pt(Key, Value) ->
+    persistent_term:put(Key, Value).
+
 upgrade(Config, App, Dir) ->
     rpc(Config, rabbit_patch, upgrade, [App, Dir]).
 
@@ -731,6 +848,19 @@ waiting_srv(App) ->
       "    rabbit_patch_overlap_waiter ! {ready, self()},~n"
       "    receive go -> ok end,~n"
       "    {ok, S}.~n",
+      [srv(App)]).
+
+rejecting_srv(App) ->
+    io_lib:format(
+      "-module(~ts).~n"
+      "-behaviour(gen_server).~n"
+      "-export([start_link/0]).~n"
+      "-export([init/1, handle_call/3, handle_cast/2, code_change/3]).~n"
+      "start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).~n"
+      "init([]) -> {ok, #{}}.~n"
+      "handle_call(_, _, S) -> {reply, ok, S}.~n"
+      "handle_cast(_, S) -> {noreply, S}.~n"
+      "code_change(_, _, _) -> {error, nope}.~n",
       [srv(App)]).
 
 srv_module(App, Vsn) ->
