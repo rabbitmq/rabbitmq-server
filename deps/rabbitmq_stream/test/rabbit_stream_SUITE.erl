@@ -18,7 +18,7 @@
 -module(rabbit_stream_SUITE).
 
 -include_lib("eunit/include/eunit.hrl").
--include_lib("rabbit_common/include/rabbit.hrl").
+-include_lib("rabbitmq_stream/src/rabbit_stream_reader.hrl").
 -include_lib("amqp10_common/include/amqp10_framing.hrl").
 -include_lib("rabbitmq_ct_helpers/include/rabbit_assert.hrl").
 -include_lib("rabbitmq_stream_common/include/rabbit_stream.hrl").
@@ -51,6 +51,7 @@ groups() ->
        sub_entry_batch_validation,
        sub_entry_batch_validation_fail_fast_partial_write,
        credit_accounting_after_sub_entry_batch_rejection,
+       credit_accounting_ignores_publish_message_count,
        publish_v2_no_filter_value_to_unknown_publisher,
        test_super_stream_creation_deletion,
        test_gc_consumers,
@@ -690,6 +691,50 @@ credit_accounting_after_sub_entry_batch_rejection(Config) ->
     _C8 = test_close(Transport, S, C7),
     closed = wait_for_socket_close(Transport, S, 10),
     ok.
+
+credit_accounting_ignores_publish_message_count(Config) ->
+    Stream = atom_to_binary(?FUNCTION_NAME, utf8),
+    Transport = gen_tcp,
+    Port = get_stream_port(Config),
+    Opts = [{active, false}, {mode, binary}],
+    {ok, S} = Transport:connect("localhost", Port, Opts),
+    C0 = rabbit_stream_core:init(0),
+    C1 = test_peer_properties(Transport, S, C0),
+    C2 = test_authenticate(Transport, S, C1),
+    C3 = test_create_stream(Transport, S, Stream, C2),
+    PublisherId = 1,
+    C4 = test_declare_publisher(Transport, S, PublisherId, Stream, C3),
+    Credits = connection_credits(Config, S),
+
+    C5 = lists:foldl(
+           fun({PublishingId, MessageCount}, C) ->
+                   Entry = <<PublishingId:64, 0:1, 5:31, "hello">>,
+                   ok = Transport:send(S, frame({publish, PublisherId,
+                                                 MessageCount, [Entry]})),
+                   {Cmd, CNext} = receive_commands(Transport, S, C),
+                   ?assertEqual({publish_confirm, PublisherId, [PublishingId]},
+                                Cmd),
+                   ?assertEqual(Credits, connection_credits(Config, S)),
+                   CNext
+           end, C4, [{1, 0}, {2, 10}]),
+
+    C6 = test_delete_stream(Transport, S, Stream, C5),
+    _C7 = test_close(Transport, S, C6),
+    closed = wait_for_socket_close(Transport, S, 10),
+    ok.
+
+connection_credits(Config, Socket) ->
+    {ok, {_, LocalPort}} = inet:sockname(Socket),
+    rpc(Config, 0, ?MODULE, connection_credits_on_node, [LocalPort]).
+
+connection_credits_on_node(PeerPort) ->
+    [Credits] = [atomics:get(Ref, 1)
+                 || Pid <- rabbit_stream:list(<<"/">>),
+                    {_, Data} <- [sys:get_state(Pid)],
+                    #stream_connection{peer_port = P, credits = Ref}
+                        <- tuple_to_list(Data),
+                    P =:= PeerPort],
+    Credits.
 
 %% A publish_v2 frame with no filter value, addressed to an
 %% unknown publisher ID, used to crash the reader (function_clause) instead
