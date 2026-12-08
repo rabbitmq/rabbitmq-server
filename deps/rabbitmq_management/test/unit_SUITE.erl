@@ -24,7 +24,8 @@ groups() ->
          parse_ackmode_valid_values,
          parse_ackmode_rejects_unknown,
          decode_large_string_body,
-         decode_body_exceeding_heap_limit
+         decode_body_exceeding_heap_limit,
+         decode_integer_digit_limit
      ]},
      {property_tests, [parallel], [
          parse_ackmode_never_creates_atoms
@@ -88,6 +89,17 @@ decode_large_string_body(_Config) ->
                             {ok, #{<<"payload">> := Payload}} = rabbit_mgmt_util:decode(Body)
                     end),
     receive {'DOWN', MRef, process, Pid, Reason} -> ?assertEqual(normal, Reason) end.
+
+decode_integer_digit_limit(_Config) ->
+    ?assertEqual({ok, #{<<"priority">> => 100}},
+                 rabbit_mgmt_util:decode(<<"{\"priority\": 100}">>)),
+    ?assertEqual({ok, #{<<"a">> => 1}},
+                 rabbit_mgmt_util:decode(<<"{\"a\": 1}\r\n">>)),
+    ?assertEqual({error, not_json},
+                 rabbit_mgmt_util:decode(<<"{\"a\": 1} {\"b\": 2}">>)),
+    Digits = binary:copy(<<"9">>, 1_000_000),
+    ?assertEqual({error, not_json},
+                 rabbit_mgmt_util:decode(<<"{\"priority\": ", Digits/binary, "}">>)).
 
 decode_body_exceeding_heap_limit(_Config) ->
     Body = rabbit_json:encode(#{<<"padding">> => lists:duplicate(2_000_000, 1)}),

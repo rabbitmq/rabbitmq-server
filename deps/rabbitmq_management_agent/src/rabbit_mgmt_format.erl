@@ -399,11 +399,9 @@ quote_binding(Name) ->
 tokenise("") ->
     [];
 tokenise(Str) ->
-    Count = string:cspan(Str, "~"),
-    case length(Str) of
-        Count -> [Str];
-        _     -> [string:sub_string(Str, 1, Count) |
-                  tokenise(string:sub_string(Str, Count + 2))]
+    case lists:splitwith(fun(C) -> C =/= $~ end, Str) of
+        {Token, []}         -> [Token];
+        {Token, [_ | Rest]} -> [Token | tokenise(Rest)]
     end.
 
 to_amqp_table(V) -> rabbit_misc:to_amqp_table(copy_binaries(V)).
