@@ -47,6 +47,8 @@ delete_resource(ReqData, Context) ->
       {true, ReqData, Context};
     {ok, _} ->
       {true, ReqData, Context};
+    {stop, _, _} = Stop ->
+      Stop;
     {error, Reason} ->
       rabbit_mgmt_util:service_unavailable(Reason, ReqData, Context)
   end.
