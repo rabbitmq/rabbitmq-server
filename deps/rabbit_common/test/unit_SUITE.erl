@@ -34,6 +34,7 @@ all() ->
 groups() ->
     [
         {parallel_tests, [parallel], [
+            integer_argument_range,
             format_term,
             limit_term,
             data_coercion_as_list,
@@ -437,6 +438,16 @@ reference_split_lines(<<Text:76/binary, Rest/binary>>) ->
     <<Text/binary, $\n, (reference_split_lines(Rest))/binary>>;
 reference_split_lines(Text) ->
     Text.
+
+integer_argument_range(_Config) ->
+    ?assertEqual([{<<"x">>, long, -16#8000000000000000}],
+                 rabbit_misc:to_amqp_table(#{<<"x">> => -16#8000000000000000})),
+    ?assertEqual([{<<"x">>, long, 16#7FFFFFFFFFFFFFFF}],
+                 rabbit_misc:to_amqp_table(#{<<"x">> => 16#7FFFFFFFFFFFFFFF})),
+    ?assertThrow({error, integer_out_of_range},
+                 rabbit_misc:to_amqp_table(#{<<"x">> => 16#8000000000000000})),
+    ?assertThrow({error, integer_out_of_range},
+                 rabbit_misc:to_amqp_table(#{<<"x">> => -16#8000000000000001})).
 
 format_term(_Config) ->
     Deep = lists:foldl(fun(_, Acc) -> [Acc] end, x, lists:seq(1, 20_000)),
