@@ -15,7 +15,7 @@
 %% and a `.appup' file. The node is booted through `rabbit_boot', as
 %% the scripts do.
 %%
-%% The testcases depend on each other and run in order.
+%% The `single_node' cases depend on each other and run in order.
 
 -module(rabbit_patch_SUITE).
 
@@ -48,7 +48,7 @@ groups() ->
                   unlistable_ebin_is_not_ambiguous,
                   bad_directory_name_is_refused
                  ]},
-     {single_node, [], [
+     {single_node, [sequence], [
                         installed_version_runs,
                         upgrade_changes_code_and_keeps_env,
                         upgrade_another_app,
