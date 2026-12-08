@@ -19,6 +19,9 @@
 %% returned before the socket is closed.
 -define(DEFAULT_PUBLISH_TIMEOUT, 30_000).
 
+-define(MAX_ROUTING_KEY_BYTES, 255).
+-define(MAX_CC_BCC_BYTES, 16_384).
+
 %%--------------------------------------------------------------------
 
 init(Req, _State) ->
@@ -67,6 +70,9 @@ do_it(ReqData0, Context) ->
       [routing_key, properties, payload, payload_encoding], ReqData0, Context,
       fun ([RoutingKey, Props0, Payload0, Enc], _, ReqData)
             when is_binary(Payload0), is_binary(RoutingKey) ->
+              byte_size(RoutingKey) > ?MAX_ROUTING_KEY_BYTES andalso
+                  throw({error, routing_key_too_long}),
+              ok = check_cc_bcc(Props0),
               rabbit_mgmt_util:with_channel(
                 VHost, ReqData, Context,
                 fun (Ch) ->
@@ -109,6 +115,27 @@ do_it(ReqData0, Context) ->
           ([_RoutingKey, _Props, _Payload, _Enc], _, _ReqData) ->
               throw({error, payload_not_string})
       end).
+
+check_cc_bcc(Props) when is_map(Props) ->
+    Headers = case maps:get(<<"headers">>, Props, #{}) of
+                  H when is_map(H) -> H;
+                  _ -> #{}
+              end,
+    Size = lists:sum([keys_size(maps:get(K, Headers, [])) ||
+                         K <- [<<"CC">>, <<"BCC">>]]),
+    case Size > ?MAX_CC_BCC_BYTES of
+        true -> throw({error, cc_bcc_too_long});
+        false -> ok
+    end;
+check_cc_bcc(_) ->
+    ok.
+
+keys_size(Keys) when is_list(Keys) ->
+    lists:sum([byte_size(K) || K <- Keys, is_binary(K)]);
+keys_size(Key) when is_binary(Key) ->
+    byte_size(Key);
+keys_size(_) ->
+    0.
 
 good(MRef, Routed, ReqData, Context) ->
     erlang:demonitor(MRef),
