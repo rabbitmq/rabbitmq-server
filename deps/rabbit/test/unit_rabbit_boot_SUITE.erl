@@ -71,6 +71,7 @@ groups() ->
                       dir_to_app_one_app_file,
                       dir_to_app_no_app_file,
                       dir_to_app_several_app_files,
+                      dir_to_app_wildcard_chars_in_dirname,
                       patched_apps_from_persistent_term,
                       add_patch_paths_without_file,
                       add_patch_paths_puts_patches_in_front,
@@ -80,6 +81,9 @@ groups() ->
                       add_patch_paths_fails_on_relative_dir,
                       add_patch_paths_ignores_uncommitted_manifest,
                       add_patch_paths_fails_on_missing_dir,
+                      add_patch_paths_fails_on_unreadable_dir,
+                      add_patch_paths_keeps_wildcard_chars_in_dirname,
+                      add_patch_paths_fails_on_ambiguous_directory,
                       add_patch_paths_drops_removed_module,
                       restart_keeps_installed_plugins_dir,
                       plugin_dir_of_patched_app_not_added,
@@ -529,12 +533,20 @@ dir_to_app_no_app_file(Config) ->
     Dir = filename:join(?config(tc_dir, Config), "empty"),
     ok = filelib:ensure_path(filename:join(Dir, "ebin")),
     ?assertEqual(error, rabbit_boot:dir_to_app(Dir)),
-    ?assertEqual(error, rabbit_boot:dir_to_app(filename:join(Dir, "missing"))).
+    ?assertEqual({error, enoent},
+                 rabbit_boot:dir_to_app(filename:join(Dir, "missing"))).
 
 dir_to_app_several_app_files(Config) ->
     Dir = make_app(Config, "patches", my_app, "2.0"),
     ok = file:write_file(filename:join([Dir, "ebin", "another.app"]), <<>>),
     ?assertEqual(error, rabbit_boot:dir_to_app(Dir)).
+
+%% `[' in a directory name is a literal. `filelib:wildcard/1' would
+%% treat it as a pattern and report that the `.app' file is missing.
+
+dir_to_app_wildcard_chars_in_dirname(Config) ->
+    Dir = make_app(Config, "patches", my_app, "2.0", "patch[1]"),
+    ?assertEqual({ok, my_app}, rabbit_boot:dir_to_app(Dir)).
 
 patched_apps_from_persistent_term(Config) ->
     ?assertEqual([], rabbit_boot:patched_apps()),
@@ -646,6 +658,54 @@ add_patch_paths_fails_on_missing_dir(Config) ->
     Gone = filename:join(?config(tc_dir, Config), "gone"),
     write_term(File, {applied_patches, 1, ?VSN, [Gone]}),
     ?assertExit({cannot_add_patch_path, Gone, bad_directory},
+                rabbit_boot:add_patch_paths(?VSN)).
+
+%% `code:add_patha/1' accepts an `ebin' that cannot be listed.
+%% That is not the same as a directory with no single `.app' file.
+
+add_patch_paths_fails_on_unreadable_dir(Config) ->
+    File = use_dir(Config),
+    Dir = make_app(Config, "patches", app_a, "2.0"),
+    Ebin = ebin(Dir),
+    ok = file:change_mode(Ebin, 8#111),
+    try
+        case file:list_dir(Ebin) of
+            {ok, _} ->
+                {skip, "Running with privileges that ignore file permissions"};
+            {error, eacces} ->
+                write_term(File, {applied_patches, 1, ?VSN, [Dir]}),
+                ?assertExit({cannot_add_patch_path, Dir, eacces},
+                            rabbit_boot:add_patch_paths(?VSN))
+        end
+    after
+        ok = file:change_mode(Ebin, 8#755)
+    end.
+
+add_patch_paths_keeps_wildcard_chars_in_dirname(Config) ->
+    File = use_dir(Config),
+    %% The basename up to the first `-' is the application name.
+    %% `code:replace_path/2' rejects anything else.
+    Dir = make_app(Config, "patches", my_app, "2.0", "my_app-patch[1]"),
+    write_term(File, {applied_patches, 1, ?VSN, [Dir]}),
+    ?assertEqual(ok, rabbit_boot:add_patch_paths(?VSN)),
+    ?assertEqual(ebin(Dir), hd(code:get_path())),
+    ?assertEqual([ebin(Dir)], persistent_term:get(?PT_PATCH_EBINS)),
+    ?assertEqual([my_app], rabbit_boot:patched_apps()).
+
+%% A listed `ebin' with no single `.app' file is not an application.
+%% Boot refuses it, the same way it refuses a missing directory.
+
+add_patch_paths_fails_on_ambiguous_directory(Config) ->
+    File = use_dir(Config),
+    Empty = filename:join(?config(tc_dir, Config), "empty"),
+    ok = filelib:ensure_path(ebin(Empty)),
+    write_term(File, {applied_patches, 1, ?VSN, [Empty]}),
+    ?assertExit({cannot_add_patch_path, Empty, ambiguous_app},
+                rabbit_boot:add_patch_paths(?VSN)),
+    Two = make_app(Config, "patches", app_a, "2.0"),
+    ok = file:write_file(filename:join(ebin(Two), "another.app"), <<>>),
+    write_term(File, {applied_patches, 1, ?VSN, [Two]}),
+    ?assertExit({cannot_add_patch_path, Two, ambiguous_app},
                 rabbit_boot:add_patch_paths(?VSN)).
 
 %% The installed ebin stays reachable if the patch directory is only

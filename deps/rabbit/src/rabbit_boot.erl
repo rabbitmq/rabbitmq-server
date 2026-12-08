@@ -318,14 +318,24 @@ patch_ebin(App) when is_atom(App) ->
             undefined
     end.
 
-%% The application name is taken from the `.app' file in `ebin'.
+%% The name is the basename of the only `.app' file in `ebin'.
+%% The path is not a wildcard. `{error, Reason}' means `ebin' could
+%% not be listed, which is not "no single `.app' file" (`error').
 
--spec dir_to_app(file:filename()) -> {ok, atom()} | error.
+-spec dir_to_app(file:filename()) ->
+          {ok, atom()} | error | {error, file:posix() | badarg}.
 
 dir_to_app(Dir) ->
-    case filelib:wildcard(filename:join([Dir, "ebin", "*.app"])) of
-        [AppFile] -> {ok, list_to_atom(filename:basename(AppFile, ".app"))};
-        _         -> error
+    case file:list_dir(filename:join(Dir, "ebin")) of
+        {ok, Names} ->
+            case [Name || Name <- Names, filename:extension(Name) =:= ".app"] of
+                [AppFile] ->
+                    {ok, list_to_atom(filename:basename(AppFile, ".app"))};
+                _ ->
+                    error
+            end;
+        {error, Reason} ->
+            {error, Reason}
     end.
 
 set_patch_ebins(Dirs) ->
@@ -339,8 +349,9 @@ add_patch_paths(InstalledVsn) ->
     case read_patches() of
         {ok, InstalledVsn, Dirs} ->
             try
-                lists:foreach(fun add_patch_path/1, Dirs),
-                set_patch_ebins(Dirs)
+                Usable = [D || D <- Dirs, usable_patch_dir(D)],
+                lists:foreach(fun add_patch_path/1, Usable),
+                set_patch_ebins(Usable)
             catch
                 exit:Reason:Stack ->
                     %% The node is about to stop, so this must not say
@@ -447,6 +458,23 @@ remember_installed_env_dir() ->
             end;
         _ ->
             ok
+    end.
+
+%% A listed `ebin' with no single `.app' file is not an application.
+%% `code:add_patha/1' would still accept the directory.
+usable_patch_dir(Dir) ->
+    case dir_to_app(Dir) of
+        {ok, _} ->
+            true;
+        error ->
+            exit({cannot_add_patch_path, Dir, ambiguous_app});
+        {error, enoent} ->
+            %% Missing directory: `add_patch_path/1' refuses to boot.
+            add_patch_path(Dir),
+            true;
+        {error, Reason} ->
+            %% `code:add_patha/1' still accepts a directory it cannot list.
+            exit({cannot_add_patch_path, Dir, Reason})
     end.
 
 add_patch_path(Dir) ->
