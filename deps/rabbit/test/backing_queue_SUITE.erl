@@ -3213,8 +3213,10 @@ v2_variable_queue_crash_with_empty_write_segment1(_Config) ->
         end,
         {true, true} = segment_files_exist(QName, 0)
     after
+        %% The first monitor's message may have been consumed above.
+        MRef1 = monitor(process, Pid),
         exit(Pid, kill),
-        receive {'DOWN', MRef, process, Pid, _} -> ok end
+        receive {'DOWN', MRef1, process, Pid, _} -> ok end
     end,
 
     VQ = variable_queue_init(Q, true),
