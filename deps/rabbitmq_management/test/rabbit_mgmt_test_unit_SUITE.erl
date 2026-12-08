@@ -73,6 +73,11 @@ tokenise_test(_Config) ->
     ["foo"] = rabbit_mgmt_format:tokenise("foo"),
     ["foo", "bar"] = rabbit_mgmt_format:tokenise("foo~bar"),
     ["foo", "", "bar"] = rabbit_mgmt_format:tokenise("foo~~bar"),
+    ["foo"] = rabbit_mgmt_format:tokenise("foo~"),
+    [""] = rabbit_mgmt_format:tokenise("~"),
+    ["", ""] = rabbit_mgmt_format:tokenise("~~"),
+    Long = lists:duplicate(200_000, $~),
+    200_000 = length(rabbit_mgmt_format:tokenise(Long)),
     ok.
 
 pack_binding_test(_Config) ->
