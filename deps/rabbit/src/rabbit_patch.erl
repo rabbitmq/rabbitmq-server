@@ -182,23 +182,27 @@ current_config() ->
     Apps = lists:usort([A || [A, _, _] <- ets:match(ac_tab, {{env, '$1', '$2'}, '$3'})]),
     [{A, application:get_all_env(A)} || A <- Apps].
 
-%% Entries recorded for another RabbitMQ version are stale: `rabbit_boot'
-%% ignores them, so they are dropped. There is at most one entry per
-%% application.
-
 stage(App, Dir) ->
     case rabbit_boot:installed_vsn() of
         undefined ->
             {error, cannot_determine_installed_version};
         InstalledVsn ->
-            Dirs0 = case rabbit_boot:read_patches() of
-                        {ok, InstalledVsn, Dirs1} -> Dirs1;
-                        {ok, _, _}                -> [];
-                        {error, _}                -> []
-                    end,
-            Dirs = [D || D <- Dirs0, rabbit_boot:dir_to_app(D) =/= {ok, App}],
-            rabbit_boot:stage_patches(Dirs ++ [Dir])
+            case rabbit_boot:read_patches() of
+                {ok, InstalledVsn, Dirs} ->
+                    stage(App, Dir, Dirs);
+                %% `rabbit_boot' ignores entries for another version.
+                {ok, _, _} ->
+                    stage(App, Dir, []);
+                %% A read error must not become an empty list: the next
+                %% upgrade would drop every other application.
+                {error, _} = Error ->
+                    Error
+            end
     end.
+
+stage(App, Dir, Dirs0) ->
+    Dirs = [D || D <- Dirs0, rabbit_boot:dir_to_app(D) =/= {ok, App}],
+    rabbit_boot:stage_patches(Dirs ++ [Dir]).
 
 %% Same cut as `code_server:get_name/1'. The first `-' starts the version,
 %% so `a-b-1.0' is application `a', not `a-b'.

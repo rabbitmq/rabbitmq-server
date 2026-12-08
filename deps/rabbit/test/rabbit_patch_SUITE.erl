@@ -40,6 +40,8 @@ groups() ->
                   upgrade_records_directory,
                   restart_emulator_is_recorded,
                   exit_after_point_of_no_return_is_recorded,
+                  unreadable_patches_file_prevents_upgrade,
+                  other_version_entries_are_replaced,
                   overlapping_upgrades_keep_both_directories,
                   killed_caller_still_commits,
                   ambiguous_directory_is_refused,
@@ -162,6 +164,226 @@ exit_after_point_of_no_return_is_recorded(Config) ->
                               {code_change_failed, _, _, _, {error, nope}}}},
                      rabbit_patch:upgrade(App, Dir)),
         assert_recorded(Config, App, Vsn, Dir)
+    end).
+
+%% A read error must not be treated as an empty file. The upgrade
+%% would otherwise replace every recorded directory with its own.
+
+unreadable_patches_file_prevents_upgrade(Config) ->
+    with_running_app(Config, fun(App, Vsn) ->
+        File = rabbit_boot:applied_patches_file(),
+        Kept = filename:join(?config(patches_dir, Config), "kept"),
+        ok = filelib:ensure_path(Kept),
+        ok = write_term(File, {applied_patches, 1, Vsn, [Kept]}),
+        {ok, Before} = file:read_file(File),
+        Installed = code:lib_dir(App),
+        ok = file:change_mode(File, 8#000),
+        try
+            case file:read_file(File) of
+                {ok, _} ->
+                    {skip, "Running with privileges that ignore file permissions"};
+                {error, eacces} ->
+                    Dir = make_patch(Config, App, "2.0", "1.0", "unread"),
+                    ?assertEqual({error, {cannot_read_applied_patches_file,
+                                          File, eacces}},
+                                 rabbit_patch:upgrade(App, Dir)),
+                    ok = file:change_mode(File, 8#644),
+                    ?assertEqual({ok, Before}, file:read_file(File)),
+                    ?assertEqual(Installed, code:lib_dir(App)),
+                    ?assertNot(filelib:is_file(File ++ ".tmp"))
+            end
+        after
+            ok = file:change_mode(File, 8#644)
+        end
+    end).
+
+other_version_entries_are_replaced(Config) ->
+    with_running_app(Config, fun(App, Vsn) ->
+        ok = write_term(rabbit_boot:applied_patches_file(),
+                        {applied_patches, 1, "0.0.1", ["/stale"]}),
+        Dir = make_patch(Config, App, "2.0", "1.0", "other-vsn"),
+        ?assertEqual({ok, []}, rabbit_patch:upgrade(App, Dir)),
+        assert_recorded(Config, App, Vsn, Dir)
+    end).
+
+%% Two upgrades that overlap must both be recorded. The second waits
+%% until the first has committed its directory.
+
+overlapping_upgrades_keep_both_directories(Config) ->
+    with_running_app(Config, fun(AppA, Vsn) ->
+        AppB = ?APP_B,
+        PluginsDir = ?config(plugins_dir, Config),
+        ok = make_app(PluginsDir, AppB, "1.0", none),
+        true = code:add_patha(ebin(filename:join(PluginsDir,
+                                                 atom_to_list(AppB) ++ "-1.0"))),
+        {ok, _} = application:ensure_all_started(AppB),
+        DirA = make_patch(Config, AppA, "2.0", "1.0", "overlap-a"),
+        DirB = make_patch(Config, AppB, "2.0", "1.0", "overlap-b"),
+        SrvSrc = filename:join([DirA, "src", atom_to_list(srv(AppA)) ++ ".erl"]),
+        ok = file:write_file(SrvSrc, waiting_srv(AppA)),
+        {ok, _} = compile:file(SrvSrc, [{outdir, ebin(DirA)}, debug_info,
+                                        return_errors]),
+        Parent = self(),
+        true = register(rabbit_patch_overlap_waiter, Parent),
+        APid = spawn(fun() ->
+                             Parent ! {a_done, rabbit_patch:upgrade(AppA, DirA)}
+                     end),
+        BPid = spawn(fun() ->
+                             receive start -> ok end,
+                             Parent ! b_started,
+                             Parent ! {b_done, rabbit_patch:upgrade(AppB, DirB)}
+                     end),
+        try
+            Srv = receive
+                      {ready, Pid} -> Pid
+                  after 10000 ->
+                      error(a_not_in_code_change)
+                  end,
+            BPid ! start,
+            receive b_started -> ok after 5000 -> error(b_did_not_start) end,
+            %% The second upgrade must not finish while the first is
+            %% still in `code_change/3'.
+            Second = receive
+                         {b_done, Res} -> Res
+                     after 1000 ->
+                         blocked
+                     end,
+            ?assertEqual(blocked, Second),
+            Srv ! go,
+            ?assertEqual({ok, []}, receive {a_done, ResA} -> ResA
+                                   after 10000 -> error(a_did_not_finish) end),
+            ?assertEqual({ok, []}, receive {b_done, ResB} -> ResB
+                                   after 10000 -> error(b_did_not_finish) end),
+            File = filename:join(?config(priv_dir, Config), "applied_patches"),
+            ?assertEqual({ok, [{applied_patches, 1, Vsn,
+                                [filename:absname(DirA), filename:absname(DirB)]}]},
+                         file:consult(File)),
+            ?assertEqual(filename:absname(DirA), code:lib_dir(AppA)),
+            ?assertEqual(filename:absname(DirB), code:lib_dir(AppB)),
+            ?assertEqual([AppA, AppB], lists:sort(rabbit_boot:patched_apps()))
+        after
+            case whereis(rabbit_patch_overlap_waiter) of
+                Parent -> unregister(rabbit_patch_overlap_waiter);
+                _ -> ok
+            end,
+            exit(APid, kill),
+            exit(BPid, kill),
+            case whereis(srv(AppB)) of
+                undefined -> ok;
+                PidB -> exit(PidB, kill)
+            end,
+            _ = application:stop(AppB),
+            _ = application:unload(AppB),
+            [begin
+                 _ = code:purge(Mod),
+                 _ = code:delete(Mod),
+                 _ = code:purge(Mod)
+             end || Mod <- [mod_app(AppB), sup(AppB), srv(AppB), lib(AppB)]]
+        end
+    end).
+
+%% `code_change/3' runs after `point_of_no_return'. Killing the caller
+%% there must not skip `commit_patches/1'.
+
+killed_caller_still_commits(Config) ->
+    with_running_app(Config, fun(App, Vsn) ->
+        Dir = make_patch(Config, App, "2.0", "1.0", "caller-dies"),
+        SrvSrc = filename:join([Dir, "src", atom_to_list(srv(App)) ++ ".erl"]),
+        ok = file:write_file(SrvSrc, waiting_srv(App)),
+        {ok, _} = compile:file(SrvSrc, [{outdir, ebin(Dir)}, debug_info,
+                                        return_errors]),
+        Parent = self(),
+        true = register(rabbit_patch_overlap_waiter, Parent),
+        File = filename:join(?config(priv_dir, Config), "applied_patches"),
+        %% The previous case may have recorded another application.
+        _ = file:delete(File),
+        _ = file:delete(File ++ ".tmp"),
+        Caller = spawn(fun() ->
+                               rabbit_patch:upgrade(App, Dir)
+                       end),
+        try
+            Srv = receive
+                      {ready, Pid} -> Pid
+                  after 10000 ->
+                      error(not_in_code_change)
+                  end,
+            exit(Caller, kill),
+            ok = wait_until(fun() -> not is_process_alive(Caller) end, 50),
+            ?assert(filelib:is_file(File ++ ".tmp")),
+            Worker = worker_in_patch(),
+            Srv ! go,
+            %% The file appears before `applied/3' returns.
+            ok = wait_until(fun() -> not is_process_alive(Worker) end, 50),
+            assert_recorded(Config, App, Vsn, Dir)
+        after
+            case whereis(rabbit_patch_overlap_waiter) of
+                Parent -> unregister(rabbit_patch_overlap_waiter);
+                _ -> ok
+            end,
+            exit(Caller, kill),
+            _ = file:delete(File ++ ".tmp")
+        end
+    end).
+
+%% `ebin' must contain this application's `.app' file and no other.
+%% `upgrade_script/2' accepts an extra `.app' file, and the next boot
+%% refuses that directory.
+
+ambiguous_directory_is_refused(Config) ->
+    with_running_app(Config, fun(App, _Vsn) ->
+        Dir = make_patch(Config, App, "2.0", "1.0", "two-app"),
+        ok = write_term(filename:join([Dir, "ebin", "other.app"]),
+                        {application, other, [{vsn, "2.0"}]}),
+        Installed = code:lib_dir(App),
+        AbsDir = filename:absname(Dir),
+        File = rabbit_boot:applied_patches_file(),
+        Before = file:read_file(File),
+        ?assertEqual({error, {ambiguous_app, AbsDir}},
+                     rabbit_patch:upgrade(App, Dir)),
+        ?assertEqual(Installed, code:lib_dir(App)),
+        ?assertEqual(Before, file:read_file(File)),
+        ?assertNot(filelib:is_file(File ++ ".tmp"))
+    end).
+
+%% `code:replace_path/2' takes the name up to the first `-'. `fix123`
+%% is not this application, and the upgrade must not run.
+
+bad_directory_name_is_refused(Config) ->
+    with_running_app(Config, fun(App, _Vsn) ->
+        Src = make_patch(Config, App, "2.0", "1.0", "bad-name"),
+        Dir = filename:join(filename:dirname(Src), "fix123"),
+        ok = file:rename(Src, Dir),
+        Installed = code:lib_dir(App),
+        AbsDir = filename:absname(Dir),
+        File = rabbit_boot:applied_patches_file(),
+        Before = file:read_file(File),
+        ?assertEqual({error, {bad_name, AbsDir}},
+                     rabbit_patch:upgrade(App, Dir)),
+        ?assertEqual(Installed, code:lib_dir(App)),
+        ?assertEqual(Before, file:read_file(File)),
+        ?assertNot(filelib:is_file(File ++ ".tmp"))
+    end).
+
+%% A directory that cannot be listed is not "more than one `.app' file".
+
+unlistable_ebin_is_not_ambiguous(Config) ->
+    with_running_app(Config, fun(App, _Vsn) ->
+        Dir = make_patch(Config, App, "2.0", "1.0", "unlistable"),
+        Ebin = ebin(Dir),
+        AbsDir = filename:absname(Dir),
+        ok = file:change_mode(Ebin, 8#000),
+        try
+            case file:list_dir(Ebin) of
+                {ok, _} ->
+                    {skip, "Running with privileges that ignore file permissions"};
+                {error, eacces} ->
+                    ?assertEqual({error, {cannot_list_patch_dir, AbsDir, eacces}},
+                                 rabbit_patch:upgrade(App, Dir)),
+                    ?assertEqual([], rabbit_boot:patched_apps())
+            end
+        after
+            ok = file:change_mode(Ebin, 8#755)
+        end
     end).
 
 with_running_app(Config, Fun) ->
@@ -441,186 +663,6 @@ restart_fails_on_invalid_file(Config) ->
     ok = file:delete(File),
     ok = rabbit_ct_broker_helpers:start_node(Config, 0),
     ?assertEqual([], rpc(Config, rabbit_boot, patched_apps, [])).
-
-%% Two upgrades that overlap must both be recorded. The second waits
-%% until the first has committed its directory.
-
-overlapping_upgrades_keep_both_directories(Config) ->
-    with_running_app(Config, fun(AppA, Vsn) ->
-        AppB = ?APP_B,
-        PluginsDir = ?config(plugins_dir, Config),
-        ok = make_app(PluginsDir, AppB, "1.0", none),
-        true = code:add_patha(ebin(filename:join(PluginsDir,
-                                                 atom_to_list(AppB) ++ "-1.0"))),
-        {ok, _} = application:ensure_all_started(AppB),
-        DirA = make_patch(Config, AppA, "2.0", "1.0", "overlap-a"),
-        DirB = make_patch(Config, AppB, "2.0", "1.0", "overlap-b"),
-        SrvSrc = filename:join([DirA, "src", atom_to_list(srv(AppA)) ++ ".erl"]),
-        ok = file:write_file(SrvSrc, waiting_srv(AppA)),
-        {ok, _} = compile:file(SrvSrc, [{outdir, ebin(DirA)}, debug_info,
-                                        return_errors]),
-        Parent = self(),
-        true = register(rabbit_patch_overlap_waiter, Parent),
-        APid = spawn(fun() ->
-                             Parent ! {a_done, rabbit_patch:upgrade(AppA, DirA)}
-                     end),
-        BPid = spawn(fun() ->
-                             receive start -> ok end,
-                             Parent ! b_started,
-                             Parent ! {b_done, rabbit_patch:upgrade(AppB, DirB)}
-                     end),
-        try
-            Srv = receive
-                      {ready, Pid} -> Pid
-                  after 10000 ->
-                      error(a_not_in_code_change)
-                  end,
-            BPid ! start,
-            receive b_started -> ok after 5000 -> error(b_did_not_start) end,
-            %% The second upgrade must not finish while the first is
-            %% still in `code_change/3'.
-            Second = receive
-                         {b_done, Res} -> Res
-                     after 1000 ->
-                         blocked
-                     end,
-            ?assertEqual(blocked, Second),
-            Srv ! go,
-            ?assertEqual({ok, []}, receive {a_done, ResA} -> ResA
-                                   after 10000 -> error(a_did_not_finish) end),
-            ?assertEqual({ok, []}, receive {b_done, ResB} -> ResB
-                                   after 10000 -> error(b_did_not_finish) end),
-            File = filename:join(?config(priv_dir, Config), "applied_patches"),
-            ?assertEqual({ok, [{applied_patches, 1, Vsn,
-                                [filename:absname(DirA), filename:absname(DirB)]}]},
-                         file:consult(File)),
-            ?assertEqual(filename:absname(DirA), code:lib_dir(AppA)),
-            ?assertEqual(filename:absname(DirB), code:lib_dir(AppB)),
-            ?assertEqual([AppA, AppB], lists:sort(rabbit_boot:patched_apps()))
-        after
-            case whereis(rabbit_patch_overlap_waiter) of
-                Parent -> unregister(rabbit_patch_overlap_waiter);
-                _ -> ok
-            end,
-            exit(APid, kill),
-            exit(BPid, kill),
-            case whereis(srv(AppB)) of
-                undefined -> ok;
-                PidB -> exit(PidB, kill)
-            end,
-            _ = application:stop(AppB),
-            _ = application:unload(AppB),
-            [begin
-                 _ = code:purge(Mod),
-                 _ = code:delete(Mod),
-                 _ = code:purge(Mod)
-             end || Mod <- [mod_app(AppB), sup(AppB), srv(AppB), lib(AppB)]]
-        end
-    end).
-
-%% `code_change/3' runs after `point_of_no_return'. Killing the caller
-%% there must not skip `commit_patches/1'.
-
-killed_caller_still_commits(Config) ->
-    with_running_app(Config, fun(App, Vsn) ->
-        Dir = make_patch(Config, App, "2.0", "1.0", "caller-dies"),
-        SrvSrc = filename:join([Dir, "src", atom_to_list(srv(App)) ++ ".erl"]),
-        ok = file:write_file(SrvSrc, waiting_srv(App)),
-        {ok, _} = compile:file(SrvSrc, [{outdir, ebin(Dir)}, debug_info,
-                                        return_errors]),
-        Parent = self(),
-        true = register(rabbit_patch_overlap_waiter, Parent),
-        File = filename:join(?config(priv_dir, Config), "applied_patches"),
-        %% The previous case may have recorded another application.
-        _ = file:delete(File),
-        _ = file:delete(File ++ ".tmp"),
-        Caller = spawn(fun() ->
-                               rabbit_patch:upgrade(App, Dir)
-                       end),
-        try
-            Srv = receive
-                      {ready, Pid} -> Pid
-                  after 10000 ->
-                      error(not_in_code_change)
-                  end,
-            exit(Caller, kill),
-            ok = wait_until(fun() -> not is_process_alive(Caller) end, 50),
-            ?assert(filelib:is_file(File ++ ".tmp")),
-            Worker = worker_in_patch(),
-            Srv ! go,
-            %% The file appears before `applied/3' returns.
-            ok = wait_until(fun() -> not is_process_alive(Worker) end, 50),
-            assert_recorded(Config, App, Vsn, Dir)
-        after
-            case whereis(rabbit_patch_overlap_waiter) of
-                Parent -> unregister(rabbit_patch_overlap_waiter);
-                _ -> ok
-            end,
-            exit(Caller, kill),
-            _ = file:delete(File ++ ".tmp")
-        end
-    end).
-
-%% `ebin' must contain this application's `.app' file and no other.
-%% `upgrade_script/2' accepts an extra `.app' file, and the next boot
-%% refuses that directory.
-
-ambiguous_directory_is_refused(Config) ->
-    with_running_app(Config, fun(App, _Vsn) ->
-        Dir = make_patch(Config, App, "2.0", "1.0", "two-app"),
-        ok = write_term(filename:join([Dir, "ebin", "other.app"]),
-                        {application, other, [{vsn, "2.0"}]}),
-        Installed = code:lib_dir(App),
-        AbsDir = filename:absname(Dir),
-        File = rabbit_boot:applied_patches_file(),
-        Before = file:read_file(File),
-        ?assertEqual({error, {ambiguous_app, AbsDir}},
-                     rabbit_patch:upgrade(App, Dir)),
-        ?assertEqual(Installed, code:lib_dir(App)),
-        ?assertEqual(Before, file:read_file(File)),
-        ?assertNot(filelib:is_file(File ++ ".tmp"))
-    end).
-
-%% A directory that cannot be listed is not "more than one `.app' file".
-
-unlistable_ebin_is_not_ambiguous(Config) ->
-    with_running_app(Config, fun(App, _Vsn) ->
-        Dir = make_patch(Config, App, "2.0", "1.0", "unlistable"),
-        Ebin = ebin(Dir),
-        AbsDir = filename:absname(Dir),
-        ok = file:change_mode(Ebin, 8#000),
-        try
-            case file:list_dir(Ebin) of
-                {ok, _} ->
-                    {skip, "Running with privileges that ignore file permissions"};
-                {error, eacces} ->
-                    ?assertEqual({error, {cannot_list_patch_dir, AbsDir, eacces}},
-                                 rabbit_patch:upgrade(App, Dir)),
-                    ?assertEqual([], rabbit_boot:patched_apps())
-            end
-        after
-            ok = file:change_mode(Ebin, 8#755)
-        end
-    end).
-
-%% `code:replace_path/2' takes the name up to the first `-'. `fix123`
-%% is not this application, and the upgrade must not run.
-
-bad_directory_name_is_refused(Config) ->
-    with_running_app(Config, fun(App, _Vsn) ->
-        Src = make_patch(Config, App, "2.0", "1.0", "bad-name"),
-        Dir = filename:join(filename:dirname(Src), "fix123"),
-        ok = file:rename(Src, Dir),
-        Installed = code:lib_dir(App),
-        AbsDir = filename:absname(Dir),
-        File = rabbit_boot:applied_patches_file(),
-        Before = file:read_file(File),
-        ?assertEqual({error, {bad_name, AbsDir}},
-                     rabbit_patch:upgrade(App, Dir)),
-        ?assertEqual(Installed, code:lib_dir(App)),
-        ?assertEqual(Before, file:read_file(File)),
-        ?assertNot(filelib:is_file(File ++ ".tmp"))
-    end).
 
 %% -------------------------------------------------------------------
 %% Helpers.
