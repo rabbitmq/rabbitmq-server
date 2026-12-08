@@ -4309,6 +4309,28 @@ global_parameters_names_test(Config) ->
               http_delete(Config, Path, {group, '2xx'}),
               http_get(Config, Path, ?NOT_FOUND)
       end, Params),
+
+    AdminOnlyRead = [{"mqtt_port_to_vhost_mapping", [{<<"1883">>, <<"/">>}]},
+                     {"mqtt_default_vhosts", [{<<"CN=client">>, <<"/">>}]}],
+    lists:foreach(
+      fun({Name, Value}) ->
+              http_put(Config, "/global-parameters/" ++ Name, [{value, Value}], {group, '2xx'})
+      end, AdminOnlyRead),
+    lists:foreach(
+      fun({Name, _}) ->
+              Path = "/global-parameters/" ++ Name,
+              http_get(Config, Path, "policy-admin", "secret", ?NOT_AUTHORISED),
+              #{value := _} = http_get(Config, Path, ?OK)
+      end, AdminOnlyRead),
+    VisibleToPolicymaker = [maps:get(name, P) || P <- http_get(Config, "/global-parameters", "policy-admin", "secret", ?OK)],
+    VisibleToAdmin = [maps:get(name, P) || P <- http_get(Config, "/global-parameters", ?OK)],
+    lists:foreach(
+      fun({Name, _}) ->
+              Bin = list_to_binary(Name),
+              ?assertNot(lists:member(Bin, VisibleToPolicymaker)),
+              ?assert(lists:member(Bin, VisibleToAdmin)),
+              http_delete(Config, "/global-parameters/" ++ Name, {group, '2xx'})
+      end, AdminOnlyRead),
     http_put(Config, "/global-parameters/cluster_tags",
              [{value, maps:get(value, OriginalTags)}], {group, '2xx'}),
 
