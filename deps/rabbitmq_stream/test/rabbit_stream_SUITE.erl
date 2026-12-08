@@ -871,7 +871,14 @@ test_super_stream_creation_deletion(Config) ->
     ?assertMatch({response, 1, {create_super_stream, ?RESPONSE_CODE_PRECONDITION_FAILED}},
                  Cmd5),
 
-    test_close(T, S, C8),
+    SsCreationBadArgsFrame = request({create_super_stream, Ss, Partitions, Bks,
+                                      #{<<"max-age">> => <<"7days">>}}),
+    ok = T:send(S, SsCreationBadArgsFrame),
+    {Cmd6, C9} = receive_commands(T, S, C8),
+    ?assertMatch({response, 1, {create_super_stream, ?RESPONSE_CODE_PRECONDITION_FAILED}},
+                 Cmd6),
+
+    test_close(T, S, C9),
     closed = wait_for_socket_close(T, S, 10),
     ok.
 

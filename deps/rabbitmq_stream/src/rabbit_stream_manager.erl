@@ -107,7 +107,8 @@ create_super_stream(VirtualHost,
                     Arguments,
                     BindingKeys,
                     Username) ->
-    case validate_super_stream_creation(VirtualHost, Name, Partitions, BindingKeys) of
+    case validate_super_stream_creation(VirtualHost, Name, Partitions, BindingKeys,
+                                        Arguments) of
         {error, Reason} ->
             {error, Reason};
         ok ->
@@ -501,6 +502,16 @@ stream_queue_arguments(ArgumentsAcc, _Arguments) ->
 
 validate_stream_queue_arguments([]) ->
     ok;
+validate_stream_queue_arguments([{<<"x-max-age">>, longstr, MaxAge} | T])
+  when is_binary(MaxAge) andalso byte_size(MaxAge) =< ?MAX_AGE_ARG_BYTES ->
+    case rabbit_amqqueue:check_max_age(MaxAge) of
+        {error, _} ->
+            error;
+        _ ->
+            validate_stream_queue_arguments(T)
+    end;
+validate_stream_queue_arguments([{<<"x-max-age">>, _, _} | _]) ->
+    error;
 validate_stream_queue_arguments([{<<"x-initial-cluster-size">>, long,
                                   ClusterSize}
                                  | _])
@@ -654,11 +665,12 @@ super_stream_partitions(VirtualHost, SuperStream) ->
             {error, stream_not_found}
     end.
 
-validate_super_stream_creation(_VirtualHost, _Name, Partitions, BindingKeys)
+validate_super_stream_creation(_VirtualHost, _Name, Partitions, BindingKeys, _Arguments)
   when length(Partitions) =/= length(BindingKeys) ->
     {error, {validation_failed, "There must be the same number of partitions and binding keys"}};
-validate_super_stream_creation(VirtualHost, Name, Partitions, _BindingKeys) ->
+validate_super_stream_creation(VirtualHost, Name, Partitions, _BindingKeys, Arguments) ->
     maybe
+        ok ?= validate_super_stream_arguments(Arguments),
         ok ?= validate_super_stream_partitions(Partitions),
         ok ?= validate_super_stream_max_partitions(Partitions),
         ok ?= case rabbit_vhost_limit:would_exceed_queue_limit(length(Partitions), VirtualHost) of
@@ -685,6 +697,16 @@ validate_super_stream_creation(VirtualHost, Name, Partitions, _BindingKeys) ->
                       ok
               end,
         ok ?= check_already_existing_queue(VirtualHost, Partitions)
+    end.
+
+validate_super_stream_arguments(Arguments) ->
+    StreamQueueArguments =
+        stream_queue_arguments(default_super_stream_arguments(Arguments)),
+    case validate_stream_queue_arguments(StreamQueueArguments) of
+        ok ->
+            ok;
+        error ->
+            {error, {validation_failed, "Invalid super stream arguments"}}
     end.
 
 validate_super_stream_partitions(Partitions) ->
