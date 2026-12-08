@@ -12,6 +12,7 @@
          is_authorized/2, allowed_methods/2, accept_content/2,
          delete_resource/2]).
 -export([variances/2]).
+-export([requires_administrator_for_reads/1]).
 
 -import(rabbit_misc, [pget/2]).
 
@@ -99,5 +100,8 @@ name(ReqData) -> rabbit_mgmt_util:id(name, ReqData).
 
 requires_administrator(Method, Name) when Method =:= <<"PUT">>; Method =:= <<"DELETE">> ->
     lists:member(Name, ?ADMINISTRATOR_ONLY_PARAMETERS);
-requires_administrator(_, _) ->
-    false.
+requires_administrator(_, Name) ->
+    requires_administrator_for_reads(Name).
+
+requires_administrator_for_reads(Name) ->
+    lists:member(Name, [?MQTT_PORT_TO_VHOST_MAPPING, ?MQTT_DEFAULT_VHOSTS]).
