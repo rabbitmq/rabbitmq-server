@@ -88,8 +88,7 @@
 
     %% Kept open across flushes: the queue flushes on every sync
     %% and reopening the segment file each time is expensive.
-    write_fd_segment = undefined :: undefined | non_neg_integer(),
-    write_fd = undefined :: undefined | file:fd(),
+    write_fd = undefined :: undefined | {non_neg_integer(), file:fd()},
 
     %% We must keep the offset, expected size and message in order
     %% to write the message.
@@ -128,14 +127,11 @@ init(#resource{ virtual_host = VHost } = Name) ->
 
 terminate(State0) ->
     ?DEBUG("~0p", [State0]),
-    State = #qs{ write_fd = WriteFd,
-                 read_fd = ReadFd } = flush_buffer(State0, fun(Fd) -> ok = file:sync(Fd) end),
-    maybe_close_fd(WriteFd),
+    State1 = flush_buffer(State0, fun(Fd) -> ok = file:sync(Fd) end),
+    State = #qs{ read_fd = ReadFd } = close_write_fd(State1),
     maybe_close_fd(ReadFd),
     State#qs{ write_segment = undefined,
               write_offset = ?HEADER_SIZE,
-              write_fd_segment = undefined,
-              write_fd = undefined,
               cache = #{},
               read_segment = undefined,
               read_fd = undefined }.
@@ -205,10 +201,11 @@ clear_cache(State) ->
     State#qs{cache = #{}}.
 
 -spec close_write_fd(state()) -> state().
-close_write_fd(State = #qs{ write_fd = Fd }) ->
-    maybe_close_fd(Fd),
-    State#qs{ write_fd_segment = undefined,
-              write_fd = undefined }.
+close_write_fd(State = #qs{ write_fd = undefined }) ->
+    State;
+close_write_fd(State = #qs{ write_fd = {_, Fd} }) ->
+    ok = file:close(Fd),
+    State#qs{ write_fd = undefined }.
 
 maybe_flush_buffer(State = #qs{ write_buffer_size = WriteBufferSize }) ->
     case WriteBufferSize >= max_cache_size() of
@@ -236,11 +233,10 @@ flush_buffer(State0 = #qs{ write_buffer = WriteBuffer }, FsyncFun) ->
               write_buffer_size = 0,
               cache = WriteBuffer }.
 
-get_write_fd(Segment, _, State = #qs{ write_fd_segment = Segment,
-                                      write_fd = Fd }) ->
+get_write_fd(Segment, _, State = #qs{ write_fd = {Segment, Fd} }) ->
     {Fd, State};
-get_write_fd(Segment, SegmentEntryCount, State = #qs{ write_fd = OldFd }) ->
-    maybe_close_fd(OldFd),
+get_write_fd(Segment, SegmentEntryCount, State0) ->
+    State = close_write_fd(State0),
     {ok, Fd} = rabbit_file:open_eventually(
         segment_file(Segment, State),
         [read, write, raw, binary]),
@@ -258,8 +254,7 @@ get_write_fd(Segment, SegmentEntryCount, State = #qs{ write_fd = OldFd }) ->
          _ ->
             ok
     end,
-    {Fd, State#qs{ write_fd_segment = Segment,
-                   write_fd = Fd }}.
+    {Fd, State#qs{ write_fd = {Segment, Fd} }}.
 
 flush_buffer_build(WriteBuffer = [{FirstSeqId, {Offset, _, _}}|_],
                    CheckCRC32, SegmentEntryCount) ->
@@ -541,7 +536,6 @@ delete_segments([], State) ->
     State;
 delete_segments(Segments, State0 = #qs{ write_buffer = WriteBuffer0,
                                         write_buffer_size = WriteBufferSize0,
-                                        write_fd_segment = WriteFdSegment,
                                         write_fd = WriteFd,
                                         read_segment = ReadSegment,
                                         read_fd = ReadFd }) ->
@@ -549,22 +543,12 @@ delete_segments(Segments, State0 = #qs{ write_buffer = WriteBuffer0,
     %% First we have to close fds for the segments, if any.
     %% 'undefined' is never in Segments so we don't
     %% need to special case it.
-    CloseWrite = lists:member(WriteFdSegment, Segments),
-    State1 = if
-        CloseWrite ->
-            ok = file:close(WriteFd),
-            State0#qs{ write_fd_segment = undefined,
-                       write_fd = undefined };
-        true ->
-            State0
-    end,
-    CloseRead = lists:member(ReadSegment, Segments),
-    State = if
-        CloseRead ->
-            ok = file:close(ReadFd),
+    State1 = State0#qs{ write_fd = close_if_deleted(WriteFd, Segments) },
+    State = case close_if_deleted({ReadSegment, ReadFd}, Segments) of
+        undefined ->
             State1#qs{ read_segment = undefined,
                        read_fd = undefined };
-        true ->
+        _ ->
             State1
     end,
     %% Then we delete the files.
@@ -594,6 +578,17 @@ delete_segments(Segments, State0 = #qs{ write_buffer = WriteBuffer0,
 %% ----
 %%
 %% Internal.
+
+close_if_deleted(undefined, _) ->
+    undefined;
+close_if_deleted(SegmentFd = {Segment, Fd}, Segments) ->
+    case lists:member(Segment, Segments) of
+        true ->
+            ok = file:close(Fd),
+            undefined;
+        false ->
+            SegmentFd
+    end.
 
 segment_entry_count() ->
     %% We use the same value as the index.
