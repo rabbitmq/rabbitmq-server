@@ -135,12 +135,6 @@ same_vhost(Vhost, Connection) ->
     end.
 
 force_close_connection(ReqData, Pid) ->
-    Reason =
-        case cowboy_req:header(<<"x-reason">>, ReqData) of
-            undefined ->
-                "Closed via management plugin";
-            V ->
-                binary_to_list(V)
-        end,
+    Reason = rabbit_mgmt_util:close_reason(ReqData),
     Pid ! {shutdown, Reason},
     ok.

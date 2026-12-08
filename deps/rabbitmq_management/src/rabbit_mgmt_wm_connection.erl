@@ -88,10 +88,7 @@ conn_stats(ReqData) ->
                                   rabbit_mgmt_util:range_ceil(ReqData)).
 
 force_close_connection(ReqData, Conn, Pid) ->
-    Reason = case cowboy_req:header(<<"x-reason">>, ReqData) of
-                 undefined -> "Closed via management plugin";
-                 V         -> binary_to_list(V)
-             end,
+    Reason = rabbit_mgmt_util:close_reason(ReqData),
     case proplists:get_value(type, Conn) of
         direct ->
             amqp_direct_connection:server_close(Pid, 320, Reason);
