@@ -390,6 +390,8 @@ Supported properties:
 * `filter.` (e.g. `filter.0`, `filter.1`, etc): prefix to use to define filter values for the subscription.
 * `match-unfiltered`: whether to return messages without any filter value or not.
 
+A subscription with more than 512 properties is refused with the `0x11` (precondition failed) response code.
+
 === Deliver
 
 Version 1
