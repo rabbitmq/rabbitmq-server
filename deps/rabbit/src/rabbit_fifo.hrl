@@ -112,7 +112,7 @@
                           credited | simple_prefetch} |
 
                          {dequeue, settled | unsettled} |
-                         cancel | remove |
+                         cancel | remove | detach |
                          %% new v4 format
                          {once | auto, credit_mode()}.
 
@@ -123,7 +123,17 @@
                            args => list(),
                            priority => 0..255,
                            timeout => milliseconds(),
-                           link_state_properties => true}.
+                           link_state_properties => true,
+                           resume => #{id := binary(),
+                                       timeout := milliseconds()}}.
+
+-type resume_outcome() :: accepted | rejected | released |
+                          {modified, DeliveryFailed :: boolean(),
+                           UndeliverableHere :: boolean(),
+                           Annotations :: #{atom() | binary() => term()}}.
+-type resume_recover() :: #{incarnation := consumer_key(),
+                            outcomes := [{msg_id(), resume_outcome()}],
+                            held := [msg_id()]}.
 
 -type applied_mfa() :: {module(), atom(), list()}.
 % represents a partially applied module call
@@ -170,6 +180,9 @@
         {cfg = #consumer_cfg{},
          status = up :: consumer_status() |
                         {suspected_down, consumer_status()} |
+                        %% a resumable consumer whose process went away
+                        {detached, ExpiresAt :: milliseconds(),
+                         consumer_status() | {timeout, consumer_status()}} |
                         %% a message has been pending for longer than the
                         %% consumer timeout
                         {timeout, consumer_status()},
@@ -293,6 +306,14 @@
                        DeliveryFailed :: boolean(),
                        msg()}.
 
+-record(resume,
+        {%% 0 means that the queue does not allow resumable consumers
+         timeout_max = 0 :: milliseconds(),
+         ids = #{} :: #{{Username :: binary(), ResumeId :: binary()} =>
+                            consumer_key()},
+         %% Resumed deliveries that have not been sent again yet.
+         pending = #{} :: #{consumer_key() => [msg_id()]}}).
+
 %% The work that one owner (AMQP session) does in one transaction.
 -record(pending_txn,
         {txn_id :: rabbit_txn_log:txn_id(),
@@ -383,7 +404,8 @@
          %% briefly but a real claim is never missing from it.
          claimed_consumers = #{} :: #{consumer_key() => true},
          %% The pending work of AMQP 1.0 transactions.
-         txns = #txns{} :: #txns{}
+         txns = #txns{} :: #txns{},
+         resume = #resume{} :: #resume{}
         }).
 
 -type config() :: #{name := atom(),
@@ -402,5 +424,6 @@
                     msg_ttl => non_neg_integer(),
                     created => non_neg_integer(),
                     consumer_disconnected_timeout => milliseconds(),
+                    consumer_resume_timeout_max => milliseconds(),
                     delayed_retry => delayed_retry()
                    }.

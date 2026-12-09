@@ -660,6 +660,7 @@ capabilities() ->
                                <<"initial-cluster-size">>,
                                %% Quorum policies
                                <<"delivery-limit">>, <<"acquired-limit">>,
+                               <<"consumer-resume-timeout-max">>,
                                <<"dead-letter-strategy">>,
                                <<"max-in-memory-length">>, <<"max-in-memory-bytes">>, <<"target-group-size">>,
                                %% JMS policies

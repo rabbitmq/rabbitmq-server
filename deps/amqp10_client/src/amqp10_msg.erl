@@ -15,6 +15,7 @@
          delivery_tag/1,
          handle/1,
          settled/1,
+         resumed/1,
          message_format/1,
          headers/1,
          header/2,
@@ -148,6 +149,14 @@ handle(#amqp10_msg{transfer = #'v1_0.transfer'{handle = Handle}}) ->
     unpack(Handle).
 
 -spec settled(amqp10_msg()) -> boolean().
+%% @doc Whether the message is a delivery that is resumed on a recovered
+%% link.
+-spec resumed(amqp10_msg()) -> boolean().
+resumed(#amqp10_msg{transfer = #'v1_0.transfer'{resume = true}}) ->
+    true;
+resumed(#amqp10_msg{}) ->
+    false.
+
 settled(#amqp10_msg{transfer = #'v1_0.transfer'{settled = Settled}}) ->
     Settled.
 

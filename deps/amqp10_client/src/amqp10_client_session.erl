@@ -83,6 +83,8 @@
                         durable => terminus_durability()}.
 -type source_def() :: #{address => terminus_address(),
                         durable => terminus_durability(),
+                        %% seconds
+                        timeout => non_neg_integer(),
                         distribution_mode => distribution_mode()}.
 
 %% A sender link to `coordinator' is a control link for transactions [4.2].
@@ -107,8 +109,14 @@
                          %% Outcomes supported by our source of a sender link.
                          outcomes => [binary()],
                          %% Capabilities of the coordinator target of a control link.
-                         coordinator_capabilities => [binary()]
+                         coordinator_capabilities => [binary()],
+                         %% for resuming a receiver link
+                         unsettled => #{binary() => unsettled_state()}
                         }.
+
+-type unsettled_state() :: null | accepted | released | rejected |
+                           {modified, DeliveryFailed :: boolean(),
+                            UndeliverableHere :: boolean()}.
 
 -type transfer_error() :: {error,
                            insufficient_credit |
@@ -917,6 +925,10 @@ make_source(#{role := {receiver, Source, _Pid}} = AttachArgs) ->
     #'v1_0.source'{address = make_address(Source),
                    durable = {uint, Durable},
                    expiry_policy = ExpiryPolicy,
+                   timeout = case Source of
+                                 #{timeout := Timeout} -> {uint, Timeout};
+                                 _ -> undefined
+                             end,
                    dynamic = Dynamic,
                    distribution_mode = DistMode,
                    filter = TranslatedFilter,
@@ -957,6 +969,20 @@ max_message_size(#{max_message_size := Size})
     {ulong, Size};
 max_message_size(_) ->
     undefined.
+
+make_unsettled(#{unsettled := Unsettled}) ->
+    {map, [{{binary, Tag}, unsettled_state(State)}
+           || Tag := State <- Unsettled]};
+make_unsettled(_) ->
+    undefined.
+
+unsettled_state(null) -> null;
+unsettled_state(accepted) -> amqp10_framing:encode(#'v1_0.accepted'{});
+unsettled_state(released) -> amqp10_framing:encode(#'v1_0.released'{});
+unsettled_state(rejected) -> amqp10_framing:encode(#'v1_0.rejected'{});
+unsettled_state({modified, DeliveryFailed, UndeliverableHere}) ->
+    amqp10_framing:encode(#'v1_0.modified'{delivery_failed = DeliveryFailed,
+                                           undeliverable_here = UndeliverableHere}).
 
 translate_terminus_durability(none) -> 0;
 translate_terminus_durability(configuration) -> 1;
@@ -1078,7 +1104,8 @@ send_attach(Send, #{name := Name, role := RoleTuple} = Args, {FromPid, _},
                             snd_settle_mode = snd_settle_mode(Args),
                             rcv_settle_mode = rcv_settle_mode(Args),
                             target = Target,
-                            max_message_size = MaxMessageSize},
+                            max_message_size = MaxMessageSize,
+                            unsettled = make_unsettled(Args)},
     ok = Send(Attach, State),
 
     Ref = make_link_ref(Role, self(), OutHandle),

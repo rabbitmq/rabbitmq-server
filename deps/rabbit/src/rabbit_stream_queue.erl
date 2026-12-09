@@ -1529,6 +1529,7 @@ capabilities() ->
                                <<"max-in-memory-length">>, <<"max-in-memory-bytes">>,
                                <<"max-priority">>, <<"overflow">>, <<"queue-mode">>,
                                <<"delivery-limit">>, <<"acquired-limit">>,
+                               <<"consumer-resume-timeout-max">>,
                                <<"ha-mode">>, <<"ha-params">>, <<"ha-sync-mode">>,
                                <<"ha-promote-on-shutdown">>, <<"ha-promote-on-failure">>,
                                <<"queue-master-locator">>,
