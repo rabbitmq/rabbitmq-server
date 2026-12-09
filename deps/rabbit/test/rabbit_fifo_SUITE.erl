@@ -2624,6 +2624,31 @@ single_active_consumer_priority_quiescing_down_delivery_limit_test(Config) ->
     {_, _} = run_log(Config, S0, Entries, fun single_active_invariant/1),
     ok.
 
+service_queue_requeue_after_delivery_test(Config) ->
+    S0 = test_init(?FUNCTION_NAME),
+    Pid1 = test_util:fake_pid(node()),
+    {CK1, C1} = {?LINE, {?LINE_B, self()}},
+    {CK2, C2} = {?LINE, {?LINE_B, self()}},
+    SQKeys = fun(#rabbit_fifo{service_queue = SQ}) ->
+                     [K || {_, K} <- priority_queue:to_list(SQ)]
+             end,
+    Entries =
+    [
+     {CK1, make_checkout(C1, {auto, {simple_prefetch, 2}}, #{})},
+     {CK2, make_checkout(C2, {auto, {simple_prefetch, 1}}, #{})},
+     ?ASSERT(_, fun(S) -> ?assertEqual([CK1, CK2], SQKeys(S)) end),
+     {?LINE, rabbit_fifo:make_enqueue(Pid1, 1, msg1)},
+     ?ASSERT(_, fun(S) -> ?assertEqual([CK2, CK1], SQKeys(S)) end),
+     {?LINE, rabbit_fifo:make_enqueue(Pid1, 2, msg2)},
+     ?ASSERT(_, fun(S) -> ?assertEqual([CK1], SQKeys(S)) end),
+     {?LINE, rabbit_fifo:make_enqueue(Pid1, 3, msg3)},
+     ?ASSERT(#rabbit_fifo{consumers = #{CK1 := #consumer{credit = 0},
+                                        CK2 := #consumer{credit = 0}}},
+             fun(S) -> ?assertEqual([], SQKeys(S)) end)
+    ],
+    {_, _} = run_log(Config, S0, Entries),
+    ok.
+
 single_active_consumer_priority_cancel_active_test(Config) ->
     S0 = init(#{name => ?FUNCTION_NAME,
                 queue_resource => rabbit_misc:r("/", queue, ?FUNCTION_NAME_B),

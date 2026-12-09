@@ -1685,6 +1685,7 @@ messages_total_prop(Conf, Commands) ->
 
 messages_total_invariant() ->
     fun(#rabbit_fifo{messages = M,
+                     service_queue = SQ,
                      consumers = C,
                      returns = R,
                      dlx = #rabbit_fifo_dlx{discards = D,
@@ -1706,11 +1707,15 @@ messages_total_invariant() ->
                                     Acc + length(Orphans)
                             end, Tot2, ByOwner),
             QTot = rabbit_fifo:query_messages_total(S),
-            case Tot == QTot of
-                true -> true;
-                false ->
+            SQKeys = [K || {_, K} <- priority_queue:to_list(SQ)],
+            case {Tot == QTot, length(SQKeys) == length(lists:usort(SQKeys))} of
+                {true, true} -> true;
+                {false, _} ->
                     ct:pal("message invariant failed Expected ~b Got ~b",
                            [Tot, QTot]),
+                    false;
+                {_, false} ->
+                    ct:pal("service queue has duplicate keys: ~tp", [SQKeys]),
                     false
             end
     end.
