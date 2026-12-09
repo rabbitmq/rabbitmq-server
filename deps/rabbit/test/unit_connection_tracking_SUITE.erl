@@ -31,6 +31,12 @@ groups() ->
           connection_count,
           connection_lookup,
           connection_tracking_event_churn,
+<<<<<<< HEAD
+=======
+          registration_with_delayed_events,
+          registration_failure,
+          direct_connection_registration,
+>>>>>>> aec7b45 (Direct connections: register for tracking before returning)
           channel_tracking_event_churn,
           tracking_handlers_survive_errors,
           channels_shut_down_only_for_amqpl_connections,
@@ -157,6 +163,88 @@ connection_tracking_event_churn(Config) ->
     ok = notify(Config, [{connection_closed, Closed(<<"open">>)}]),
     ?awaitMatch({0, 0, []}, tracked_connections(Config, Name, Name), ?TIMEOUT).
 
+<<<<<<< HEAD
+=======
+registration_with_delayed_events(Config) ->
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, register_with_delayed_events, []).
+
+register_with_delayed_events() ->
+    Name = atom_to_binary(?FUNCTION_NAME),
+    Details = fun(Pid) ->
+                      [{pid, Pid}, {name, Name}, {user, Name}, {vhost, Name}, {node, node()}]
+              end,
+    ok = sys:suspend(rabbit_event),
+    try
+        {Old, Ref} = spawn_monitor(fun() ->
+                            ok = rabbit_connection_tracking:connection_created(Details(self())),
+                            rabbit_core_metrics:connection_closed(self()),
+                            rabbit_event:notify(connection_closed, Details(self()))
+                        end),
+        receive {'DOWN', Ref, process, Old, Reason} -> ?assertEqual(normal, Reason)
+        after 5000 -> ct:fail(registration_blocked_by_events)
+        end,
+        ok = rabbit_connection_tracking:connection_created(Details(self()))
+    after
+        ok = sys:resume(rabbit_event)
+    end,
+    try
+        ok = rabbit_event:sync_notify(?FUNCTION_NAME, []),
+        ?assertMatch(#tracked_connection{pid = Pid} when Pid =:= self(),
+                     rabbit_connection_tracking:lookup(Name)),
+        ?assertEqual(1, rabbit_connection_tracking:count_local_tracked_items_of_user(Name))
+    after
+        rabbit_core_metrics:connection_closed(self()),
+        rabbit_event:sync_notify(connection_closed, Details(self()))
+    end,
+    ok.
+
+registration_failure(Config) ->
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, fail_registration, []).
+
+fail_registration() ->
+    Name = atom_to_binary(?FUNCTION_NAME),
+    Details = [{pid, self()}, {name, Name}, {user, Name}, {vhost, Name}, {node, node()}],
+    true = ets:insert(tracked_connection_per_user, {Name, invalid_counter}),
+    try
+        ?assertEqual({error, {error, badarg}}, rabbit_connection_tracking:connection_created(Details)),
+        ?assertEqual(not_found, rabbit_connection_tracking:lookup(Name)),
+        ?assertEqual(0, rabbit_connection_tracking:count_local_tracked_items_in_vhost(Name))
+    after
+        ets:delete(tracked_connection_per_user, Name)
+    end,
+    ok.
+
+direct_connection_registration(Config) ->
+    connection_registration(
+      Config,
+      fun() -> rabbit_ct_client_helpers:open_unmanaged_connection_direct(Config) end,
+      fun rabbit_ct_client_helpers:close_connection/1).
+
+%% With `rabbit_event` suspended, only a synchronous registration tracks the connection.
+connection_registration(Config, Open, Close) ->
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, sys, suspend, [rabbit_event]),
+    try
+        Conn = Open(),
+        ?assertMatch({1, 1, [_]}, tracked_connections(Config, <<"/">>, <<"guest">>)),
+        Close(Conn)
+    after
+        ok = rabbit_ct_broker_helpers:rpc(Config, 0, sys, resume, [rabbit_event])
+    end,
+    ?awaitMatch({0, 0, []}, tracked_connections(Config, <<"/">>, <<"guest">>), ?TIMEOUT),
+
+    rabbit_ct_broker_helpers:setup_meck(Config),
+    Mod = rabbit_connection_tracking,
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, meck, new, [Mod, [passthrough, no_link]]),
+    try
+        ok = rabbit_ct_broker_helpers:rpc(Config, 0, meck, expect,
+                                          [Mod, connection_created, 1, {error, test}]),
+        ?assertMatch({error, _}, Open()),
+        ?assertEqual({0, 0, []}, tracked_connections(Config, <<"/">>, <<"guest">>))
+    after
+        ok = rabbit_ct_broker_helpers:rpc(Config, 0, meck, unload, [Mod])
+    end.
+
+>>>>>>> aec7b45 (Direct connections: register for tracking before returning)
 channel_tracking_event_churn(Config) ->
     User = atom_to_binary(?FUNCTION_NAME),
     [OpenChPid | ChPids] = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, dead_pids,

@@ -57,6 +57,19 @@
 %% API
 %%
 
+<<<<<<< HEAD
+=======
+-spec connection_created(rabbit_event:event_props()) -> ok | {error, term()}.
+connection_created(Infos) ->
+    try register_tracked(tracked_connection_from_connection_created(Infos)) of
+        ok ->
+            rabbit_core_metrics:connection_created(pget(pid, Infos), Infos),
+            rabbit_event:notify(connection_created, Infos)
+    catch
+        Class:Reason -> {error, {Class, Reason}}
+    end.
+
+>>>>>>> aec7b45 (Direct connections: register for tracking before returning)
 %% Behaviour callbacks
 
 %% Connection events are handled in the calling `rabbit_event` process, so
