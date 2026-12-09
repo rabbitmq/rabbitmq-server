@@ -70,7 +70,21 @@ init_per_group(_, Config) ->
 end_per_group(_, Config) ->
     Config.
 
+init_per_testcase(Testcase, Config0)
+  when Testcase =:= autodelete_on_each_node orelse
+       Testcase =:= redeclare_on_another_node_during_autodelete ->
+    _ = rabbit_ct_broker_helpers:rpc_all(Config0, code, ensure_loaded, [mirrored_supervisor]),
+    case lists:all(fun(Exported) -> Exported end,
+                   rabbit_ct_broker_helpers:rpc_all(
+                     Config0, erlang, function_exported,
+                     [mirrored_supervisor, delete_local_child, 2])) of
+        true  -> init_per_testcase1(Testcase, Config0);
+        false -> {skip, "some nodes leave autodeleted shovel supervisors behind"}
+    end;
 init_per_testcase(Testcase, Config0) ->
+    init_per_testcase1(Testcase, Config0).
+
+init_per_testcase1(Testcase, Config0) ->
     SrcQ = list_to_binary(atom_to_list(Testcase) ++ "_src"),
     DestQ = list_to_binary(atom_to_list(Testcase) ++ "_dest"),
     DestQ2 = list_to_binary(atom_to_list(Testcase) ++ "_dest2"),
