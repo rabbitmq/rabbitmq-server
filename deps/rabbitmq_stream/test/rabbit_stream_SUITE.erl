@@ -77,6 +77,7 @@ groups() ->
        user_connection_limit,
        node_connection_limit,
        open_must_follow_tune,
+       connection_registration,
        connection_should_be_closed_on_token_expiry,
        connection_should_be_closed_if_token_expired_at_open,
        connection_should_be_closed_if_token_expired_at_update_secret,
@@ -1330,6 +1331,7 @@ set_filter_size(Config) ->
     ok.
 
 vhost_connection_limit(Config) ->
+    ?awaitMatch(0, count_connections_per_vhost(Config), 30000),
     T = gen_tcp,
     Port = get_port(T, Config),
     Opts = get_opts(T),
@@ -1346,8 +1348,7 @@ vhost_connection_limit(Config) ->
     C2_1 = test_peer_properties(T, S2, C2_0),
     C2_2 = test_authenticate(T, S2, C2_1),
 
-    %% Wait for connection tracking to sync
-    ?awaitMatch(2, count_connections_per_vhost(Config), 30000),
+    ?assertEqual(2, count_connections_per_vhost(Config)),
 
     %% Third connection should fail
     {ok, S3} = T:connect("localhost", Port, Opts),
@@ -1375,6 +1376,7 @@ vhost_connection_limit(Config) ->
     ok.
 
 user_connection_limit(Config) ->
+    ?awaitMatch(0, count_connections_per_vhost(Config), 30000),
     T = gen_tcp,
     Port = get_port(T, Config),
     Opts = get_opts(T),
@@ -1385,8 +1387,7 @@ user_connection_limit(Config) ->
     C1_1 = test_peer_properties(T, S1, C1_0),
     C1_2 = test_authenticate(T, S1, C1_1),
 
-    %% Wait for connection tracking to sync
-    ?awaitMatch(1, count_connections_per_vhost(Config), 30000),
+    ?assertEqual(1, count_connections_per_vhost(Config)),
 
     %% Second connection should fail
     {ok, S2} = T:connect("localhost", Port, Opts),
@@ -1481,6 +1482,42 @@ recv_until_closed(T, S) ->
     case T:recv(S, 0, 10000) of
         {ok, _} -> recv_until_closed(T, S);
         {error, closed} -> closed
+    end.
+
+connection_registration(Config) ->
+    ?awaitMatch(0, count_connections_per_vhost(Config), 30000),
+    T = gen_tcp,
+    Port = get_port(T, Config),
+    Opts = get_opts(T),
+    ok = rpc(Config, 0, sys, suspend, [rabbit_event]),
+    try
+        {ok, S1} = T:connect("localhost", Port, Opts),
+        C1 = test_authenticate(T, S1, test_peer_properties(T, S1, rabbit_stream_core:init(0))),
+        ?assertEqual(1, count_connections_per_vhost(Config)),
+        _ = test_close(T, S1, C1),
+        closed = wait_for_socket_close(T, S1, 10)
+    after
+        ok = rpc(Config, 0, sys, resume, [rabbit_event])
+    end,
+    ?awaitMatch(0, count_connections_per_vhost(Config), 30000),
+
+    rabbit_ct_broker_helpers:setup_meck(Config),
+    Mod = rabbit_connection_tracking,
+    ok = rpc(Config, 0, meck, new, [Mod, [no_link, passthrough]]),
+    try
+        ok = rpc(Config, 0, meck, expect, [Mod, connection_created, 1, {error, test}]),
+        {ok, S2} = T:connect("localhost", Port, Opts),
+        C2_1 = test_peer_properties(T, S2, rabbit_stream_core:init(0)),
+        C2_2 = test_plain_sasl_authenticate(T, S2, sasl_handshake(T, S2, C2_1), <<"guest">>),
+        {{tune, _, _}, C2_3} = receive_commands(T, S2, C2_2),
+        ok = T:send(S2, rabbit_stream_core:frame({response, 0, {tune, ?DEFAULT_FRAME_MAX, 0}})),
+        ok = T:send(S2, request(3, {open, <<"/">>})),
+        {Cmd, _} = receive_commands(T, S2, C2_3),
+        ?assertMatch({response, 3, {open, ?RESPONSE_CODE_INTERNAL_ERROR, _}}, Cmd),
+        closed = wait_for_socket_close(T, S2, 10),
+        ?assertEqual(0, count_connections_per_vhost(Config))
+    after
+        ok = rpc(Config, 0, meck, unload, [Mod])
     end.
 
 count_connections_per_vhost(Config)  ->
