@@ -77,28 +77,43 @@ child_exists(Name) ->
               end,
               mirrored_supervisor:which_children(?SUPERVISOR)).
 
-stop_child({VHost, ShovelName} = Name) ->
+stop_child(Name) ->
+    case get({shovel_worker_autodelete, Name}) of
+        true ->
+            %% Stopping our own supervisor here would deadlock. A redeclaration
+            %% can reuse its child ID before the spawned process runs.
+            Sup = rabbit_misc:get_parent(),
+            _ = spawn(fun() -> do_stop_child(Name, Sup) end),
+            ok;
+        _ ->
+            do_stop_child(Name, any)
+    end.
+
+do_stop_child({VHost, ShovelName} = Name, Target) ->
     ?LOG_DEBUG("Asked to stop a dynamic Shovel named '~ts' in virtual host '~ts'", [ShovelName, VHost]),
     LockId = rabbit_shovel_locks:lock(Name),
-    case get({shovel_worker_autodelete, Name}) of
-        true -> ok; %% [1]
-        _ ->
-            Id = id(Name),
-            case stop_and_delete_child(Id) of
-                ok ->
-                    ok;
-                {error, not_found} ->
-                    TmpExpId = temp_experimental_id(Name),
-                    _ = stop_and_delete_child(TmpExpId),
-                    ok
-            end,
-            %% A worker killed before it finishes starting up does not run
-            %% `terminate/2`, the only place that removes its status entry.
-            %% Remove it here so a deleted Shovel leaves no stale status behind.
-            ok = rabbit_shovel_status:remove(Name)
+    try
+        stop_child_locked(Name, Target)
+    after
+        rabbit_shovel_locks:unlock(LockId)
+    end.
+
+stop_child_locked(_Name, Sup) when is_pid(Sup) ->
+    mirrored_supervisor:delete_local_child(?SUPERVISOR, Sup);
+stop_child_locked(Name, any) ->
+    Id = id(Name),
+    case stop_and_delete_child(Id) of
+        ok ->
+            ok;
+        {error, not_found} ->
+            TmpExpId = temp_experimental_id(Name),
+            _ = stop_and_delete_child(TmpExpId),
+            ok
     end,
-    rabbit_shovel_locks:unlock(LockId),
-    ok.
+    %% A worker killed before it finishes starting up does not run
+    %% `terminate/2`, the only place that removes its status entry.
+    %% Remove it here so a deleted Shovel leaves no stale status behind.
+    rabbit_shovel_status:remove(Name).
 
 stop_and_delete_child(Id) ->
     case mirrored_supervisor:terminate_child(?SUPERVISOR, Id) of
@@ -110,14 +125,6 @@ stop_and_delete_child(Id) ->
         {error, not_found} = Error ->
             Error
     end.
-
-%% [1] An autodeleting worker removes its own parameter, and thus ends
-%% up here via the parameter callback. It is a transient worker that
-%% is just about to terminate normally - so we don't need to tell the
-%% supervisor to stop us - and as usual if we call into our own
-%% supervisor we risk deadlock.
-%%
-%% See rabbit_shovel_worker:terminate/2
 
 cleanup_specs() ->
     Children = mirrored_supervisor:which_children(?SUPERVISOR),

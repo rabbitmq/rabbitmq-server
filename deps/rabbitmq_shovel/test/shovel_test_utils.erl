@@ -11,6 +11,7 @@
 -include_lib("common_test/include/ct.hrl").
 
 -export([set_param/3, set_param/4, set_param/5, set_param_nowait/3,
+         set_param_nowait/5,
          await_shovel/2, await_shovel/3, await_shovel/4,
          shovels_from_status/0, shovels_from_status/1,
          shovels_from_parameters/0,
@@ -30,7 +31,8 @@
          amqp10_publish_expect/5, amqp10_declare_queue/3,
          amqp10_subscribe/2, amqp10_expect/2,
          amqp10_publish_msg/4,
-         await_autodelete/2,
+         await_autodelete/2, await_autodelete/4,
+         delay_next_shovel_lock/2, delay_next_shovel_lock1/1,
          with_duration_floor/3,
          invalid_param/2, invalid_param/3,
          valid_param/2, valid_param/3, valid_param1/3,
@@ -389,7 +391,30 @@ await_autodelete(Config, Node, Name, Timeout) ->
               Status = rabbit_ct_broker_helpers:rpc(
                          Config, Node, ?MODULE, shovels_from_status, []),
               not lists:member(Name, Status)
+      end, Timeout),
+    rabbit_ct_helpers:await_condition(
+      fun() ->
+              Children = rabbit_ct_broker_helpers:rpc(
+                           Config, Node, mirrored_supervisor, which_children,
+                           [rabbit_shovel_dyn_worker_sup_sup]),
+              not lists:keymember({<<"/">>, Name}, 1, Children)
       end, Timeout).
+
+delay_next_shovel_lock(Config, Node) ->
+    rabbit_ct_broker_helpers:setup_meck(Config, [?MODULE]),
+    ok = rabbit_ct_broker_helpers:rpc(Config, Node, meck, new,
+                                      [rabbit_shovel_locks, [passthrough, no_link]]),
+    ok = rabbit_ct_broker_helpers:rpc(Config, Node, ?MODULE, delay_next_shovel_lock1, [self()]).
+
+delay_next_shovel_lock1(Test) ->
+    Delay = fun(Name) ->
+                Test ! {awaiting_shovel_lock, self()},
+                receive resume -> meck:passthrough([Name])
+                after 60_000 -> exit(shovel_lock_timeout)
+                end
+            end,
+    meck:expect(rabbit_shovel_locks, lock, 1,
+                meck:seq([meck:exec(Delay), meck:passthrough()])).
 
 with_duration_floor(Config, Value, Fun) ->
     Key = delete_after_duration_floor,
