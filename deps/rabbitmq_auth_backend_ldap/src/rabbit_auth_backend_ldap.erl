@@ -625,11 +625,18 @@ with_ldap({ok, Creds}, Fun, Servers) ->
     worker_pool:submit(
       ldap_pool,
       fun () ->
-              case with_login(Creds, Servers, Opts, Fun) of
+              try with_login(Creds, Servers, Opts, Fun) of
                   {error, {gen_tcp_error, _}} ->
                       purge_connection(Creds, Servers, Opts),
                       with_login(Creds, Servers, Opts, Fun);
                   Result -> Result
+              catch
+                  %% An exit of a pool worker counts towards the restart intensity of the pool.
+                  Class:Reason ->
+                      ?LOG_ERROR("LDAP operation failed: ~tp:~tP",
+                                 [Class, Reason, ?FORMAT_DEPTH_LIMIT],
+                                 #{domain => ?RMQLOG_DOMAIN_LDAP}),
+                      {error, ldap_evaluate_error}
               end
       end, reuse).
 
@@ -1015,7 +1022,7 @@ dn_lookup(Username, LDAP, When) ->
                 _          -> dn_lookup_refused(Username)
             end;
         {error, _} = E ->
-            exit(E)
+            E
     end.
 
 existing_user_dn(Username, LDAP) ->
