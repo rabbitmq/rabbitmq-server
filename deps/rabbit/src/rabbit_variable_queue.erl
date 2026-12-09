@@ -461,7 +461,8 @@ process_recovery_terms(Terms) ->
         PRef      -> {PRef, Terms}
     end.
 
-terminate(Reason, State) ->
+terminate(Reason, State0) ->
+    {_, State} = delete_empty_write_segment(purge_pending_ack(true, State0)),
     State1 = #vqstate { virtual_host        = VHost,
                         next_seq_id         = NextSeqId,
                         redeliver_seq_id    = ReDeliverSeqId,
@@ -470,8 +471,7 @@ terminate(Reason, State) ->
                         persistent_bytes    = PBytes,
                         index_state         = IndexState,
                         store_state         = StoreState,
-                        msg_store_clients   = {MSCStateP, MSCStateT} } =
-        purge_pending_ack(true, State),
+                        msg_store_clients   = {MSCStateP, MSCStateT} } = State,
     PRef = case MSCStateP of
                undefined -> undefined;
                _         -> ok = maybe_client_terminate(MSCStateP),
@@ -726,11 +726,26 @@ handle_pre_hibernate(State = #vqstate{ msg_store_clients = MSCState0 }) ->
     MSCState = msg_store_pre_hibernate(MSCState0),
     State1 = sync(State#vqstate{msg_store_clients = MSCState}),
     Store0 = rabbit_classic_queue_store_v2:close_write_fd(State1#vqstate.store_state),
-    Store = case depth(State1) of
-        0 -> rabbit_classic_queue_store_v2:clear_cache(Store0);
-        _ -> Store0
-    end,
-    State1#vqstate{store_state = Store}.
+    State2 = State1#vqstate{store_state = Store0},
+    case depth(State2) of
+        0 ->
+            {DeletedSegments, State3 = #vqstate{store_state = Store,
+                                                next_seq_id = NextSeqId0}} =
+                delete_empty_write_segment(State2),
+            %% The next publish moves to a new segment so that the deleted
+            %% files are not recreated with the same names. `NextSeqId0 - 1`
+            %% is the last seq id used, so `next_seq_id` does not change
+            %% when it is already at a segment boundary.
+            NextSeqId = case DeletedSegments of
+                [_] ->
+                    rabbit_classic_queue_index_v2:next_segment_boundary(NextSeqId0 - 1);
+                [] ->
+                    NextSeqId0
+            end,
+            State3#vqstate{store_state = rabbit_classic_queue_store_v2:clear_cache(Store),
+                           next_seq_id = NextSeqId};
+        _ -> State2
+    end.
 
 sync(State = #vqstate { index_state = IndexState0,
                         store_state = StoreState0,
@@ -1639,17 +1654,28 @@ maybe_write_index_to_disk(Force, MsgStatus = #msg_status {
                                    is_persistent = IsPersistent,
                                    msg_location  = MsgLocation,
                                    msg_props     = MsgProps},
-                          State = #vqstate{index_state = IndexState})
+                          State = #vqstate{index_state = IndexState,
+                                           store_state = StoreState0})
   when Force orelse IsPersistent ->
-    IndexState2 = rabbit_classic_queue_index_v2:publish(
+    {DeletedSegments, IndexState2} = rabbit_classic_queue_index_v2:publish(
                     MsgId, SeqId, MsgLocation, MsgProps, IsPersistent,
                     persist_to(MsgStatus) =:= msg_store,
                     IndexState),
+    StoreState = rabbit_classic_queue_store_v2:delete_segments(DeletedSegments, StoreState0),
     {MsgStatus#msg_status{index_on_disk = true},
-     State#vqstate{index_state = IndexState2}};
+     State#vqstate{index_state = IndexState2,
+                   store_state = StoreState}};
 
 maybe_write_index_to_disk(_Force, MsgStatus, State) ->
     {MsgStatus, State}.
+
+delete_empty_write_segment(State = #vqstate{index_state = IndexState0,
+                                            store_state = StoreState0}) ->
+    {DeletedSegments, IndexState} =
+        rabbit_classic_queue_index_v2:delete_empty_write_segment(IndexState0),
+    StoreState = rabbit_classic_queue_store_v2:delete_segments(DeletedSegments, StoreState0),
+    {DeletedSegments, State#vqstate{index_state = IndexState,
+                                    store_state = StoreState}}.
 
 maybe_write_to_disk(ForceMsg, ForceIndex, MsgStatus, State) ->
     {MsgStatus1, State1} = maybe_write_msg_to_disk(ForceMsg, MsgStatus, State),
