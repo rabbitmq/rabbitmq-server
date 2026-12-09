@@ -147,10 +147,26 @@ unescape(?COLON_ESC, Fun) -> Fun(?COLON);
 unescape(?CR_ESC,    Fun) -> Fun(?CR);
 unescape(Ch,        _Fun) -> {error, {bad_escape, [?BSL, Ch]}}.
 
+<<<<<<< HEAD
 parse_body(Content, Frame = #stomp_frame{command = Command}) ->
     case Command of
         "SEND" -> parse_body(Content, Frame, [], integer_header(Frame, ?HEADER_CONTENT_LENGTH, unknown));
         _ -> parse_body(Content, Frame, [], unknown)
+=======
+%% First occurrence of a header name wins.
+%% Duplicates are discarded without allocation.
+%% The limit is checked only when a genuinely new header would be added.
+insert_header(Name, Value, S = #ps{hdrs = Hdrs,
+                                    config = #stomp_parser_config{
+                                                max_headers = MaxHeaders}}) ->
+    case Hdrs of
+        #{Name := _} ->
+            {ok, S};
+        _ when map_size(Hdrs) >= MaxHeaders ->
+            {error, {max_headers, MaxHeaders}};
+        _ ->
+            {ok, S#ps{hdrs = Hdrs#{detach(Name) => detach(Value)}}}
+>>>>>>> a343788 (Native STOMP: reduce peak memory use in the parser)
     end.
 
 parse_body(Content, Frame, Chunks, unknown) ->
@@ -174,7 +190,13 @@ parse_body2(Content, Frame, Chunks, {done, Pos}) ->
     {ok, Frame#stomp_frame{body_iolist = Body}, Rest}.
 
 finalize_chunk(<<>>,  Chunks) -> Chunks;
-finalize_chunk(Chunk, Chunks) -> [Chunk | Chunks].
+finalize_chunk(Chunk, Chunks) -> [detach(Chunk) | Chunks].
+
+detach(Bin) ->
+    case binary:referenced_byte_size(Bin) > 2 * byte_size(Bin) of
+        true  -> binary:copy(Bin);
+        false -> Bin
+    end.
 
 default_value({ok, Value}, _DefaultValue) -> Value;
 default_value(not_found,    DefaultValue) -> DefaultValue.
