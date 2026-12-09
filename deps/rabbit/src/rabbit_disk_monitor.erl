@@ -32,7 +32,7 @@
          get_disk_free/0, get_mount_free/0, set_enabled/1]).
 
 %% For testing
--export([resolve_data_dir/1]).
+-export([resolve_data_dir/1, mounts_containing/2]).
 
 -define(SERVER, ?MODULE).
 -define(ETS_NAME, ?MODULE).
@@ -582,7 +582,31 @@ enable(#state{dir = Dir,
     end.
 
 resolve_data_dir() ->
-    resolve_data_dir(disksup:get_disk_info(rabbit:data_dir())).
+    DataDir = rabbit:data_dir(),
+    Infos = case io_lib:printable_latin1_list(DataDir) of
+                true ->
+                    disksup:get_disk_info(DataDir);
+                false ->
+                    %% disksup:get_disk_info/1 formats the path into a `df'
+                    %% command with `~s', which fails with badarg, and crashes
+                    %% disksup, for a character beyond Latin-1. Match the data
+                    %% directory against every mount point instead.
+                    mounts_containing(DataDir, disksup:get_disk_info())
+            end,
+    resolve_data_dir(Infos).
+
+%% The disk infos whose mount point is the directory or one of its ancestors.
+-spec mounts_containing(file:filename(),
+                        [{string(), non_neg_integer(), non_neg_integer(),
+                          non_neg_integer()}]) ->
+    [{string(), non_neg_integer(), non_neg_integer(), non_neg_integer()}].
+mounts_containing(_Dir, [{"none", 0, 0, 0}] = Infos) ->
+    %% disksup is not available; resolve_data_dir/1 reports it.
+    Infos;
+mounts_containing(Dir, Infos) ->
+    DirParts = filename:split(filename:absname(Dir)),
+    [Info || {MountPoint, _, _, _} = Info <- Infos,
+             lists:prefix(filename:split(MountPoint), DirParts)].
 
 -spec resolve_data_dir([{string(), non_neg_integer(), non_neg_integer(), non_neg_integer()}]) ->
     {ok, string()} | {error, term()}.

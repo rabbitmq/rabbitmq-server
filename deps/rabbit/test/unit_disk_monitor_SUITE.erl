@@ -28,7 +28,8 @@ groups() ->
         ]},
       {resolve_data_dir_tests, [], [
           resolve_data_dir_single_result,
-          resolve_data_dir_multiple_results_picks_most_specific
+          resolve_data_dir_multiple_results_picks_most_specific,
+          mounts_containing_unicode_dir
         ]},
       {sequential_tests, [], [
           set_disk_free_limit_command
@@ -140,6 +141,20 @@ resolve_data_dir_single_result(_Config) ->
 resolve_data_dir_multiple_results_picks_most_specific(_Config) ->
     Infos = [{"/", 1000, 500, 50}, {"/var", 2000, 1000, 50}],
     ?assertEqual({ok, "/var"}, rabbit_disk_monitor:resolve_data_dir(Infos)).
+
+%% disksup:get_disk_info/1 can't take a path with characters beyond Latin-1,
+%% so such a data directory is matched against all mount points.
+mounts_containing_unicode_dir(_Config) ->
+    Dir = "/var/lib/bunny\x{1F407}bunny/mnesia",
+    Infos = [{"/", 1000, 500, 50},
+             {"/var", 2000, 1000, 50},
+             {"/var/lib/bun", 3000, 1500, 50},
+             {"/mnt", 4000, 2000, 50}],
+    Matching = rabbit_disk_monitor:mounts_containing(Dir, Infos),
+    ?assertEqual([{"/", 1000, 500, 50}, {"/var", 2000, 1000, 50}], Matching),
+    ?assertEqual({ok, "/var"}, rabbit_disk_monitor:resolve_data_dir(Matching)),
+    ?assertEqual([{"none", 0, 0, 0}],
+                 rabbit_disk_monitor:mounts_containing(Dir, [{"none", 0, 0, 0}])).
 
 set_disk_free_limit_command(Config) ->
     passed = rabbit_ct_broker_helpers:rpc(Config, 0,
