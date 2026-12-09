@@ -306,7 +306,11 @@ map_has_value0({_Bucket, SameVal, _I}, SameVal) ->
 map_has_value0({_Bucket, _OtherVal, I}, Val) ->
     map_has_value0(maps:next(I), Val).
 
+%% `mc:message_id/1` and `mc:correlation_id/1` specs list fewer types than AMQP 1.0 allows.
+-dialyzer({nowarn_function, unwrap/1}).
 unwrap(undefined) ->
     undefined;
 unwrap({_, V}) ->
+    V;
+unwrap(V) ->
     V.
