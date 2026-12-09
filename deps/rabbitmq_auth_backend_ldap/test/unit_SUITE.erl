@@ -37,6 +37,7 @@ all() ->
      nested_group_search_with_several_parents,
      query_operators_propagate_search_errors,
      for_query_resolution,
+     aborted_match_is_an_error,
      authorisation_callbacks_deny_on_search_errors,
      topic_read_query_variables_with_wildcard_word,
      rfc4514_escape_value,
@@ -1278,6 +1279,20 @@ query_operators_propagate_search_errors(_Config) ->
               ?assertEqual(Admin, E({'and', [Q1, {constant, false}]})),
               ?assertEqual(Admin, E({'not', {'or', [Q1, {constant, false}]}}))
       end).
+
+aborted_match_is_an_error(_Config) ->
+    E = fun(Q) -> rabbit_auth_backend_ldap:evaluate(Q, [], undefined, undefined) end,
+    Long = lists:duplicate(60_000, $x),
+    Match = {match, {string, "plant.control." ++ Long}, {string, "^plant\\..*\\.control"}},
+    Multi = {match, {string, "plant.control." ++ Long}, ["^plant\\..*\\.control"]},
+    [begin
+         ?assertMatch({error, _}, E(Q)),
+         ?assertMatch({error, _}, E({'not', Q})),
+         ?assertMatch({error, _}, E({'not', {'or', [Q, {constant, false}]}})),
+         ?assertMatch({error, _}, E({'not', {'and', [{constant, true}, Q]}}))
+     end || Q <- [Match, Multi]],
+    ?assertEqual(true, E({'not', {match, {string, "other"}, {string, "^plant"}}})),
+    ?assertEqual(true, E({match, {string, "plant.line1.control"}, {string, "^plant\\..*\\.control"}})).
 
 for_query_resolution(_Config) ->
     Args = [{username, <<"a|.*">>}, {resource, queue}, {name, <<"anything">>}],
