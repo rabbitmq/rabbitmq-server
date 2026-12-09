@@ -42,8 +42,11 @@
 -define(DEFAULT_DISK_FREE_LIMIT, 50000000).
 
 -record(mount,
-        {%% name set in configuration
+        {%% name set in configuration, unique among the mounts
          name :: binary(),
+         %% mount point path set in configuration. Several mounts may share
+         %% a path, for example to set a different limit per queue type.
+         path :: file:filename(),
          %% number set in configuration, used to order the disks in the UI
          precedence :: integer(),
          %% minimum bytes available
@@ -70,9 +73,9 @@
           timer,
           %% is the data directory free disk space alarm currently in effect?
           alarmed,
-          %% set of mount paths for which a free disk space alarm is currently
+          %% set of mount names for which a free disk space alarm is currently
           %% in effect
-          alarmed_mounts = sets:new([{version, 2}]) :: sets:set(file:filename()),
+          alarmed_mounts = sets:new([{version, 2}]) :: sets:set(binary()),
           %% set of queue types for which a free disk space alarm is currently
           %% in effect
           alarmed_queue_types = sets:new([{version, 2}]) :: sets:set(module()),
@@ -90,7 +93,8 @@
 
 -type disk_free_limit() :: integer() | {'absolute', integer()} | string() | {'mem_relative', float() | integer()}.
 
--type mounts() :: #{file:filename() => #mount{}}.
+%% Keyed by mount name: names are unique, paths are not.
+-type mounts() :: #{binary() => #mount{}}.
 
 %%----------------------------------------------------------------------------
 
@@ -206,19 +210,15 @@ handle_call({set_disk_free_limit, Limit}, _From, State) ->
 
 handle_call({set_disk_free_limit, Name, Limit}, _From,
             #state{mounts = Mounts0} = State) ->
-    MatchingMount = lists:search(
-                      fun({_Path, #mount{name = N}}) ->
-                              Name =:= N
-                      end, maps:to_list(Mounts0)),
-    case MatchingMount of
-        {value, {Path, Mount}} ->
+    case Mounts0 of
+        #{Name := Mount} ->
             ?LOG_INFO("Updated disk free limit of mount '~ts'", [Name]),
-            Mounts = Mounts0#{Path := Mount#mount{limit = Limit}},
+            Mounts = Mounts0#{Name := Mount#mount{limit = Limit}},
             %% Re-evaluate alarms right away so that lowering a limit clears a
             %% standing alarm (and raising it sets one) without waiting for the
             %% next periodic check.
             {reply, ok, internal_update(State#state{mounts = Mounts})};
-        false ->
+        _ ->
             ?LOG_WARNING("Cannot set disk free limit for mount '~ts' since "
                          "the name does not match any known mounts.", [Name]),
             {reply, ok, State}
@@ -341,11 +341,11 @@ internal_update(#state{limit = DataDirLimit,
     ets:insert(?ETS_NAME, {disk_free, DataDirFree}),
 
     NewMounts = maps:map(
-                 fun(Path, M) ->
+                 fun(_Name, #mount{path = Path} = M) ->
                          Available = maps:get(Path, DiskFree, 'NaN'),
                          M#mount{available = Available}
                  end, Mounts),
-    ets:insert(?MOUNT_ETS_NAME, [M || _Path := M <- NewMounts]),
+    ets:insert(?MOUNT_ETS_NAME, [M || _Name := M <- NewMounts]),
 
     %% The "before" sets are the alarms actually in effect, persisted in the
     %% state, rather than a value recomputed from the current mounts. The
@@ -361,10 +361,9 @@ internal_update(#state{limit = DataDirLimit,
     NewlyAlarmedQTs = sets:subtract(NewAlarmedQTs, AlarmedQTs),
 
     lists:foreach(
-      fun(Path) ->
-              #mount{name = Name,
-                     limit = Limit,
-                     available = Available} = maps:get(Path, NewMounts),
+      fun(Name) ->
+              #mount{limit = Limit,
+                     available = Available} = maps:get(Name, NewMounts),
               emit_update_info(Name, "insufficient", Available, Limit)
       end, lists:sort(sets:to_list(NewlyAlarmedMs))),
     lists:foreach(
@@ -373,10 +372,9 @@ internal_update(#state{limit = DataDirLimit,
               rabbit_alarm:set_alarm({Alarm, []})
       end, lists:sort(sets:to_list(NewlyAlarmedQTs))),
     lists:foreach(
-      fun(Path) ->
-              #mount{name = Name,
-                     limit = Limit,
-                     available = Available} = maps:get(Path, NewMounts),
+      fun(Name) ->
+              #mount{limit = Limit,
+                     available = Available} = maps:get(Name, NewMounts),
               emit_update_info(Name, "sufficient", Available, Limit)
       end, lists:sort(sets:to_list(NewlyClearedMs))),
     lists:foreach(
@@ -400,16 +398,16 @@ emit_update_info(MountPoint, StateStr, CurrentFree, Limit) ->
       "Free space of disk '~ts' is ~ts. Free bytes: ~b. Limit: ~b",
       [MountPoint, StateStr, CurrentFree, Limit]).
 
--spec alarmed_mounts(mounts()) -> sets:set(file:filename()).
+-spec alarmed_mounts(mounts()) -> sets:set(binary()).
 alarmed_mounts(Mounts) ->
     maps:fold(
-      fun (Path, #mount{available = Available,
+      fun (Name, #mount{available = Available,
                         limit = Limit}, Acc) when Available < Limit ->
               %% Note: 'NaN' < Limit is false (numbers sort before atoms),
               %% so a mount without disk information raises no alarm, as for
               %% the data directory.
-              sets:add_element(Path, Acc);
-          (_Path, _Mount, Acc) ->
+              sets:add_element(Name, Acc);
+          (_Name, _Mount, Acc) ->
               Acc
       end, sets:new([{version, 2}]), Mounts).
 
@@ -417,24 +415,25 @@ alarmed_mounts(Mounts) ->
     sets:set(module()).
 alarmed_queue_types(MountPoints) ->
     maps:fold(
-      fun (_Path, #mount{available = Available,
+      fun (_Name, #mount{available = Available,
                          limit = Limit,
                          queue_types = QTs}, Acc) when Available < Limit ->
               %% Note: 'NaN' < Limit is false (numbers sort before atoms),
               %% so a mount without disk information raises no alarm, as for
               %% the data directory.
               sets:union(QTs, Acc);
-          (_Path, _Mount, Acc) ->
+          (_Name, _Mount, Acc) ->
               Acc
       end, sets:new([{version, 2}]), MountPoints).
 
 -spec get_disk_free(#state{}) ->
     #{file:filename() => AvailableB :: non_neg_integer()}.
 get_disk_free(#state{dir = DataDir, mounts = Mounts}) ->
+    Paths = #{Path => true || _Name := #mount{path = Path} <- Mounts},
     #{Mount => AvailableKiB * 1024 ||
       {Mount, Total, AvailableKiB, Capacity} <- disksup:get_disk_info(),
       {Total, AvailableKiB, Capacity} =/= {0, 0, 0},
-      Mount =:= DataDir orelse is_map_key(Mount, Mounts)}.
+      Mount =:= DataDir orelse is_map_key(Mount, Paths)}.
 
 interpret_limit({mem_relative, Relative})
     when is_number(Relative) ->
@@ -465,10 +464,10 @@ interval(#state{actual = DataDirAvailable,
                          1_000_000_000
                  end,
     SmallestGap = maps:fold(
-                    fun (_Path, #mount{available = A, limit = L}, Min)
+                    fun (_Name, #mount{available = A, limit = L}, Min)
                           when is_integer(A) ->
                             erlang:min(A - L, Min);
-                        (_Path, _Mount, Min) ->
+                        (_Name, _Mount, Min) ->
                             Min
                     end, DataDirGap, Mounts),
     IdealInterval = 2 * SmallestGap / fast_rate(),
@@ -516,10 +515,11 @@ mounts() ->
                                       QTs = sets:from_list(Known,
                                                            [{version, 2}]),
                                       Mount = #mount{name = Name,
+                                                     path = Path,
                                                      precedence = Prec,
                                                      limit = Limit,
                                                      queue_types = QTs},
-                                      Acc#{Path => Mount}
+                                      Acc#{Name => Mount}
                               end;
                           {error, parse_error} ->
                               ?LOG_ERROR("Unable to parse free disk limit "
