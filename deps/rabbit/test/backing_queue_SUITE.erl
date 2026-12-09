@@ -3221,7 +3221,7 @@ v2_variable_queue_crash_with_empty_write_segment1(_Config) ->
     {Pid, MRef} = spawn_monitor(
       fun() ->
               VQ0 = variable_queue_init(Q, false),
-              %% The message is synced so that only its ack can be lost.
+              %% The message is synced so that only its ack is lost.
               VQ1 = rabbit_variable_queue:timeout(
                       variable_queue_publish(true, 1, VQ0)),
               {VQ2, AckTags} = variable_queue_fetch(1, true, false, 1, VQ1),
@@ -3242,10 +3242,12 @@ v2_variable_queue_crash_with_empty_write_segment1(_Config) ->
         receive {'DOWN', MRef1, process, Pid, _} -> ok end
     end,
 
-    VQ = variable_queue_init(Q, true),
-    true = rabbit_variable_queue:is_empty(VQ),
+    VQ0 = variable_queue_init(Q, true),
+    1 = rabbit_variable_queue:len(VQ0),
+    {{_, _, AckTag}, VQ1} = rabbit_variable_queue:fetch(true, VQ0),
+    {[_], VQ2} = rabbit_variable_queue:ack([AckTag], VQ1),
     {false, false} = segment_files_exist(QName, 0),
-    _ = rabbit_variable_queue:delete_and_terminate(shutdown, VQ),
+    _ = rabbit_variable_queue:delete_and_terminate(shutdown, VQ2),
     passed.
 
 segment_files_exist(QName = #resource{virtual_host = VHost}, Segment) ->

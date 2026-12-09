@@ -733,11 +733,12 @@ handle_pre_hibernate(State = #vqstate{ msg_store_clients = MSCState0 }) ->
                                                 next_seq_id = NextSeqId0}} =
                 delete_empty_write_segment(State2),
             %% The next publish moves to a new segment so that the deleted
-            %% files are not recreated with the same names.
+            %% files are not recreated with the same names. `NextSeqId0 - 1`
+            %% is the last seq id used, so `next_seq_id` does not change
+            %% when it is already at a segment boundary.
             NextSeqId = case DeletedSegments of
-                [Segment] ->
-                    max(NextSeqId0,
-                        (Segment + 1) * rabbit_classic_queue_index_v2:segment_entry_count());
+                [_] ->
+                    rabbit_classic_queue_index_v2:next_segment_boundary(NextSeqId0 - 1);
                 [] ->
                     NextSeqId0
             end,

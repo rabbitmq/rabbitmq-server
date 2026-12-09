@@ -24,7 +24,7 @@
 -export([queue_dir/2]).
 
 %% Used by rabbit_variable_queue.
--export([segment_entry_count/0]).
+-export([next_segment_boundary/1]).
 
 %% Used to format the state and summarize large amounts of data in
 %% the state.
@@ -501,8 +501,17 @@ delete_empty_write_segment(State = #qi{ write_segment = WriteSegment,
                                         segments = Segments })
         when WriteSegment =:= undefined orelse is_map_key(WriteSegment, Segments) ->
     {[], State};
-delete_empty_write_segment(State = #qi{ write_segment = WriteSegment }) ->
-    {[WriteSegment], delete_segment(WriteSegment, State#qi{ write_segment = undefined })}.
+delete_empty_write_segment(State = #qi{ write_segment = WriteSegment,
+                                        write_buffer = WriteBuffer0 }) ->
+    Deletes = [WriteSegment],
+    {WriteBuffer, NumUpdates, _, _} = maps:fold(
+        fun ack_delete_fold_fun/3,
+        {#{}, 0, Deletes, segment_entry_count()},
+        WriteBuffer0),
+    {Deletes, delete_segment(WriteSegment,
+                             State#qi{ write_segment = undefined,
+                                       write_buffer = WriteBuffer,
+                                       write_buffer_updates = NumUpdates })}.
 
 %% We try to keep the number of FDs open at 4 at a maximum.
 %% Under normal circumstances we will end up with 1 or 2
@@ -687,9 +696,7 @@ flush_buffer_consolidate(Tail, _) ->
 ack([], State) ->
     ?DEBUG("[] ~0p", [State]),
     {[], State};
-ack(SeqIds, State0 = #qi{ segments = Segments0,
-                          write_segment = WriteSegment,
-                          write_buffer = WriteBuffer0,
+ack(SeqIds, State0 = #qi{ write_buffer = WriteBuffer0,
                           write_buffer_updates = NumUpdates0,
                           cache = Cache0 }) ->
     ?DEBUG("~0p ~0p", [SeqIds, State0]),
@@ -697,8 +704,7 @@ ack(SeqIds, State0 = #qi{ segments = Segments0,
     %% We start by updating the ack state information. We then
     %% use this information to delete segment files on disk that
     %% were fully acked.
-    {Deletes, State1 = #qi{ segments = Segments }} =
-        update_ack_state(SeqIds, SegmentEntryCount, State0),
+    {Deletes, State1} = update_ack_state(SeqIds, SegmentEntryCount, State0),
     State = delete_segments(Deletes, State1),
     %% We add acks to the write buffer. We take special care not to add
     %% acks for segments that have been deleted. We do this using second
@@ -717,16 +723,10 @@ ack(SeqIds, State0 = #qi{ segments = Segments0,
                 WriteBuffer1),
             {WriteBuffer2, NumUpdates2}
     end,
-    State2 = State#qi{ write_buffer = WriteBuffer,
-                       write_buffer_updates = NumUpdates,
-                       cache = Cache },
-    %% The acks of a write segment that became empty are written right away
-    %% so that the segment is found empty after a crash.
-    case NumUpdates > 0 andalso is_map_key(WriteSegment, Segments0)
-            andalso not is_map_key(WriteSegment, Segments) of
-        true -> {Deletes, flush_buffer(State2, updates, SegmentEntryCount)};
-        false -> {Deletes, maybe_flush_buffer(State2, SegmentEntryCount)}
-    end.
+    {Deletes, maybe_flush_buffer(State#qi{ write_buffer = WriteBuffer,
+                                           write_buffer_updates = NumUpdates,
+                                           cache = Cache },
+                                 SegmentEntryCount)}.
 
 update_ack_state(SeqIds, SegmentEntryCount, State = #qi{ segments = Segments0,
                                                           write_segment = WriteSegment }) ->
@@ -1157,7 +1157,8 @@ tune_read(FromSeqId, ToSeqId) ->
     end.
 
 %% The next_segment_boundary/1 function is used internally when
-%% reading. It should not be called from rabbit_variable_queue.
+%% reading. rabbit_variable_queue only calls it to move to a new
+%% segment after its empty write segment has been deleted.
 
 next_segment_boundary(SeqId) ->
     SegmentEntryCount = segment_entry_count(),
