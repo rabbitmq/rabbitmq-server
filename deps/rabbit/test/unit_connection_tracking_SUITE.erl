@@ -35,6 +35,7 @@ groups() ->
           registration_failure,
           direct_connection_registration,
           amqpl_connection_registration,
+          amqp_connection_registration,
           channel_tracking_event_churn,
           tracking_handlers_survive_errors,
           channels_shut_down_only_for_amqpl_connections,
@@ -203,6 +204,26 @@ amqpl_connection_registration(Config) ->
       Config,
       fun() -> rabbit_ct_client_helpers:open_unmanaged_connection(Config) end,
       fun rabbit_ct_client_helpers:close_connection/1).
+
+amqp_connection_registration(Config) ->
+    OpnConf = #{address => ?config(rmq_hostname, Config),
+                port => rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_amqp),
+                container_id => atom_to_binary(?FUNCTION_NAME),
+                sasl => {plain, <<"guest">>, <<"guest">>}},
+    Open = fun() ->
+                   {ok, C} = amqp10_client:open_connection(OpnConf),
+                   receive {amqp10_event, {connection, C, opened}} -> C;
+                           {amqp10_event, {connection, C, {closed, Reason}}} -> {error, Reason}
+                   after ?TIMEOUT -> ct:fail(opened_timeout)
+                   end
+           end,
+    Close = fun(C) ->
+                    ok = amqp10_client:close_connection(C),
+                    receive {amqp10_event, {connection, C, {closed, normal}}} -> ok
+                    after ?TIMEOUT -> ct:fail(closed_timeout)
+                    end
+            end,
+    connection_registration(Config, Open, Close).
 
 %% With `rabbit_event` suspended, only a synchronous registration tracks the connection.
 connection_registration(Config, Open, Close) ->
