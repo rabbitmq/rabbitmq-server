@@ -108,7 +108,7 @@
 
 -export([start_link/3, start_link/4,
          start_child/2, restart_child/2,
-         delete_child/2, terminate_child/2,
+         delete_child/2, terminate_child/2, delete_local_child/2,
          which_children/1, count_children/1, check_childspecs/1]).
 
 -behaviour(?GEN_SERVER).
@@ -206,6 +206,8 @@ init(Mod, Args) ->
 
 start_child(Sup, ChildSpec) -> call(Sup, {start_child,  ChildSpec}).
 delete_child(Sup, Id)       -> find_call(Sup, Id, {delete_child, Id}).
+delete_local_child(Sup, Pid) when is_pid(Pid), node(Pid) =:= node() ->
+    call(Sup, {delete_local_child, Pid}).
 restart_child(Sup, Id)      -> find_call(Sup, Id, {msg, restart_child, [Id]}).
 terminate_child(Sup, Id)    -> find_call(Sup, Id, {msg, terminate_child, [Id]}).
 which_children(Sup)         -> fold(which_children, Sup, fun lists:append/2).
@@ -331,6 +333,21 @@ handle_call({start_child, ChildSpec}, _From,
                      Else
              end,
     mirrored_supervisor_locks:unlock(LockId),
+    {reply, Result, State};
+
+handle_call({delete_local_child, Pid}, _From,
+            State = #state{overall = Overall, delegate = Delegate, group = Group}) ->
+    Result = maybe
+                 {Id, Pid, _, _} ?= lists:keyfind(Pid, 2, ?SUPERVISOR:which_children(Delegate)),
+                 ok ?= ?SUPERVISOR:terminate_child(Delegate, Id),
+                 ok ?= rabbit_db_msup:delete_if_owner(Group, Id, Overall),
+                 ok ?= ?SUPERVISOR:delete_child(Delegate, Id),
+                 ok
+             else
+                 false -> ok;
+                 {error, not_found} -> ok;
+                 Error -> Error
+             end,
     {reply, Result, State};
 
 handle_call({delete_child, Id}, _From, State = #state{delegate = Delegate,

@@ -18,6 +18,7 @@
          find_mirror/2,
          update_all/2,
          delete/2,
+         delete_if_owner/3,
          delete_all/1
         ]).
 
@@ -83,6 +84,14 @@ create_or_update(Group, Overall, Delegate, ChildSpec, Id) ->
 
 delete(Group, Id) ->
     ok = rabbit_khepri:delete(khepri_mirrored_supervisor_path(Group, Id)).
+
+-spec delete_if_owner(mirrored_supervisor:group_name(), mirrored_supervisor:child_id(), pid()) ->
+    ok | {error, term()}.
+delete_if_owner(Group, Id, Overall) ->
+    Path = khepri_mirrored_supervisor_path(Group, Id),
+    Pattern = #mirrored_sup_childspec{mirroring_pid = Overall, _ = '_'},
+    rabbit_khepri:delete_many(khepri_path:combine_with_conditions(
+                                Path, [#if_data_matches{pattern = Pattern}])).
 
 %% -------------------------------------------------------------------
 %% find_mirror().
