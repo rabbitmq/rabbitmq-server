@@ -62,7 +62,7 @@
 connection_created(Infos) ->
     try register_tracked(tracked_connection_from_connection_created(Infos)) of
         ok ->
-            rabbit_core_metrics:connection_created(self(), Infos),
+            rabbit_core_metrics:connection_created(pget(pid, Infos), Infos),
             rabbit_event:notify(connection_created, Infos)
     catch
         Class:Reason -> {error, {Class, Reason}}
