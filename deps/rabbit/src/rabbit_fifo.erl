@@ -5213,7 +5213,12 @@ exec_read(Flru0, ReadPlan, Msgs) ->
             {lists:map(fun ({MsgId, Msg}) ->
                                Idx = get_msg_idx(Msg),
                                Header = get_msg_header(Msg),
-                               Cmd = maps:get(Idx, Entries),
+                               Cmd = case Entries of
+                                         #{Idx := C} ->
+                                             C;
+                                         #{} ->
+                                             missing_log_entries(Msgs, Entries)
+                                     end,
                                {MsgId, {Header, get_msg_from_cmd(Cmd)}}
                        end, Msgs), Flru}
     catch exit:{missing_key, _}
@@ -5225,6 +5230,21 @@ exec_read(Flru0, ReadPlan, Msgs) ->
               %% retry without segment cache
               exec_read(undefined, ReadPlan, Msgs)
     end.
+
+%% Ra returns fewer entries than requested when it has lost some locally.
+-spec log_read_failed([ra:index()], list(), list()) -> no_return().
+log_read_failed(Idxs, Log, _Stack) when length(Log) < length(Idxs) ->
+    erlang:error({missing_log_entries,
+                  #{requested => Idxs, read => length(Log)}});
+log_read_failed(_Idxs, _Log, Stack) ->
+    erlang:raise(error, function_clause, Stack).
+
+-spec missing_log_entries([{msg_id(), msg()}], map()) -> no_return().
+missing_log_entries(Msgs, Entries) ->
+    erlang:error({missing_log_entries,
+                  #{missing => [Idx || {_, Msg} <- Msgs,
+                                       Idx <- [get_msg_idx(Msg)],
+                                       not is_map_key(Idx, Entries)]}}).
 
 maps_ordered_keys(Map) ->
     lists:sort(maps:keys(Map)).
@@ -5492,7 +5512,10 @@ discard_or_dead_letter(Msgs0, Reason, {at_most_once, {Mod, Fun, Args}}, State) -
     %% reading from disk inside the qq process
     Effect = {log, Idxs,
               fun (Log) ->
-                      Lookup = maps:from_list(lists:zip(Idxs, Log)),
+                      Lookup = try maps:from_list(lists:zip(Idxs, Log))
+                               catch error:function_clause:Stack ->
+                                         log_read_failed(Idxs, Log, Stack)
+                               end,
                       Msgs = [begin
                                   Idx = get_msg_idx(Msg),
                                   Hdr = get_msg_header(Msg),
@@ -5567,11 +5590,14 @@ dlx_delivery_effects(CPid, Msgs0) ->
     {RaftIdxs, RsnIds} = lists:unzip(Msgs1),
     [{log, RaftIdxs,
       fun(Log) ->
-              Msgs = lists:zipwith(
-                       fun (Cmd, {Reason, H, MsgId}) ->
-                               {MsgId, {Reason,
-                                        annotate_msg(H, rabbit_fifo:get_msg_from_cmd(Cmd))}}
-                       end, Log, RsnIds),
+              Msgs = try lists:zipwith(
+                           fun (Cmd, {Reason, H, MsgId}) ->
+                                   {MsgId, {Reason,
+                                            annotate_msg(H, rabbit_fifo:get_msg_from_cmd(Cmd))}}
+                           end, Log, RsnIds)
+                     catch error:function_clause:Stack ->
+                               log_read_failed(RaftIdxs, Log, Stack)
+                     end,
               [{send_msg, CPid, {dlx_event, self(), {dlx_delivery, Msgs}}, [cast]}]
       end}].
 

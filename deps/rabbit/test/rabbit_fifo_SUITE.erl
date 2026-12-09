@@ -1522,6 +1522,30 @@ discarded_message_with_dead_letter_handler_emits_log_effect_test(Config) ->
     ?assertEqual(1, mc:get_annotation(delivery_count, McOut)),
     ok.
 
+%% rabbitmq/rabbitmq-server#18534
+dead_letter_missing_log_entry_test(Config) ->
+    Cid = {?FUNCTION_NAME_B, self()},
+    State00 = init(#{name => test,
+                     queue_resource => rabbit_misc:r(<<"/">>, queue, <<"test">>),
+                     dead_letter_handler =>
+                     {at_most_once, {somemod, somefun, [somearg]}}}),
+    Mc = mk_mc(<<"first">>),
+    {State0, _} = enq(Config, 1, 1, Mc, State00),
+    {State1, #{key := CKey, next_msg_id := MsgId}, _} =
+        checkout(Config, ?LINE, Cid, 10, State0),
+    {_State2, _, Effects2} = apply(meta(Config, 2),
+                                   rabbit_fifo:make_discard(CKey, [MsgId]), State1),
+    {log, [1], Fun} = get_log_eff(Effects2),
+    ?assertError({missing_log_entries, #{requested := [1], read := 0}}, Fun([])),
+    ok.
+
+exec_read_missing_log_entry_test(_Config) ->
+    ReadPlan = {read_plan, "dir", #{}, []},
+    ?assertError({missing_log_entries, #{missing := [7]}},
+                 rabbit_fifo:exec_read(undefined, ReadPlan,
+                                       [{0, ?MSG(7, #{size => 1})}])),
+    ok.
+
 discard_after_cancel_test(Config) ->
     Cid = {?FUNCTION_NAME_B, self()},
     {State0, _} = enq(Config, 1, 1, first, test_init(test)),
