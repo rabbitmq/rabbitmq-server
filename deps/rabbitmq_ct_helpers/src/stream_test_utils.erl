@@ -160,14 +160,16 @@ simple_entry(Sequence, Body, AppProps)
 %% Here, each AMQP 1.0 encoded message consists of an application-properties section and a data section.
 %% All data sections are delivered uncompressed in 1 batch.
 sub_batch_entry_uncompressed(Sequence, AppProps, Bodies) ->
-    Sect0 = iolist_to_binary(amqp10_framing:encode_bin(AppProps)),
-    Batch = lists:foldl(fun(Body, Acc) ->
-                                Sect1 = iolist_to_binary(amqp10_framing:encode_bin(#'v1_0.data'{content = Body})),
-                                Sect = <<Sect0/binary, Sect1/binary>>,
-                                <<Acc/binary, 0:1, (byte_size(Sect)):31, Sect/binary>>
-                        end, <<>>, Bodies),
+    sub_batch_entry_uncompressed(Sequence, [{AppProps, Body} || Body <- Bodies]).
+
+sub_batch_entry_uncompressed(Sequence, Records) ->
+    Batch = << <<0:1, (byte_size(Sect)):31, Sect/binary>>
+               || {AppProps, Body} <- Records,
+                  Sect <- [iolist_to_binary(
+                             [amqp10_framing:encode_bin(AppProps),
+                              amqp10_framing:encode_bin(#'v1_0.data'{content = Body})])] >>,
     Size = byte_size(Batch),
-    <<Sequence:64, 1:1, 0:3, 0:4, (length(Bodies)):16, Size:32, Size:32, Batch:Size/binary>>.
+    <<Sequence:64, 1:1, 0:3, 0:4, (length(Records)):16, Size:32, Size:32, Batch:Size/binary>>.
 
 %% Here, each AMQP 1.0 encoded message contains a single data section.
 %% All data sections are delivered in 1 gzip compressed batch.

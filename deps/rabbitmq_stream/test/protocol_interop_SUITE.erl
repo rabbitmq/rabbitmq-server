@@ -27,6 +27,8 @@ groups() ->
        amqp_credit_multiple_grants,
        amqp_credit_single_grant,
        amqp_attach_sub_batch,
+       amqp_sub_batch_credit,
+       amqp_stored_sub_batch_record_count,
        amqp_property_filter,
        amqp_sql_filter
       ]
@@ -277,6 +279,61 @@ amqp_attach_sub_batch(Config) ->
     ok = amqp10_client:detach_link(Receiver),
     ok = amqp10_client:close_connection(Connection).
 
+amqp_sub_batch_credit(Config) ->
+    Stream = atom_to_binary(?FUNCTION_NAME),
+    NumRecords = 1000,
+    Bodies = [integer_to_binary(N) || N <- lists:seq(0, NumRecords - 1)],
+    SubBatch = stream_test_utils:sub_batch_entry_uncompressed(
+                 1, #'v1_0.application_properties'{content = []}, Bodies),
+    publish_entries_via_stream_protocol(Stream, Config, [SubBatch]),
+
+    {ok, Connection} = amqp10_client:open_connection(connection_config(Config)),
+    {ok, Session} = amqp10_client:begin_session_sync(Connection),
+    Address = <<"/queues/", Stream/binary>>,
+    {ok, Receiver} = amqp10_client:attach_receiver_link(
+                       Session, <<"test-receiver">>, Address, settled,
+                       configuration, #{<<"rabbitmq:stream-offset-spec">> => <<"first">>}),
+
+    {ok, M0} = amqp10_client:get_msg(Receiver),
+    ?assertEqual({<<"0">>, 0}, body_and_offset(M0)),
+    {ok, M1} = amqp10_client:get_msg(Receiver),
+    ?assertEqual({<<"1">>, 1}, body_and_offset(M1)),
+
+    ok = amqp10_client:flow_link_credit(Receiver, NumRecords, never),
+    Msgs = receive_amqp_messages(Receiver, NumRecords - 2),
+    ?assertEqual([{integer_to_binary(N), N} || N <- lists:seq(2, NumRecords - 1)],
+                 [body_and_offset(M) || M <- Msgs]),
+
+    ok = amqp10_client:detach_link(Receiver),
+    ok = amqp10_client:close_connection(Connection).
+
+amqp_stored_sub_batch_record_count(Config) ->
+    Stream = atom_to_binary(?FUNCTION_NAME),
+    publish_entries_via_stream_protocol(Stream, Config, []),
+    {ok, Q} = rabbit_ct_broker_helpers:rpc(Config, rabbit_amqqueue, lookup,
+                                           [Stream, <<"/">>]),
+    ThreeRecords = sub_batch_records([<<"a">>, <<"b">>, <<"c">>]),
+    InvalidFraming = <<(sub_batch_records([<<"d">>]))/binary, 1, 2, 3>>,
+    Entries = [{batch, 2, 0, byte_size(ThreeRecords), ThreeRecords},
+               {batch, 2, 0, byte_size(InvalidFraming), InvalidFraming},
+               iolist_to_binary(amqp10_framing:encode_bin(#'v1_0.data'{content = <<"e">>}))],
+    [ok = rabbit_ct_broker_helpers:rpc(Config, osiris, write, [amqqueue:get_pid(Q), Entry])
+     || Entry <- Entries],
+
+    {ok, Connection} = amqp10_client:open_connection(connection_config(Config)),
+    {ok, Session} = amqp10_client:begin_session_sync(Connection),
+    {ok, Receiver} = amqp10_client:attach_receiver_link(
+                       Session, <<"test-receiver">>, <<"/queues/", Stream/binary>>,
+                       settled, configuration,
+                       #{<<"rabbitmq:stream-offset-spec">> => <<"first">>}),
+    ok = amqp10_client:flow_link_credit(Receiver, 10, never),
+    Msgs = receive_amqp_messages(Receiver, 4),
+    ?assertEqual([{<<"a">>, 0}, {<<"b">>, 1}, {<<"d">>, 2}, {<<"e">>, 4}],
+                 [body_and_offset(M) || M <- Msgs]),
+
+    ok = amqp10_client:detach_link(Receiver),
+    ok = amqp10_client:close_connection(Connection).
+
 %% Test that AMQP property filter works when messages
 %% are published via the stream protocol and consumed via AMQP.
 amqp_property_filter(Config) ->
@@ -328,24 +385,18 @@ amqp_sql_filter(Config) ->
 
     AppProps1 = #'v1_0.application_properties'{content = [{{utf8, <<"key">>}, {byte, 1}}]},
     AppProps2 = #'v1_0.application_properties'{content = [{{utf8, <<"key">>}, {byte, 2}}]},
-    {ok, S, C0} = stream_test_utils:connect(Config, 0),
-    {ok, C1} = stream_test_utils:create_stream(S, C0, Stream),
-    PublisherId = 55,
-    {ok, C2} = stream_test_utils:declare_publisher(S, C1, Stream, PublisherId),
-    Bodies = lists:duplicate(2000, <<"middle">>),
-    UncompressedSubbatch1 = stream_test_utils:sub_batch_entry_uncompressed(1, AppProps1, [<<"first">>]),
-    UncompressedSubbatch2 = stream_test_utils:sub_batch_entry_uncompressed(2, AppProps2, Bodies),
-    UncompressedSubbatch3 = stream_test_utils:sub_batch_entry_uncompressed(3, AppProps2, Bodies),
-    UncompressedSubbatch4 = stream_test_utils:sub_batch_entry_uncompressed(4, AppProps1, [<<"last">>]),
-    {ok, _, C3} = stream_test_utils:publish_entries(S, C2, PublisherId, 1, UncompressedSubbatch1),
-    {ok, _, C4} = stream_test_utils:publish_entries(S, C3, PublisherId, 1, UncompressedSubbatch2),
-    {ok, _, C5} = stream_test_utils:publish_entries(S, C4, PublisherId, 1, UncompressedSubbatch3),
-    {ok, _, C6} = stream_test_utils:publish_entries(S, C5, PublisherId, 1, UncompressedSubbatch4),
-    {ok, _} = stream_test_utils:close(S, C6),
+    Records = [{AppProps1, <<"first">>}] ++
+              lists:duplicate(4000, {AppProps2, <<"middle">>}) ++
+              [{AppProps1, <<"last">>}],
+    publish_entries_via_stream_protocol(
+      Stream, Config, [stream_test_utils:sub_batch_entry_uncompressed(1, Records)]),
 
     OpnConf = connection_config(Config),
     {ok, Connection} = amqp10_client:open_connection(OpnConf),
+    Sessions = rabbit_ct_broker_helpers:rpc(Config, rabbit_amqp_session, list_local, []),
     {ok, Session} = amqp10_client:begin_session_sync(Connection),
+    [SessionPid] = rabbit_ct_broker_helpers:rpc(
+                     Config, rabbit_amqp_session, list_local, []) -- Sessions,
 
     SQL = <<"a.key % 2 = 1">>,
     Filter = #{<<"from start">> => #filter{descriptor = <<"rabbitmq:stream-offset-spec">>,
@@ -365,8 +416,20 @@ amqp_sql_filter(Config) ->
     after 9000 -> ct:fail({missing_msg, ?LINE})
     end,
 
-    ok = amqp10_client:flow_link_credit(Receiver1, 3, never, true),
-    ok = amqp10_client:flow_link_credit(Receiver2, 3, never, true),
+    ok = rabbit_ct_broker_helpers:rpc(Config, sys, suspend, [SessionPid]),
+    try
+        ok = amqp10_client:flow_link_credit(Receiver1, 3, never, true),
+        ok = amqp10_client:flow_link_credit(Receiver2, 3, never, true),
+        rabbit_ct_helpers:await_condition(
+          fun() ->
+                  {messages, Msgs} = rabbit_ct_broker_helpers:rpc(
+                                       Config, erlang, process_info,
+                                       [SessionPid, messages]),
+                  length([F || {'$gen_cast', {frame_body, #'v1_0.flow'{} = F}} <- Msgs]) =:= 2
+          end)
+    after
+        ok = rabbit_ct_broker_helpers:rpc(Config, sys, resume, [SessionPid])
+    end,
 
     %% For two links filtering on the same session, we expect that RabbitMQ
     %% delivers messages concurrently (instead of scanning the entire stream
@@ -436,6 +499,28 @@ publish_via_stream_protocol(Stream, Config) ->
     Messages2 = [M10, M11],
     {ok, _, C6} = stream_test_utils:publish_entries(S, C5, PublisherId, length(Messages2), Messages2),
     {ok, _} = stream_test_utils:close(S, C6).
+
+publish_entries_via_stream_protocol(Stream, Config, Entries) ->
+    {ok, S, C0} = stream_test_utils:connect(Config, 0),
+    {ok, C1} = stream_test_utils:create_stream(S, C0, Stream),
+    PublisherId = 1,
+    {ok, C2} = stream_test_utils:declare_publisher(S, C1, Stream, PublisherId),
+    C = lists:foldl(fun(Entry, C3) ->
+                            {ok, [_], C4} = stream_test_utils:publish_entries(
+                                              S, C3, PublisherId, 1, Entry),
+                            C4
+                    end, C2, Entries),
+    {ok, _} = stream_test_utils:close(S, C).
+
+sub_batch_records(Bodies) ->
+    <<_PublishHeader:19/binary, Records/binary>> =
+        stream_test_utils:sub_batch_entry_uncompressed(
+          1, #'v1_0.application_properties'{content = []}, Bodies),
+    Records.
+
+body_and_offset(Msg) ->
+    {iolist_to_binary(amqp10_msg:body(Msg)),
+     maps:get(<<"x-stream-offset">>, amqp10_msg:message_annotations(Msg))}.
 
 connection_config(Config) ->
     Host = ?config(rmq_hostname, Config),
