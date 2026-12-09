@@ -2778,8 +2778,11 @@ maybe_return_all(#{system_time := Ts} = Meta, ConsumerKey,
         _ ->
             {Consumer1, S01} = orphan_settling(ConsumerKey, Consumer,
                                                Reason == down, S0),
+            %% Stop `update_or_remove_con/4` moving a `quiescing` consumer to
+            %% the waiting consumers.
             {S1, Effects} = return_all(Meta, S01, Effects0, ConsumerKey,
-                                       Consumer1, Reason == down),
+                                       Consumer1#consumer{status = cancelled},
+                                       Reason == down),
             case S1#?STATE.consumers of
                 #{ConsumerKey := _} ->
                     S2 = release_deferred_claims(ConsumerKey, Consumer, S1),

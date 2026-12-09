@@ -2535,6 +2535,95 @@ assert_update_consumer_handler_state_transition(ConsumerId, Resource, IsActive, 
         ConsumerId,
         _,_,_,IsActive,UpdatedState,[]]} = ModCall.
 
+sac_quiescing_init(Name) ->
+    init(#{name => Name,
+           queue_resource => rabbit_misc:r("/", queue, atom_to_binary(Name)),
+           single_active_consumer_on => true}).
+
+%% rabbitmq/rabbitmq-server#18701
+single_active_consumer_priority_quiescing_down_test(Config) ->
+    S0 = sac_quiescing_init(?FUNCTION_NAME),
+    Pid1 = test_util:fake_pid(node()),
+    PidA = test_util:fake_pid(node()),
+    PidB = test_util:fake_pid(node()),
+    PidC = test_util:fake_pid(node()),
+    {CKA, CA} = {?LINE, {?LINE_B, PidA}},
+    {CKB, CB} = {?LINE, {?LINE_B, PidB}},
+    {CKC, CC} = {?LINE, {?LINE_B, PidC}},
+    DownIdx = ?LINE,
+    Entries =
+    [
+     {CKA, make_checkout(CA, {auto, {simple_prefetch, 2}}, #{priority => 1})},
+     {?LINE, rabbit_fifo:make_enqueue(Pid1, 1, msg1)},
+     {?LINE, rabbit_fifo:make_enqueue(Pid1, 2, msg2)},
+     ?ASSERT(#rabbit_fifo{consumers = #{CKA := #consumer{checked_out = Ch}}}
+               when map_size(Ch) == 2),
+     {CKC, make_checkout(CC, {auto, {simple_prefetch, 2}}, #{priority => 0})},
+     {CKB, make_checkout(CB, {auto, {simple_prefetch, 2}}, #{priority => 2})},
+     ?ASSERT(#rabbit_fifo{consumers = #{CKA := #consumer{status = quiescing}},
+                          waiting_consumers = [{CKB, _}, {CKC, _}]}),
+     {DownIdx, {down, PidA, noproc}},
+     ?ASSERT(#rabbit_fifo{consumers = #{CKB := #consumer{status = up,
+                                                         checked_out = Ch}},
+                          waiting_consumers = [{CKC, _}]}
+               when map_size(Ch) == 2),
+     {?LINE, {down, PidB, noproc}},
+     ?ASSERT(#rabbit_fifo{consumers = #{CKC := #consumer{status = up,
+                                                         checked_out = Ch}},
+                          waiting_consumers = []}
+               when map_size(Ch) == 2)
+    ],
+    {_, Effects} = run_log(Config, S0, Entries, fun single_active_invariant/1),
+    ?ASSERT_EFF({mod_call, rabbit_quorum_queue, cancel_consumer_handler,
+                 [_, C]}, C == CA, Effects),
+    ok.
+
+single_active_consumer_priority_quiescing_remove_test(Config) ->
+    S0 = sac_quiescing_init(?FUNCTION_NAME),
+    Pid1 = test_util:fake_pid(node()),
+    {CKA, CA} = {?LINE, {?LINE_B, self()}},
+    {CKB, CB} = {?LINE, {?LINE_B, self()}},
+    Entries =
+    [
+     {CKA, make_checkout(CA, {auto, {simple_prefetch, 1}}, #{priority => 1})},
+     {?LINE, rabbit_fifo:make_enqueue(Pid1, 1, msg1)},
+     {CKB, make_checkout(CB, {auto, {simple_prefetch, 1}}, #{priority => 2})},
+     ?ASSERT(#rabbit_fifo{consumers = #{CKA := #consumer{status = quiescing}}}),
+     %% an AMQP 1.0 detach removes the consumer while the session stays up
+     {?LINE, make_checkout(CA, remove, #{})},
+     ?ASSERT(#rabbit_fifo{consumers = #{CKB := #consumer{status = up,
+                                                         checked_out = Ch}},
+                          waiting_consumers = []}
+               when map_size(Ch) == 1)
+    ],
+    {_, _} = run_log(Config, S0, Entries, fun single_active_invariant/1),
+    ok.
+
+single_active_consumer_priority_quiescing_down_delivery_limit_test(Config) ->
+    S0 = init(#{name => ?FUNCTION_NAME,
+                queue_resource => rabbit_misc:r("/", queue, ?FUNCTION_NAME_B),
+                single_active_consumer_on => true,
+                delivery_limit => 0}),
+    Pid1 = test_util:fake_pid(node()),
+    PidA = test_util:fake_pid(node()),
+    {CKA, CA} = {?LINE, {?LINE_B, PidA}},
+    {CKB, CB} = {?LINE, {?LINE_B, self()}},
+    Entries =
+    [
+     {CKA, make_checkout(CA, {auto, {simple_prefetch, 1}}, #{priority => 1})},
+     {?LINE, rabbit_fifo:make_enqueue(Pid1, 1, msg1)},
+     {CKB, make_checkout(CB, {auto, {simple_prefetch, 1}}, #{priority => 2})},
+     ?ASSERT(#rabbit_fifo{consumers = #{CKA := #consumer{status = quiescing}}}),
+     %% the message is over the delivery limit, so it is not returned
+     {?LINE, {down, PidA, noproc}},
+     ?ASSERT(#rabbit_fifo{consumers = #{CKB := #consumer{status = up,
+                                                         checked_out = Ch}},
+                          waiting_consumers = []}
+               when map_size(Ch) == 0)
+    ],
+    {_, _} = run_log(Config, S0, Entries, fun single_active_invariant/1),
+    ok.
+
 single_active_consumer_priority_cancel_active_test(Config) ->
     S0 = init(#{name => ?FUNCTION_NAME,
                 queue_resource => rabbit_misc:r("/", queue, ?FUNCTION_NAME_B),
@@ -7051,10 +7140,16 @@ make_enqueue(P, S, M) -> rabbit_fifo:make_enqueue(P, S, M).
 cid(A) when is_atom(A) ->
     atom_to_binary(A, utf8).
 
-single_active_invariant( #rabbit_fifo{consumers = Cons}) ->
+single_active_invariant(#rabbit_fifo{consumers = Cons,
+                                     waiting_consumers = Waiting}) ->
     1 >= map_size(maps:filter(fun (_, #consumer{status = S}) ->
                                       S == up
-                              end, Cons)).
+                              end, Cons)) andalso
+    not lists:any(fun ({K, _}) -> is_map_key(K, Cons) end, Waiting) andalso
+    not lists:any(fun ({_, #consumer{status = S}}) ->
+                          S == quiescing orelse
+                          (is_tuple(S) andalso element(2, S) == quiescing)
+                  end, Waiting).
 
 mk_mc(Body) ->
     mk_mc(Body, #'P_basic'{}).
