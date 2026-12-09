@@ -1887,10 +1887,32 @@ consume_error({timeout, RaServerId}, QName) ->
      "timed out consuming from quorum ~ts: ~tp",
      [rabbit_misc:rs(QName), RaServerId]}.
 
-cancel(_Q, #{consumer_tag := ConsumerTag} = Spec, State) ->
+cancel(Q, #{consumer_tag := ConsumerTag} = Spec, State0) ->
     maybe_send_reply(self(), maps:get(ok_msg, Spec, undefined)),
     Reason = maps:get(reason, Spec, cancel),
-    rabbit_fifo_client:cancel_checkout(quorum_ctag(ConsumerTag), Reason, State).
+    case rabbit_fifo_client:cancel_checkout(quorum_ctag(ConsumerTag), Reason,
+                                            State0) of
+        {ok, _} = Ok ->
+            Ok;
+        %% Only a member that applied a delete exits with `{shutdown, delete}'.
+        {error, {shutdown, delete}, State} ->
+            {ok, State};
+        {Tag, Info, State} ->
+            %% A member that has not applied the delete can still have the
+            %% consumer. With `quorum_queue_deleting_state', `delete/4' keeps
+            %% the record until all members are gone.
+            case are_members_gone(amqqueue:get_name(Q)) of
+                true ->
+                    {ok, State};
+                false ->
+                    {Tag, Info}
+            end
+    end.
+
+are_members_gone(QName) ->
+    rabbit_feature_flags:is_enabled(quorum_queue_deleting_state,
+                                    non_blocking) =:= true andalso
+        rabbit_amqqueue:lookup(QName) =:= {error, not_found}.
 
 supports_stateful_delivery() -> true.
 
