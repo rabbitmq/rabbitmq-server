@@ -4000,8 +4000,8 @@ checkout_one(#{system_time := Ts} = Meta, ExpiredMsg0, InitState0, Effects0) ->
                                                   BytesEnqueue - Size,
                                               next_consumer_timeout =
                                                   min(Timeout, NextConTimeout)},
-                            State = update_or_remove_con(Meta, ConsumerKey,
-                                                         Con, State1),
+                            State = update_or_remove_popped_con(
+                                      Meta, ConsumerKey, Con, State1),
                             {success, ConsumerKey, Next, Msg, ExpiredMsg,
                              State, Effects1}
                     end;
@@ -4230,6 +4230,21 @@ update_or_remove_con(_Meta, ConsumerKey,
     State#?STATE{consumers = maps:put(ConsumerKey, Con, Cons),
                  service_queue = maybe_queue_consumer(ConsumerKey, Con,
                                                       ServiceQueue)}.
+
+%% The consumer was just taken out of the service queue, so it is put back
+%% without the linear `priority_queue:member/2` check.
+update_or_remove_popped_con(_Meta, ConsumerKey,
+                            #consumer{cfg = #consumer_cfg{lifetime = auto,
+                                                          priority = P},
+                                      status = up,
+                                      credit = Credit} = Con,
+                            #?STATE{consumers = Cons,
+                                    service_queue = ServiceQueue} = State)
+  when Credit > 0 ->
+    State#?STATE{consumers = maps:put(ConsumerKey, Con, Cons),
+                 service_queue = priority_queue:in(ConsumerKey, P, ServiceQueue)};
+update_or_remove_popped_con(Meta, ConsumerKey, Con, State) ->
+    update_or_remove_con(Meta, ConsumerKey, Con, State).
 
 maybe_queue_consumer(Key, #consumer{credit = Credit,
                                     status = up,
