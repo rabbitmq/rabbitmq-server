@@ -504,10 +504,8 @@ delete_empty_write_segment(State = #qi{ write_segment = WriteSegment,
 delete_empty_write_segment(State = #qi{ write_segment = WriteSegment,
                                         write_buffer = WriteBuffer0 }) ->
     Deletes = [WriteSegment],
-    {WriteBuffer, NumUpdates, _, _} = maps:fold(
-        fun ack_delete_fold_fun/3,
-        {#{}, 0, Deletes, segment_entry_count()},
-        WriteBuffer0),
+    {WriteBuffer, NumUpdates} =
+        remove_deleted_acks(WriteBuffer0, Deletes, segment_entry_count()),
     {Deletes, delete_segment(WriteSegment,
                              State#qi{ write_segment = undefined,
                                        write_buffer = WriteBuffer,
@@ -717,11 +715,7 @@ ack(SeqIds, State0 = #qi{ write_buffer = WriteBuffer0,
         [] ->
             {WriteBuffer1, NumUpdates1};
         _ ->
-            {WriteBuffer2, NumUpdates2, _, _} = maps:fold(
-                fun ack_delete_fold_fun/3,
-                {#{}, 0, Deletes, SegmentEntryCount},
-                WriteBuffer1),
-            {WriteBuffer2, NumUpdates2}
+            remove_deleted_acks(WriteBuffer1, Deletes, SegmentEntryCount)
     end,
     {Deletes, maybe_flush_buffer(State#qi{ write_buffer = WriteBuffer,
                                            write_buffer_updates = NumUpdates,
@@ -781,6 +775,12 @@ ack_fold_fun(SeqId, {Buffer, Updates, Cache}) ->
         _ when not is_map_key(SeqId, Buffer) ->
             {Buffer#{SeqId => ack}, Updates + 1, maps:remove(SeqId, Cache)}
     end.
+
+remove_deleted_acks(WriteBuffer, Deletes, SegmentEntryCount) ->
+    {Buffer, NumUpdates, _, _} = maps:fold(fun ack_delete_fold_fun/3,
+                                           {#{}, 0, Deletes, SegmentEntryCount},
+                                           WriteBuffer),
+    {Buffer, NumUpdates}.
 
 %% Remove writes for all segments that have been deleted.
 ack_delete_fold_fun(SeqId, Write, {Buffer, Updates, Deletes, SegmentEntryCount}) ->
