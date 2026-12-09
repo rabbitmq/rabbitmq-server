@@ -43,6 +43,7 @@ groups() ->
                   delete_after_duration_validation,
                   security_validation,
                   delete_after_duration_autodeletes,
+                  redeclare_during_autodelete,
                   delete_after_duration_runs,
                   delete_after_duration_runs_long,
                   delete_after_duration_expired_handled
@@ -389,6 +390,39 @@ delete_after_duration_autodeletes(Config) ->
         ?assert(Elapsed >= Floor * 1000)
     end),
     ok.
+
+redeclare_during_autodelete(Config) ->
+    Src = ?config(srcq, Config),
+    Dest = ?config(destq, Config),
+    SrcAddress = rabbitmq_amqp_address:queue(Src),
+    DestAddress = rabbitmq_amqp_address:queue(Dest),
+    Def = [{<<"src-protocol">>, <<"local">>}, {<<"src-queue">>, Src},
+           {<<"dest-protocol">>, <<"local">>}, {<<"dest-queue">>, Dest}],
+    shovel_test_utils:set_param(Config, ?PARAM, [{<<"src-delete-after">>, 1} | Def]),
+    try
+        shovel_test_utils:delay_next_shovel_lock(Config, 0),
+        with_amqp10_session(Config, fun(Sess) ->
+            [_] = amqp10_publish_expect(Sess, SrcAddress, DestAddress, <<"first">>, 1),
+            Cleanup = receive {awaiting_shovel_lock, Pid} -> Pid
+                      after 10_000 -> ct:fail(cleanup_did_not_start)
+                      end,
+            Ref = monitor(process, Cleanup),
+            try
+                shovel_test_utils:set_param(Config, ?PARAM, Def),
+                [_] = amqp10_publish_expect(Sess, SrcAddress, DestAddress, <<"before-cleanup">>, 1)
+            after
+                Cleanup ! resume
+            end,
+            receive {'DOWN', Ref, process, Cleanup, Reason} -> ?assertEqual(normal, Reason)
+            after 10_000 -> ct:fail(cleanup_did_not_finish)
+            end,
+            ?assertNotEqual(not_found, shovel_test_utils:get_shovel_status(Config, ?PARAM)),
+            [Msg] = amqp10_publish_expect(Sess, SrcAddress, DestAddress, <<"replacement">>, 1),
+            ?assertEqual(<<"replacement1">>, amqp10_msg:body_bin(Msg))
+        end)
+    after
+        rabbit_ct_broker_helpers:rpc(Config, meck, unload, [rabbit_shovel_locks])
+    end.
 
 delete_after_duration_runs(Config) ->
     Src = ?config(srcq, Config),
