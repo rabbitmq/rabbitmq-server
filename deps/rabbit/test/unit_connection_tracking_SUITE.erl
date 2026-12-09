@@ -34,6 +34,7 @@ groups() ->
           registration_with_delayed_events,
           registration_failure,
           direct_connection_registration,
+          amqpl_connection_registration,
           channel_tracking_event_churn,
           tracking_handlers_survive_errors,
           channels_shut_down_only_for_amqpl_connections,
@@ -95,34 +96,16 @@ queue_count(Config) ->
     rabbit_ct_client_helpers:close_connection(Conn),
     ok.
 
-%% connection_count/1 has been failing on Travis. This seems a legit failure, as the registering
-%% of connections in the tracker is async. `rabbit_connection_tracking_handler` receives a rabbit
-%% event with `connection_created`, which then forwards as a cast to `rabbit_connection_tracker`
-%% for register. We should wait a reasonable amount of time for the counter to increase before
-%% failing.
 connection_count(Config) ->
     Conn = rabbit_ct_client_helpers:open_connection(Config, 0),
-
-    rabbit_ct_helpers:await_condition(
-      fun() ->
-              rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking, count, []) == 1
-      end, 30000),
-
+    ?awaitMatch(1, rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking, count, []),
+                ?TIMEOUT),
     rabbit_ct_client_helpers:close_connection(Conn),
     ok.
 
 connection_lookup(Config) ->
     ConnsBefore = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking, list, []),
     Conn = rabbit_ct_client_helpers:open_connection(Config, 0),
-
-    %% Let's wait until the connection is registered, otherwise this test could fail in a slow
-    %% machine as connection tracking is asynchronous
-    rabbit_ct_helpers:await_condition(
-      fun() ->
-              length(rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking, list, [])
-                     -- ConnsBefore) == 1
-      end, 30000),
-
     [Connection] = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking, list, []) -- ConnsBefore,
     ?assertMatch(Connection, rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking,
                                                           lookup,
@@ -213,6 +196,12 @@ direct_connection_registration(Config) ->
     connection_registration(
       Config,
       fun() -> rabbit_ct_client_helpers:open_unmanaged_connection_direct(Config) end,
+      fun rabbit_ct_client_helpers:close_connection/1).
+
+amqpl_connection_registration(Config) ->
+    connection_registration(
+      Config,
+      fun() -> rabbit_ct_client_helpers:open_unmanaged_connection(Config) end,
       fun rabbit_ct_client_helpers:close_connection/1).
 
 %% With `rabbit_event` suspended, only a synchronous registration tracks the connection.

@@ -1345,6 +1345,20 @@ handle_method0(#'connection.open'{virtual_host = VHost},
            User, VHost, {socket, client_socket(Sock, ProxySock)}, #{}),
     ok = is_vhost_alive(VHost, User),
     NewConnection = Connection#connection{vhost = VHost},
+    State0 = State#v1{connection = NewConnection},
+    Infos = augment_infos_with_user_provided_connection_name(
+        [{type, network} | infos(?CREATION_EVENT_KEYS, State0)],
+        State0
+    ),
+    case rabbit_connection_tracking:connection_created(Infos) of
+        ok ->
+            ok;
+        {error, Reason} ->
+            ?LOG_ERROR("Could not register AMQP connection ~ts for tracking: ~tp",
+                       [dynamic_connection_name(ConnName), Reason]),
+            rabbit_misc:protocol_error(internal_error,
+                                       "connection could not be registered", [])
+    end,
     ok = send_on_channel0(Sock, #'connection.open_ok'{}),
 
     Alarms = rabbit_alarm:register(self(), {?MODULE, conserve_resources, []}),
@@ -1354,17 +1368,9 @@ handle_method0(#'connection.open'{virtual_host = VHost},
     {ok, ChannelSupSupPid} =
         rabbit_connection_helper_sup:start_channel_sup_sup(SupPid),
     State1 = control_throttle(
-               State#v1{connection_state    = running,
-                        connection          = NewConnection,
-                        channel_sup_sup_pid = ChannelSupSupPid,
-                        throttle            = Throttle1}),
-    Infos = augment_infos_with_user_provided_connection_name(
-        [{type, network} | infos(?CREATION_EVENT_KEYS, State1)],
-        State1
-    ),
-    rabbit_core_metrics:connection_created(proplists:get_value(pid, Infos),
-                                           Infos),
-    rabbit_event:notify(connection_created, Infos),
+               State0#v1{connection_state    = running,
+                         channel_sup_sup_pid = ChannelSupSupPid,
+                         throttle            = Throttle1}),
     maybe_emit_stats(State1),
     ?LOG_INFO(
       "connection ~ts: user '~ts' authenticated and granted access to vhost '~ts'",
