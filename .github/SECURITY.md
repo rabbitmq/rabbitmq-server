@@ -11,6 +11,8 @@ If you are unable to use GitHub Security Advisories, you can email `tnz-rabbitmq
 
 In case you'd prefer to encrypt your report, use the [RabbitMQ release signing public key](https://github.com/rabbitmq/signing-keys/releases).
 
+No third-party bug bounty or vulnerability disclosure platform is authorized to accept reports on behalf of RabbitMQ.
+
 When reporting a vulnerability, please include the following information:
 
  * Supported RabbitMQ version used
