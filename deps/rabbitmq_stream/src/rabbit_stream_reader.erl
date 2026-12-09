@@ -420,8 +420,7 @@ tuning(info, Msg, StateData) ->
     handle_info(Msg, StateData,
                 fun(NextConnectionStep,
                     #statem_data{transport = Transport,
-                                 connection = #stream_connection{socket = S},
-                                 config = Configuration} =
+                                 connection = #stream_connection{socket = S}} =
                     StatemData,
                     NewConnection,
                     NewConnectionState) ->
@@ -431,11 +430,6 @@ tuning(info, Msg, StateData) ->
                                  StatemData#statem_data{connection = NewConnection,
                                                         connection_state =
                                                         NewConnectionState}};
-                            opened ->
-                                transition_to_opened(Transport,
-                                                     Configuration,
-                                                     NewConnection,
-                                                     NewConnectionState);
                             tuning ->
                                 %% No complete frame was parsed from the incoming data.
                                 {keep_state,
@@ -471,17 +465,11 @@ tuned(info, Msg, StateData) ->
     handle_info(Msg, StateData,
                 fun(NextConnectionStep,
                     #statem_data{transport = Transport,
-                                 connection = #stream_connection{socket = S},
-                                 config = Configuration} =
+                                 connection = #stream_connection{socket = S}} =
                         StatemData,
                     NewConnection,
                     NewConnectionState) ->
-                   if NextConnectionStep =:= opened ->
-                          transition_to_opened(Transport,
-                                               Configuration,
-                                               NewConnection,
-                                               NewConnectionState);
-                      NextConnectionStep =:= tuned ->
+                   if NextConnectionStep =:= tuned ->
                           %% No complete frame was parsed from the incoming data.
                           {keep_state,
                            StatemData#statem_data{connection = NewConnection,
@@ -531,10 +519,17 @@ handle_info(Msg,
             setopts(Transport, S, [{active, once}]),
             #stream_connection{connection_step = NewConnectionStep} =
                 Connection1,
-            ?LOG_DEBUG("Transitioned from ~ts to ~ts",
+            ?LOG_DEBUG("Transitioned from ~tp to ~tp",
                                         [PreviousConnectionStep,
                                          NewConnectionStep]),
-            Transition(NewConnectionStep, StatemData, Connection1, State1);
+            case NewConnectionStep of
+                {open, CorrelationId} when PreviousConnectionStep =:= tuning;
+                                           PreviousConnectionStep =:= tuned ->
+                    transition_to_opened(CorrelationId, StatemData#statem_data{
+                        connection = Connection1, connection_state = State1});
+                _ ->
+                    Transition(NewConnectionStep, StatemData, Connection1, State1)
+            end;
         {Closed, S} ->
             ?LOG_DEBUG("Stream protocol connection socket ~w closed",
                                         [S]),
@@ -557,31 +552,46 @@ handle_info(Msg,
             stop
     end.
 
-transition_to_opened(Transport,
-                     Configuration,
-                     NewConnection,
-                     NewConnectionState) ->
-    Connection1 =
-        rabbit_event:init_stats_timer(NewConnection,
-                                      #stream_connection.stats_timer),
-    Connection2 = ensure_stats_timer(Connection1),
-    Infos =
-        augment_infos_with_user_provided_connection_name(infos(?CREATION_EVENT_KEYS,
-                                                               Connection2,
-                                                               NewConnectionState),
-                                                         Connection2),
-    rabbit_core_metrics:connection_created(self(), Infos),
-    rabbit_event:notify(connection_created, Infos),
-    rabbit_networking:register_non_amqp_connection(self()),
-    {next_state, open,
-     #statem_data{transport = Transport,
-                  connection = Connection2,
-                  connection_state = NewConnectionState,
-                  config = Configuration}}.
+transition_to_opened(CorrelationId,
+                     #statem_data{transport = Transport,
+                                  connection = #stream_connection{socket = S,
+                                                                  transport = TransportLayer,
+                                                                  user = User} = Conn,
+                                  connection_state = State} = Data) ->
+    Infos = augment_infos_with_user_provided_connection_name(
+              infos(?CREATION_EVENT_KEYS, Conn, State), Conn),
+    case rabbit_connection_tracking:connection_created(Infos) of
+        ok ->
+            ConnProps = #{<<"advertised_host">> => rabbit_stream:advertised_host(TransportLayer),
+                          <<"advertised_port">> => rabbit_data_coercion:to_binary(
+                                                     rabbit_stream:advertised_port(TransportLayer))},
+            Frame = rabbit_stream_core:frame({response, CorrelationId,
+                                              {open, ?RESPONSE_CODE_OK, ConnProps}}),
+            send(Transport, S, Frame),
+            {_, Conn1} = ensure_token_expiry_timer(
+                           User, Conn#stream_connection{connection_step = opened}),
+            Conn2 = rabbit_event:init_stats_timer(Conn1, #stream_connection.stats_timer),
+            rabbit_networking:register_non_amqp_connection(self()),
+            %% Authenticated and authorized: switch the parser from the
+            %% pre-auth ceiling to the value negotiated at `tune`.
+            CoreState = rabbit_stream_core:set_frame_max(Conn#stream_connection.frame_max,
+                                                         State#stream_connection_state.data),
+            {next_state, open, Data#statem_data{
+                connection = ensure_stats_timer(Conn2),
+                connection_state = State#stream_connection_state{data = CoreState}}};
+        {error, Reason} ->
+            ?LOG_ERROR("Could not register stream connection ~ts for tracking: ~tp",
+                       [Conn#stream_connection.name, Reason]),
+            Frame = rabbit_stream_core:frame({response, CorrelationId,
+                                              {open, ?RESPONSE_CODE_INTERNAL_ERROR, #{}}}),
+            maybe_send_or_delay_frame(Transport, S, Frame, silent_close),
+            {next_state, silent_close, Data#statem_data{
+                connection = Conn#stream_connection{connection_step = silent_close}}}
+    end.
 
 invalid_transition(Transport, Socket, From, To) ->
     ?LOG_WARNING("Closing socket ~w. Invalid transition from ~ts "
-                                  "to ~ts.",
+                                  "to ~tp.",
                                   [Socket, From, To]),
     close_immediately(Transport, Socket),
     stop.
@@ -1642,51 +1652,32 @@ handle_frame_pre_auth(Transport,
                                          socket = S,
                                          proxy_socket = ProxySock,
                                          ranch_ref = RanchRef,
+<<<<<<< HEAD
                                          transport = TransportLayer} =
+=======
+                                         connection_step = tuned} =
+>>>>>>> 04f5afb (Stream: register the connection for tracking before the open response)
                           Connection,
-                      #stream_connection_state{data = CoreState0} = State,
+                      State,
                       {request, CorrelationId, {open, VirtualHost}}) ->
     ?LOG_DEBUG("Open frame received for ~ts", [VirtualHost]),
-    {Connection1, State1} =
-        maybe
-            ok ?= check_node_connection_limit(RanchRef),
-            ok ?= check_vhost_alive(VirtualHost),
-            ok ?= check_vhost_connection_limit(VirtualHost),
-            ok ?= check_user_connection_limit(Username),
-            ok ?= check_vhost_access(User, VirtualHost, client_socket(S, ProxySock)),
-
-            AdHost = rabbit_stream:advertised_host(TransportLayer),
-            AdPort = rabbit_data_coercion:to_binary(rabbit_stream:advertised_port(TransportLayer)),
-            ConnProps = #{<<"advertised_host">> => AdHost,
-                          <<"advertised_port">> => AdPort},
-
-            ?LOG_DEBUG("sending open response ok ~ts", [VirtualHost]),
-            Frame =
-                rabbit_stream_core:frame({response, CorrelationId,
-                                          {open, ?RESPONSE_CODE_OK,
-                                           ConnProps}}),
-
-            send(Transport, S, Frame),
-
-            {_, Conn} = ensure_token_expiry_timer(User,
-                                                  Connection#stream_connection{connection_step = opened,
-                                                                               virtual_host = VirtualHost}),
-            %% Authenticated and authorized: switch the parser from the
-            %% pre-auth ceiling to the value negotiated at `tune`.
-            CoreState = rabbit_stream_core:set_frame_max(Conn#stream_connection.frame_max,
-                                                         CoreState0),
-            {Conn, State#stream_connection_state{data = CoreState}}
-        else
-            {error, Explanation} ->
-                  ?LOG_WARNING("Opening connection failed: ~ts", [Explanation]),
-                  F = rabbit_stream_core:frame({response, CorrelationId,
-                                                {open,
-                                                 ?RESPONSE_VHOST_ACCESS_FAILURE,
-                                                 #{}}}),
-                  maybe_send_or_delay_frame(Transport, S, F, silent_close),
-                  {Connection#stream_connection{connection_step = silent_close}, State}
-        end,
-    {Connection1, State1};
+    maybe
+        ok ?= check_node_connection_limit(RanchRef),
+        ok ?= check_vhost_alive(VirtualHost),
+        ok ?= check_vhost_connection_limit(VirtualHost),
+        ok ?= check_user_connection_limit(Username),
+        ok ?= check_vhost_access(User, VirtualHost, client_socket(S, ProxySock)),
+        Conn = Connection#stream_connection{connection_step = {open, CorrelationId},
+                                            virtual_host = VirtualHost},
+        {Conn, State}
+    else
+        {error, Explanation} ->
+            ?LOG_WARNING("Opening connection failed: ~ts", [Explanation]),
+            Frame = rabbit_stream_core:frame({response, CorrelationId,
+                                              {open, ?RESPONSE_VHOST_ACCESS_FAILURE, #{}}}),
+            maybe_send_or_delay_frame(Transport, S, Frame, silent_close),
+            {Connection#stream_connection{connection_step = silent_close}, State}
+    end;
 handle_frame_pre_auth(_Transport, Connection, State, heartbeat) ->
     ?LOG_DEBUG("Received heartbeat frame pre auth"),
     {Connection, State};
