@@ -32,7 +32,8 @@ groups() ->
                            expires_counts_idle_time_before_shutdown,
                            expires_resumes_remaining_time_after_restart,
                            expires_not_counted_while_consumer_attached,
-                           expires_counts_node_downtime_priority_queue
+                           expires_counts_node_downtime_priority_queue,
+                           dead_letter_tag_not_pending
                            ]
      },
      {cluster_size_3, [], [
@@ -324,6 +325,37 @@ publish(Ch, QName, Payload) ->
 publish_many(Ch, QName, Count) ->
     [publish(Ch, QName, integer_to_binary(I))
      || I <- lists:seq(1, Count)].
+
+dead_letter_tag_not_pending(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    DLQName = <<QName/binary, ".dlq">>,
+    {Conn, Ch} = rabbit_ct_client_helpers:open_connection_and_channel(Config, 0),
+    ?assertMatch(#'queue.declare_ok'{}, amqp_channel:call(Ch, #'queue.declare'{queue = DLQName, durable = true})),
+    ?assertMatch(#'queue.declare_ok'{},
+                 amqp_channel:call(
+                   Ch, #'queue.declare'{queue = QName,
+                                        durable = true,
+                                        arguments = [{<<"x-queue-type">>, longstr, <<"classic">>},
+                                                     {<<"x-dead-letter-exchange">>, longstr, <<>>},
+                                                     {<<"x-dead-letter-routing-key">>, longstr, DLQName}]})),
+    amqp_channel:call(Ch, #'basic.consume'{queue = QName}),
+    receive #'basic.consume_ok'{} -> ok after 5000 -> ct:fail(consume_ok_timeout) end,
+    amqp_channel:cast(Ch, #'basic.publish'{routing_key = QName}, #amqp_msg{payload = <<"msg">>}),
+    receive {#'basic.deliver'{}, #amqp_msg{}} -> ok after 5000 -> ct:fail(deliver_timeout) end,
+    QPid = get_queue_pid(Config, QName),
+    [ChPid] = rpc(Config, rabbit_channel, list_local, []),
+    MRef = erlang:monitor(process, QPid),
+    NotPendingTag = 1_000_000,
+    ok = rpc(Config, gen_server, cast, [QPid, {discard, [NotPendingTag], ChPid}]),
+    receive {'DOWN', MRef, process, QPid, Reason} ->
+            ct:fail({queue_process_exited, Reason})
+    after 1000 -> ok
+    end,
+    ?assertMatch(#'queue.declare_ok'{},
+                 amqp_channel:call(Ch, #'queue.declare'{queue = QName, passive = true})),
+    ?assertMatch(#'queue.delete_ok'{}, amqp_channel:call(Ch, #'queue.delete'{queue = QName})),
+    ?assertMatch(#'queue.delete_ok'{}, amqp_channel:call(Ch, #'queue.delete'{queue = DLQName})),
+    ok = rabbit_ct_client_helpers:close_connection(Conn).
 
 proc_info(Pid, Info) ->
     case rabbit_misc:process_info(Pid, Info) of
