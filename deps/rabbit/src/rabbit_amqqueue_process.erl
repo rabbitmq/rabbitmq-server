@@ -1436,7 +1436,10 @@ txn_prepare(TxnId, State0 = #q{txns = Txns,
                                AckTags,
                                State1#q{txn_num_retirements = State1#q.txn_num_retirements -
                                          length(AckTags) + length(Detached)}),
-                    {ok, txn_subtract_acks(Owner, Retired, State2)};
+                    %% The index buffers acks. After a crash, the messages
+                    %% that the file holds must not also be in the queue.
+                    State3 = backing_queue_timeout(State2),
+                    {ok, txn_subtract_acks(Owner, Retired, State3)};
                 {error, _} = Err ->
                     %% The session rolls the branch back, see
                     %% rabbit_amqp_session:txn_prepare_failed/4.
