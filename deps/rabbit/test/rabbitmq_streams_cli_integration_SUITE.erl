@@ -42,7 +42,10 @@ init_per_group(tests, Config0) ->
     NumNodes = 3,
     Config1 = rabbit_ct_helpers:set_config(
                 Config0, [{rmq_nodes_count, NumNodes},
-                          {rmq_nodes_clustered, true}]),
+                          {rmq_nodes_clustered, true},
+                          %% A replica that starts after its writer has
+                          %% stopped exits with this reason.
+                          {ignored_crashes, ["** {badrpc,{'EXIT',noproc}}"]}]),
     rabbit_ct_helpers:run_steps(Config1,
                                 rabbit_ct_broker_helpers:setup_steps() ++
                                 rabbit_ct_client_helpers:setup_steps()).
