@@ -465,6 +465,9 @@ init_per_testcase(Testcase, Config) ->
         leader_health_check_node_without_replica when IsMixed ->
             {skip, "leader_health_check_node_without_replica isn't mixed "
              "versions compatible"};
+        single_active_cancel_and_consume_with_same_tag when IsMixed ->
+            {skip, "single_active_cancel_and_consume_with_same_tag needs "
+             "quorum queue machine version 10"};
         leadership_takeover when not SameKhepriMacVers ->
             {skip, "leadership_takeover will fail with a mix of Khepri state "
              "machine versions"};
