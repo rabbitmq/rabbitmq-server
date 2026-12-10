@@ -1450,7 +1450,7 @@ open_must_follow_tune(Config) ->
     {S2, C2} = authenticate_until_tune(T, Config),
     ok = T:send(S2, [Tune, Open]),
     {{response, 3, {open, ?RESPONSE_CODE_OK, _}}, C2_1} = receive_commands(T, S2, C2),
-    ?awaitMatch(1, count_connections_per_vhost(Config), 30000),
+    ?assertEqual(1, count_connections_per_vhost(Config)),
     _ = test_close(T, S2, C2_1),
     closed = wait_for_socket_close(T, S2, 10),
     ?awaitMatch(0, count_connections_per_vhost(Config), 30000).
@@ -1495,10 +1495,7 @@ connection_registration(Config) ->
         {ok, S2} = T:connect("localhost", Port, Opts),
         C2_1 = test_peer_properties(T, S2, rabbit_stream_core:init(0)),
         C2_2 = test_plain_sasl_authenticate(T, S2, sasl_handshake(T, S2, C2_1), <<"guest">>),
-        {{tune, _, _}, C2_3} = receive_commands(T, S2, C2_2),
-        ok = T:send(S2, rabbit_stream_core:frame({response, 0, {tune, ?DEFAULT_FRAME_MAX, 0}})),
-        ok = T:send(S2, request(3, {open, <<"/">>})),
-        {Cmd, _} = receive_commands(T, S2, C2_3),
+        {Cmd, _} = do_tune(T, S2, C2_2),
         ?assertMatch({response, 3, {open, ?RESPONSE_CODE_INTERNAL_ERROR, _}}, Cmd),
         closed = wait_for_socket_close(T, S2, 10),
         ?assertEqual(0, count_connections_per_vhost(Config))
