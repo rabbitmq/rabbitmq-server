@@ -103,16 +103,17 @@ do_bin_op('/' , L, R) when is_number(L), is_number(R), L == 0, R == 0 -> nan;
 do_bin_op(_,_,_) -> error.
 
 isLike(undefined, _Patt) -> undefined;
-isLike(L, {regex, MP}) -> patt_match(L, MP);
-isLike(L, {Patt, Esc}) -> patt_match(L, pattern_of(Patt, Esc)).
+isLike(L, {regex, MP}) -> pattern_match(L, MP);
+isLike(L, {Patt, Esc}) -> pattern_match(L, pattern_of(Patt, Esc)).
 
-patt_match(L, MP) when is_binary(L) ->
+%% Only a whole-subject match from offset 0 counts, so do not search other offsets.
+pattern_match(L, MP) when is_binary(L) ->
   BS = byte_size(L),
-  case rabbit_re:run(L, MP, [{capture, first}]) of
+  case rabbit_re:run(L, MP, [anchored, {capture, first}]) of
     {match, [{0, BS}]} -> true;
     _                  -> false
   end;
-patt_match(_, _) -> error.
+pattern_match(_, _) -> error.
 
 isIn(_L, []   ) -> false;
 isIn( L, [L|_]) -> true;
