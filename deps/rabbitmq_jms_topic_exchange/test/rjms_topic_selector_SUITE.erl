@@ -9,6 +9,7 @@
 
 -compile(export_all).
 
+-include_lib("eunit/include/eunit.hrl").
 -include_lib("amqp_client/include/amqp_client.hrl").
 -include("rabbit_jms_topic_exchange.hrl").
 
@@ -28,6 +29,8 @@ groups() ->
     [
      {tests, [], [
                   test_topic_selection,
+                  same_key_and_queue_different_selectors,
+                  binding_stored_under_legacy_key,
                   restart_with_auto_delete_topic_exchange
                  ]}
     ].
@@ -85,6 +88,62 @@ test_topic_selection(Config) ->
     close_connection_and_channel(Connection, Channel),
     ok.
 
+same_key_and_queue_different_selectors(Config) ->
+    {Connection, Channel} = open_connection_and_channel(Config),
+    #'confirm.select_ok'{} = amqp_channel:call(Channel, #'confirm.select'{}),
+
+    Exchange = declare_rjms_exchange(Channel, "rjms_same_key_selectors_exchange", false, false, []),
+    Q = declare_queue(Channel),
+    TrueSelector = [?BSELECTARG(<<"{ident, <<\"boolVal\">>}.">>)],
+    FalseSelector = [?BSELECTARG(<<"{'not', {ident, <<\"boolVal\">>}}.">>)],
+    bind_queue(Channel, Q, Exchange, <<"select-key">>, TrueSelector),
+    bind_queue(Channel, Q, Exchange, <<"select-key">>, FalseSelector),
+
+    publish_two_messages(Channel, Exchange, <<"select-key">>),
+    amqp_channel:wait_for_confirms(Channel, 5),
+    ?assertEqual(2, message_count(Channel, Q)),
+    drain(Channel, Q),
+
+    unbind_queue(Channel, Q, Exchange, <<"select-key">>, FalseSelector),
+    publish_two_messages(Channel, Exchange, <<"select-key">>),
+    amqp_channel:wait_for_confirms(Channel, 5),
+    get_and_check(Channel, Q, 0, <<"true">>),
+
+    amqp_channel:call(Channel, #'exchange.delete'{exchange = Exchange}),
+    close_connection_and_channel(Connection, Channel),
+    ok.
+
+binding_stored_under_legacy_key(Config) ->
+    {Connection, Channel} = open_connection_and_channel(Config),
+    #'confirm.select_ok'{} = amqp_channel:call(Channel, #'confirm.select'{}),
+
+    Exchange = declare_rjms_exchange(Channel, "rjms_legacy_key_exchange", false, false, []),
+    Q = declare_queue(Channel),
+    Selector = [?BSELECTARG(<<"{ident, <<\"boolVal\">>}.">>)],
+    bind_queue(Channel, Q, Exchange, <<"select-key">>, Selector),
+
+    XName = rabbit_misc:r(<<"/">>, exchange, Exchange),
+    QName = rabbit_misc:r(<<"/">>, queue, Q),
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, store_under_legacy_key,
+                                      [XName, <<"select-key">>, QName]),
+
+    publish_two_messages(Channel, Exchange, <<"select-key">>),
+    amqp_channel:wait_for_confirms(Channel, 5),
+    get_and_check(Channel, Q, 0, <<"true">>),
+
+    unbind_queue(Channel, Q, Exchange, <<"select-key">>, Selector),
+    ?assertEqual(0, dict:size(rabbit_ct_broker_helpers:rpc(
+                                Config, 0, rabbit_db_jms_exchange, get, [XName]))),
+
+    amqp_channel:call(Channel, #'exchange.delete'{exchange = Exchange}),
+    close_connection_and_channel(Connection, Channel),
+    ok.
+
+store_under_legacy_key(XName, Key, Dest) ->
+    Funs = rabbit_db_jms_exchange:get(XName),
+    [{{Key, Dest, _Args}, Fun}] = dict:to_list(Funs),
+    rabbit_db_jms_exchange:insert(XName, dict:from_list([{{Key, Dest}, Fun}])).
+
 restart_with_auto_delete_topic_exchange(Config) ->
     [Server | _] = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
 
@@ -123,6 +182,26 @@ bind_queue(Ch, Q, Ex, RKey, Args) ->
                            },
     #'queue.bind_ok'{} = amqp_channel:call(Ch, Binding),
     ok.
+
+unbind_queue(Ch, Q, Ex, RKey, Args) ->
+    Unbinding = #'queue.unbind'{ queue       = Q
+                               , exchange    = Ex
+                               , routing_key = RKey
+                               , arguments   = Args
+                               },
+    #'queue.unbind_ok'{} = amqp_channel:call(Ch, Unbinding),
+    ok.
+
+message_count(Ch, Q) ->
+    #'queue.declare_ok'{message_count = N} =
+        amqp_channel:call(Ch, #'queue.declare'{queue = Q, passive = true}),
+    N.
+
+drain(Ch, Q) ->
+    case amqp_channel:call(Ch, #'basic.get'{queue = Q, no_ack = true}) of
+        {#'basic.get_ok'{}, _} -> drain(Ch, Q);
+        #'basic.get_empty'{}   -> ok
+    end.
 
 %% Declare a queue, return Q name (as binary)
 declare_queue(Ch) ->
