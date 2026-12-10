@@ -2206,7 +2206,7 @@ foreach_per_queue(F, UAL, Acc) ->
                                       msg_id = MsgId}, T) ->
                             rabbit_misc:gb_trees_cons({QName, CTag}, MsgId, T)
                     end, gb_trees:empty(), UAL),
-    rabbit_misc:gb_trees_fold(fun (Key, Val, Acc0) -> F(Key, Val, Acc0) end, Acc, T).
+    rabbit_misc:gb_trees_fold(fun (Key, Val, Acc0) -> F(Key, lists:uniq(Val), Acc0) end, Acc, T).
 
 %% hack to patch up missing queue type behaviour for classic queue
 classic_consumer_queue_pids(Consumers) ->
