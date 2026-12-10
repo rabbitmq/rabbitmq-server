@@ -1125,6 +1125,34 @@ return_multiple_test(Config) ->
                 Effects1),
     ok.
 
+return_repeated_msg_id_test(C) ->
+    Cid = {<<"one">>, self()},
+    {S1, #{key := CKey}, _} = checkout(C, ?LINE, Cid, 2,
+                                       test_init(?FUNCTION_NAME)),
+    {S2, _} = enq(C, ?LINE, 1, first, S1),
+    {S3, _, _} = apply(meta(C, ?LINE),
+                       rabbit_fifo:make_return(CKey, [0, 0]), S2),
+    ?assertMatch(#{CKey := #consumer{credit = 1,
+                                     checked_out = #{1 := _}}},
+                 S3#rabbit_fifo.consumers),
+    ?assertEqual(1, rabbit_fifo:query_messages_total(S3)),
+    ?assertEqual(1, lqueue:len(S3#rabbit_fifo.returns) +
+                    rabbit_fifo:query_messages_checked_out(S3)),
+    ok.
+
+return_repeated_msg_id_after_cancel_test(C) ->
+    Cid = {<<"one">>, self()},
+    {S1, #{key := CKey}, _} = checkout(C, ?LINE, Cid, 2,
+                                       test_init(?FUNCTION_NAME)),
+    {S2, _} = enq(C, ?LINE, 1, first, S1),
+    {S3, _, _} = apply(meta(C, ?LINE), make_checkout(Cid, cancel, #{}), S2),
+    {S4, _, _} = apply(meta(C, ?LINE),
+                       rabbit_fifo:make_return(CKey, [0, 0]), S3),
+    ?assertEqual(#{}, S4#rabbit_fifo.consumers),
+    ?assertEqual(1, rabbit_fifo:query_messages_ready(S4)),
+    ?assertEqual(1, rabbit_fifo:query_messages_total(S4)),
+    ok.
+
 return_dequeue_delivery_limit_test(C) ->
     %% now tests that more returns than the delivery limit _does _not_
     %% cause the message to be removed
@@ -1520,6 +1548,25 @@ discarded_message_with_dead_letter_handler_emits_log_effect_test(Config) ->
 
     ?assertEqual(1, mc:get_annotation(acquired_count, McOut)),
     ?assertEqual(1, mc:get_annotation(delivery_count, McOut)),
+    ok.
+
+discard_repeated_msg_id_test(Config) ->
+    Cid = {?FUNCTION_NAME_B, self()},
+    State00 = init(#{name => ?FUNCTION_NAME,
+                     queue_resource => rabbit_misc:r("/", queue,
+                                                     ?FUNCTION_NAME_B),
+                     dead_letter_handler =>
+                     {at_most_once, {somemod, somefun, [somearg]}}}),
+    Mc = mk_mc(<<"first">>),
+    {State0, _} = enq(Config, 1, 1, Mc, State00),
+    {State1, #{key := CKey, next_msg_id := MsgId}, _} =
+        checkout(Config, ?LINE, Cid, 10, State0),
+    {State2, _, Effects} =
+        apply(meta(Config, ?LINE),
+              rabbit_fifo:make_discard(CKey, [MsgId, MsgId]), State1),
+    ?assertMatch([{log, [1], _}],
+                 [E || E <- Effects, element(1, E) == log]),
+    ?assertEqual(0, rabbit_fifo:query_messages_total(State2)),
     ok.
 
 %% rabbitmq/rabbitmq-server#18534

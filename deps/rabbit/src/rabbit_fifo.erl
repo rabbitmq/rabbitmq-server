@@ -3061,15 +3061,18 @@ return(Meta, ConsumerKey, Consumer0,
     {State3, Effects2} = activate_next_consumer({State2, Effects1}),
     checkout(Meta, State0, State3, Effects2).
 
-return_multiple(Meta, ConsumerKey, #consumer{checked_out = Checked} = Consumer,
+return_multiple(Meta, ConsumerKey, Consumer,
                 MsgIds, IncrDelCount, Anns, Effects0,
                 #?STATE{consumers = Consumers} = State0) ->
     State1 = State0#?STATE{consumers = Consumers#{ConsumerKey => Consumer}},
     {State, Effects} =
         lists:foldl(
           fun(MsgId, Acc = {S0, E0}) ->
-                  case Checked of
-                      #{MsgId := CMsg} ->
+                  %% `MsgIds` can repeat an id and returning the last
+                  %% pending message removes a cancelled consumer.
+                  case S0#?STATE.consumers of
+                      #{ConsumerKey :=
+                            #consumer{checked_out = #{MsgId := CMsg}}} ->
                           return_one(Meta, MsgId, CMsg, IncrDelCount, Anns,
                                      S0, E0, ConsumerKey);
                       #{} ->
@@ -5158,15 +5161,17 @@ discard(Meta, MsgIds, ConsumerKey,
                 dlx = DlxState0} = State0) ->
     %% We publish to dead-letter exchange in the same order
     %% as messages got rejected by the client.
-    DiscardMsgs = lists:filtermap(
-                    fun(Id) ->
-                            case maps:get(Id, Checked, undefined) of
-                                undefined ->
-                                    false;
-                                ?C_MSG(Msg0) ->
-                                    {true, incr_msg_headers(Msg0, DelFailed, Anns)}
-                            end
-                    end, MsgIds),
+    {DiscardMsgsRev, _} =
+        lists:foldl(
+          fun(Id, {Acc, Ch0}) ->
+                  case maps:take(Id, Ch0) of
+                      {?C_MSG(Msg0), Ch} ->
+                          {[incr_msg_headers(Msg0, DelFailed, Anns) | Acc], Ch};
+                      error ->
+                          {Acc, Ch0}
+                  end
+          end, {[], Checked}, MsgIds),
+    DiscardMsgs = lists:reverse(DiscardMsgsRev),
     {DlxState, RetainedBytes, Effects} =
         discard_or_dead_letter(DiscardMsgs, rejected, DLH, DlxState0),
     State = State0#?STATE{dlx = DlxState,
