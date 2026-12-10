@@ -32,14 +32,8 @@ groups() ->
                            expires_counts_idle_time_before_shutdown,
                            expires_resumes_remaining_time_after_restart,
                            expires_not_counted_while_consumer_attached,
-<<<<<<< HEAD
-                           expires_counts_node_downtime_priority_queue
-=======
                            expires_counts_node_downtime_priority_queue,
-                           exclusive_queue_record_deleted_before_process_exits_on_close,
-                           exclusive_queue_record_deleted_before_process_exits_on_kill,
                            dead_letter_tag_not_pending
->>>>>>> e347fe4 (Classic queues: skip tags that are not pending when dead-lettering)
                            ]
      },
      {cluster_size_3, [], [
