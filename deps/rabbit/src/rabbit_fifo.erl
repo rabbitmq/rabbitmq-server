@@ -534,10 +534,11 @@ apply_(#{index := Idx} = Meta,
                       error ->
                           ConsumerId
                   end,
-    {Consumer, State1} = update_consumer(Meta, ConsumerKey, ConsumerId,
-                                         ConsumerMeta, Spec, Priority,
-                                         Timeout, State0),
+    {Consumer0, State1} = update_consumer(Meta, ConsumerKey, ConsumerId,
+                                          ConsumerMeta, Spec, Priority,
+                                          Timeout, State0),
     {State2, Effs} = activate_next_consumer(State1, []),
+    Consumer = maps:get(ConsumerKey, State2#?STATE.consumers, Consumer0),
 
     %% reply with a consumer infos
     Reply = {ok, consumer_info(ConsumerKey, Consumer, State2)},
@@ -2582,8 +2583,17 @@ cancel_consumer(Meta, ConsumerKey,
     %% single active consumer on, consumers are waiting
     case Cons0 of
         #{ConsumerKey := #consumer{status = _}} ->
-            % The active consumer is to be removed
-            cancel_consumer0(Meta, ConsumerKey, State0,
+            % The active consumer is to be removed. A cancelled consumer
+            % that consumes again also has a waiting entry under its key.
+            State1 = case lists:keytake(ConsumerKey, 1, Waiting0) of
+                         {value, {_, Con}, Waiting} ->
+                             S = release_deferred_claims(ConsumerKey, Con,
+                                                         State0),
+                             S#?STATE{waiting_consumers = Waiting};
+                         false ->
+                             State0
+                     end,
+            cancel_consumer0(Meta, ConsumerKey, State1,
                              Effects0, Reason);
         _ ->
             % The cancelled consumer is not active or cancelled
@@ -2672,22 +2682,9 @@ activate_next_consumer(#?STATE{consumers = Cons0,
         end,
 
     case {active_consumer(Cons0), NextConsumer} of
-        {undefined, {NextCKey, #consumer{cfg = NextCCfg} = NextC}} ->
+        {undefined, {NextCKey, NextC}} ->
             Remaining = tl(Waiting0),
-            %% TODO: can this happen?
-            Consumer = case maps:get(NextCKey, Cons0, undefined) of
-                           undefined ->
-                               NextC;
-                           Existing ->
-                               %% there was an exisiting non-active consumer
-                               %% just update the existing cancelled consumer
-                               %% with the new config, keeping any claims
-                               %% held by the waiting entry
-                               #consumer{deferred_claims = NextClaims} = NextC,
-                               add_deferred_claims(
-                                 NextClaims,
-                                 Existing#consumer{cfg = NextCCfg})
-                       end,
+            Consumer = revive_consumer(NextCKey, NextC, Cons0),
             #?STATE{service_queue = ServiceQueue} = State0,
             ServiceQueue1 = maybe_queue_consumer(NextCKey,
                                                  Consumer,
@@ -2701,12 +2698,13 @@ activate_next_consumer(#?STATE{consumers = Cons0,
             {State, Effects};
         {{ActiveCKey, #consumer{cfg = #consumer_cfg{priority = ActivePriority},
                                 checked_out = ActiveChecked} = Active},
-         {NextCKey, ?CONSUMER_PRIORITY(WaitingPriority) = Consumer}}
+         {NextCKey, ?CONSUMER_PRIORITY(WaitingPriority) = NextC}}
           when WaitingPriority > ActivePriority andalso
                map_size(ActiveChecked) == 0 ->
             Remaining = tl(Waiting0),
             %% the next consumer is a higher priority and should take over
             %% and this consumer does not have any pending messages
+            Consumer = revive_consumer(NextCKey, NextC, Cons0),
             #?STATE{service_queue = ServiceQueue} = State0,
             ServiceQueue1 = maybe_queue_consumer(NextCKey,
                                                  Consumer,
@@ -2736,6 +2734,36 @@ activate_next_consumer(#?STATE{consumers = Cons0,
         _ ->
             %% no activation
             {State0, Effects0}
+    end.
+
+%% A cancelled consumer that consumes again while another consumer is
+%% active waits under the same key. Its cancelled entry holds the
+%% pending messages, so it is updated from the waiting entry, not replaced.
+revive_consumer(ConsumerKey,
+                #consumer{cfg = #consumer_cfg{credit_mode = Mode} = Cfg,
+                          status = Status,
+                          credit = Credit0,
+                          delivery_count = DeliveryCount,
+                          drain = Drain,
+                          deferred_claims = Claims} = Waiting,
+                Consumers) ->
+    case Consumers of
+        #{ConsumerKey := #consumer{checked_out = Checked} = Cancelled} ->
+            Credit = case Mode of
+                         {simple_prefetch, _} ->
+                             max(0, Credit0 - map_size(Checked));
+                         _ ->
+                             Credit0
+                     end,
+            Consumer = Cancelled#consumer{cfg = Cfg,
+                                          status = Status,
+                                          credit = Credit,
+                                          delivery_count = DeliveryCount,
+                                          drain = Drain,
+                                          timed_out_msg_ids = []},
+            add_deferred_claims(Claims, Consumer);
+        #{} ->
+            Waiting
     end.
 
 active_consumer({CKey, #consumer{status = Status} = Consumer, _I})
@@ -4310,6 +4338,14 @@ update_consumer(Meta, ConsumerKey, {Tag, Pid}, ConsumerMeta,
             %% add as a new waiting consumer
             Credit = included_credit(Mode),
             DeliveryCount = initial_delivery_count(Mode),
+            %% The pending messages of a cancelled consumer under this key
+            %% can still be settled, so their ids must not be used again.
+            NextMsgId = case Cons0 of
+                            #{ConsumerKey := #consumer{next_msg_id = Id}} ->
+                                Id;
+                            #{} ->
+                                0
+                        end,
             Consumer = #consumer{cfg = #consumer_cfg{tag = Tag,
                                                      pid = Pid,
                                                      lifetime = Life,
@@ -4317,6 +4353,7 @@ update_consumer(Meta, ConsumerKey, {Tag, Pid}, ConsumerMeta,
                                                      priority = Priority,
                                                      credit_mode = Mode,
                                                      timeout = Timeout},
+                                 next_msg_id = NextMsgId,
                                  credit = Credit,
                                  delivery_count = DeliveryCount},
             Waiting = add_waiting({ConsumerKey, Consumer}, Waiting0),
@@ -4360,7 +4397,8 @@ merge_consumer(_Meta, #consumer{cfg = CCfg, checked_out = Checked} = Consumer,
                                               credit_mode = Mode,
                                               lifetime = Life},
                       status = up,
-                      credit = NewCredit}.
+                      credit = NewCredit,
+                      timed_out_msg_ids = []}.
 
 included_credit({simple_prefetch, Credit}) ->
     Credit;
