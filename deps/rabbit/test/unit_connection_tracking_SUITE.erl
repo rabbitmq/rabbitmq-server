@@ -98,9 +98,10 @@ queue_count(Config) ->
     ok.
 
 connection_count(Config) ->
-    Conn = rabbit_ct_client_helpers:open_connection(Config, 0),
-    ?awaitMatch(1, rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking, count, []),
+    ?awaitMatch(0, rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking, count, []),
                 ?TIMEOUT),
+    Conn = rabbit_ct_client_helpers:open_connection(Config, 0),
+    ?assertEqual(1, rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking, count, [])),
     rabbit_ct_client_helpers:close_connection(Conn),
     ok.
 
@@ -230,7 +231,8 @@ connection_registration(Config, Open, Close) ->
     ok = rabbit_ct_broker_helpers:rpc(Config, 0, sys, suspend, [rabbit_event]),
     try
         Conn = Open(),
-        ?assertMatch({1, 1, [_]}, tracked_connections(Config, <<"/">>, <<"guest">>)),
+        {1, 1, [#tracked_connection{pid = Pid}]} = tracked_connections(Config, <<"/">>, <<"guest">>),
+        ?assertMatch([_], rabbit_ct_broker_helpers:rpc(Config, 0, ets, lookup, [connection_created, Pid])),
         Close(Conn)
     after
         ok = rabbit_ct_broker_helpers:rpc(Config, 0, sys, resume, [rabbit_event])
