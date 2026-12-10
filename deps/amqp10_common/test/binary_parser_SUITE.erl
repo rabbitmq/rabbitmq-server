@@ -647,7 +647,7 @@ validate_nested_section_descriptor(_Config) ->
       fun(N) ->
               Bin = iolist_to_binary(
                       [section(?MESSAGE_ANNOTATIONS, map([Key, N])), data()]),
-              [{described, {ulong, ?MESSAGE_ANNOTATIONS}, {map, Content}},
+              [{{pos, 0}, {described, {ulong, ?MESSAGE_ANNOTATIONS}, {map, Content}}},
                {{pos, _}, {body, ?DATA}}] =
                   amqp10_binary_parser:parse_many(Bin, [{server_mode, true}]),
               %% The nested described type stays the annotation value.
@@ -716,8 +716,10 @@ validate_symbolic_descriptors(_Config) ->
               E = fun(Code, Value) -> Encode(Descriptor, Code, Value) end,
               Data = E(?DATA, <<16#a0, 1, "x">>),
               Props = E(?PROPERTIES, <<16#c0, 1, 0>>),
-              Valid = <<(E(?HEADER, <<16#c0, 1, 0>>))/binary,
-                        (E(?MESSAGE_ANNOTATIONS, <<16#c1, 1, 0>>))/binary,
+              Header = E(?HEADER, <<16#c0, 1, 0>>),
+              MsgAnns = E(?MESSAGE_ANNOTATIONS, <<16#c1, 1, 0>>),
+              Valid = <<Header/binary,
+                        MsgAnns/binary,
                         Props/binary,
                         Data/binary,
                         (E(?FOOTER, <<16#c1, 1, 0>>))/binary>>,
@@ -726,10 +728,13 @@ validate_symbolic_descriptors(_Config) ->
               %% the parsed sections, just like in non-strict server mode.
               ?assertEqual(amqp10_binary_parser:parse_many(Valid, [{server_mode, false}]),
                            amqp10_binary_parser:parse_many(Valid, [{server_mode, true}])),
+              MsgAnnsPos = byte_size(Header),
+              PropsPos = MsgAnnsPos + byte_size(MsgAnns),
+              DataPos = PropsPos + byte_size(Props),
               ?assertMatch([#'v1_0.header'{},
-                            #'v1_0.message_annotations'{},
-                            {{pos, _}, #'v1_0.properties'{}},
-                            {{pos, _}, {body, ?DATA}}],
+                            {{pos, MsgAnnsPos}, #'v1_0.message_annotations'{}},
+                            {{pos, PropsPos}, #'v1_0.properties'{}},
+                            {{pos, DataPos}, {body, ?DATA}}],
                            amqp10_framing:decode_bin(Valid, [{server_mode, true}])),
               %% Properties after the body are rejected for every encoding.
               ?assertThrow({unexpected_message_section, properties, _},

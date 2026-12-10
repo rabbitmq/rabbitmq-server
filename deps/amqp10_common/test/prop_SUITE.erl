@@ -143,7 +143,9 @@ prop_server_mode_bare_message(_Config) ->
                            %% byte position of the first bare message section.
                            Decoded = amqp10_framing:decode_bin(Bin, [{server_mode, false}]),
                            {value,
-                            {{pos, Pos}, _Sect}} = lists:search(fun(({{pos, _Pos}, _Sect})) ->
+                            {{pos, Pos}, _Sect}} = lists:search(fun({{pos, _Pos}, #'v1_0.message_annotations'{}}) ->
+                                                                        false;
+                                                                   ({{pos, _Pos}, _Sect}) ->
                                                                         true;
                                                                    (_) ->
                                                                         false

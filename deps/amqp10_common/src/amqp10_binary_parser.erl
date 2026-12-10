@@ -56,7 +56,8 @@
 %% server_mode is a special parsing mode used by RabbitMQ when parsing
 %% AMQP message sections from an AMQP client. This mode:
 %% 1. stops parsing when the body starts, and
-%% 2. returns the start byte position of each parsed bare message section.
+%% 2. returns the start byte position of the message-annotations section and
+%%    of each parsed bare message section.
 %%
 %% If Validate is true, the order and cardinality of all message sections as
 %% defined in §3.2 and the size of the sections preceding the body are
@@ -347,17 +348,19 @@ pm(<<16#c1, S:8,CountAndValue:S/binary,R/binary>>, O, B) ->
 %%
 %% In server mode:
 %% * Stop when we reach the message body (data or amqp-sequence or amqp-value section).
-%% * Include byte positions for parsed bare message sections.
+%% * Include byte positions for the message-annotations section and parsed bare message sections.
 pm(<<?DESCRIBED, ?CODE_SMALL_ULONG, ?DESCRIPTOR_CODE_DATA, _Rest/binary>>, true, B) ->
     reached_body(B, ?DESCRIPTOR_CODE_DATA);
 pm(<<?DESCRIBED, ?CODE_SMALL_ULONG, ?DESCRIPTOR_CODE_AMQP_SEQUENCE, _Rest/binary>>, true, B) ->
     reached_body(B, ?DESCRIPTOR_CODE_AMQP_SEQUENCE);
 pm(<<?DESCRIBED, ?CODE_SMALL_ULONG, ?DESCRIPTOR_CODE_AMQP_VALUE, _Rest/binary>>, true, B) ->
     reached_body(B, ?DESCRIPTOR_CODE_AMQP_VALUE);
+pm(<<?DESCRIBED, ?CODE_SMALL_ULONG, ?DESCRIPTOR_CODE_MESSAGE_ANNOTATIONS, Rest0/binary>>, O = true, B) ->
+    pm_section({ulong, ?DESCRIPTOR_CODE_MESSAGE_ANNOTATIONS}, B, pm(Rest0, O, B+3));
 pm(<<?DESCRIBED, ?CODE_SMALL_ULONG, ?DESCRIPTOR_CODE_PROPERTIES, Rest0/binary>>, O = true, B) ->
-    pm_bare_section({ulong, ?DESCRIPTOR_CODE_PROPERTIES}, B, pm(Rest0, O, B+3));
+    pm_section({ulong, ?DESCRIPTOR_CODE_PROPERTIES}, B, pm(Rest0, O, B+3));
 pm(<<?DESCRIBED, ?CODE_SMALL_ULONG, ?DESCRIPTOR_CODE_APPLICATION_PROPERTIES, Rest0/binary>>, O = true, B) ->
-    pm_bare_section({ulong, ?DESCRIPTOR_CODE_APPLICATION_PROPERTIES}, B, pm(Rest0, O, B+3));
+    pm_section({ulong, ?DESCRIPTOR_CODE_APPLICATION_PROPERTIES}, B, pm(Rest0, O, B+3));
 pm(<<?DESCRIBED, ?CODE_ULONG, ?DESCRIPTOR_CODE_DATA:64, _Rest/binary>>, true, B) ->
     reached_body(B, ?DESCRIPTOR_CODE_DATA);
 pm(<<?DESCRIBED, ?CODE_ULONG, ?DESCRIPTOR_CODE_AMQP_SEQUENCE:64, _Rest/binary>>, true, B) ->
@@ -376,18 +379,24 @@ pm(<<?DESCRIBED, ?CODE_SYM_32, 23:32, "amqp:amqp-sequence:list", _Rest/binary>>,
     reached_body(B, ?DESCRIPTOR_CODE_AMQP_SEQUENCE);
 pm(<<?DESCRIBED, ?CODE_SYM_32, 17:32, "amqp:amqp-value:*", _Rest/binary>>, true, B) ->
     reached_body(B, ?DESCRIPTOR_CODE_AMQP_VALUE);
+pm(<<?DESCRIBED, ?CODE_ULONG, ?DESCRIPTOR_CODE_MESSAGE_ANNOTATIONS:64, Rest0/binary>>, O = true, B) ->
+    pm_section({ulong, ?DESCRIPTOR_CODE_MESSAGE_ANNOTATIONS}, B, pm(Rest0, O, B+10));
 pm(<<?DESCRIBED, ?CODE_ULONG, ?DESCRIPTOR_CODE_PROPERTIES:64, Rest0/binary>>, O = true, B) ->
-    pm_bare_section({ulong, ?DESCRIPTOR_CODE_PROPERTIES}, B, pm(Rest0, O, B+10));
+    pm_section({ulong, ?DESCRIPTOR_CODE_PROPERTIES}, B, pm(Rest0, O, B+10));
 pm(<<?DESCRIBED, ?CODE_ULONG, ?DESCRIPTOR_CODE_APPLICATION_PROPERTIES:64, Rest0/binary>>, O = true, B) ->
-    pm_bare_section({ulong, ?DESCRIPTOR_CODE_APPLICATION_PROPERTIES}, B, pm(Rest0, O, B+10));
+    pm_section({ulong, ?DESCRIPTOR_CODE_APPLICATION_PROPERTIES}, B, pm(Rest0, O, B+10));
+pm(<<?DESCRIBED, ?CODE_SYM_8, 28, "amqp:message-annotations:map", Rest0/binary>>, O = true, B) ->
+    pm_section({symbol, <<"amqp:message-annotations:map">>}, B, pm(Rest0, O, B+31));
+pm(<<?DESCRIBED, ?CODE_SYM_32, 28:32, "amqp:message-annotations:map", Rest0/binary>>, O = true, B) ->
+    pm_section({symbol, <<"amqp:message-annotations:map">>}, B, pm(Rest0, O, B+34));
 pm(<<?DESCRIBED, ?CODE_SYM_8, 20, "amqp:properties:list", Rest0/binary>>, O = true, B) ->
-    pm_bare_section({symbol, <<"amqp:properties:list">>}, B, pm(Rest0, O, B+23));
+    pm_section({symbol, <<"amqp:properties:list">>}, B, pm(Rest0, O, B+23));
 pm(<<?DESCRIBED, ?CODE_SYM_8, 31, "amqp:application-properties:map", Rest0/binary>>, O = true, B) ->
-    pm_bare_section({symbol, <<"amqp:application-properties:map">>}, B, pm(Rest0, O, B+34));
+    pm_section({symbol, <<"amqp:application-properties:map">>}, B, pm(Rest0, O, B+34));
 pm(<<?DESCRIBED, ?CODE_SYM_32, 20:32, "amqp:properties:list", Rest0/binary>>, O = true, B) ->
-    pm_bare_section({symbol, <<"amqp:properties:list">>}, B, pm(Rest0, O, B+26));
+    pm_section({symbol, <<"amqp:properties:list">>}, B, pm(Rest0, O, B+26));
 pm(<<?DESCRIBED, ?CODE_SYM_32, 31:32, "amqp:application-properties:map", Rest0/binary>>, O = true, B) ->
-    pm_bare_section({symbol, <<"amqp:application-properties:map">>}, B, pm(Rest0, O, B+37));
+    pm_section({symbol, <<"amqp:application-properties:map">>}, B, pm(Rest0, O, B+37));
 
 %% Described Types
 pm(<<?DESCRIBED, Rest0/binary>>, O, B) ->
@@ -446,9 +455,9 @@ pm_described(_Pos, [Descriptor, Value | Rest]) ->
 pm_described(Pos, _TooShort) ->
     throw({described_type_incomplete, {position, Pos}}).
 
-pm_bare_section(Descriptor, Pos, [Value | Rest]) ->
+pm_section(Descriptor, Pos, [Value | Rest]) ->
     [{{pos, Pos}, {described, Descriptor, Value}} | Rest];
-pm_bare_section(_Descriptor, Pos, []) ->
+pm_section(_Descriptor, Pos, []) ->
     throw({described_type_incomplete, {position, Pos}}).
 
 pm_compound(UnitSize, Bin, B) ->

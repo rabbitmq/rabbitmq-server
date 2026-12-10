@@ -189,6 +189,10 @@ array(_Config) ->
     roundtrip({array, long, [{long, 0}, {long, -16#8000000000000},
                              {long, 16#7FFFFFFFFFFFFF}]}),
     roundtrip({array, boolean, [true, false]}),
+    %% NaN and +Inf
+    roundtrip({array, float, [{float, 1.0}, {as_is, 16#72, <<16#7F, 16#C0, 0, 0>>}]}),
+    roundtrip({array, double, [{as_is, 16#82, <<16#7F, 16#F0, 0, 0, 0, 0, 0, 0>>},
+                               {double, -1.0}]}),
 
     ?assertEqual({array, boolean, [true, false]},
                  roundtrip_return({array, boolean, [{boolean, true}, {boolean, false}]})),
