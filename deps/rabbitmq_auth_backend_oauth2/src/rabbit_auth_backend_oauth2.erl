@@ -502,10 +502,13 @@ get_expanded_scopes(Token, #resource{virtual_host = VHost}, Syntax, IsBindingKey
     end.
 
 
-parse_scope(Scope, Context) ->
-    { Acc0, _} = lists:foldl(fun(Elem, { Acc, Stage }) -> parse_scope_part(Elem, Acc, Stage, Context) end,
+parse_scope(Scope, #{ syntax := Syntax } = Context) ->
+    { Acc0, Stage } = lists:foldl(fun(Elem, { Acc, Stage }) -> parse_scope_part(Elem, Acc, Stage, Context) end,
         { [], undefined }, re:split(Scope,"([\{.*\}])",[{return,list},trim])),
-    Acc0.
+    case Syntax =:= regex andalso Stage =/= undefined of
+        true  -> "";
+        false -> Acc0
+    end.
 
 parse_scope_part(Elem, Acc, Stage, Context) ->
     case Stage of
@@ -519,31 +522,49 @@ parse_scope_part(Elem, Acc, Stage, Context) ->
     end.
 
 capture_var_name(Elem, Acc, #{ token := Token, vhost := Vhost, syntax := Syntax,
-                               binding_key := IsBindingKey }) ->
-    case resolve_scope_var(Elem, Token, Vhost, Syntax, IsBindingKey) of
-        error -> {"", error};
-        Value -> { Acc ++ Value, fun expect_closing_var/3 }
+                               binding_key := IsBindingKey } = Context) ->
+    case Syntax =:= regex andalso is_quantifier_body(Elem) of
+        true ->
+            parse_scope_part(Elem, Acc ++ "{", undefined, Context);
+        false ->
+            case resolve_scope_var(Elem, Token, Vhost, Syntax, IsBindingKey) of
+                error -> {"", error};
+                Value -> { Acc ++ Value, fun expect_closing_var/3 }
+            end
     end.
+
+is_quantifier_body(Elem) ->
+    case string:split(Elem, ",") of
+        [Min]      -> is_digits(Min);
+        [Min, Max] -> is_digits(Min) andalso is_digits(Max)
+    end.
+
+is_digits(Str) ->
+    lists:all(fun(C) -> C >= $0 andalso C =< $9 end, Str).
 
 expect_closing_var("}" , Acc, _Context) -> { Acc , undefined };
 expect_closing_var(_ , _Acc, _Context) -> {"", error}.
 
 resolve_scope_var(Elem, Token, Vhost, Syntax, IsBindingKey) ->
-    Raw = case Elem of
-              "vhost" -> binary_to_list(Vhost);
-              _ ->
-                  ElemAsBinary = list_to_binary(Elem),
-                  binary_to_list(case maps:get(ElemAsBinary, Token, ElemAsBinary) of
-                                Value when is_binary(Value) -> Value;
-                                _ -> ElemAsBinary
-                              end)
-          end,
-    %% The expanded scope is parsed after the substitution, so a substituted
-    %% value must not be able to change its structure.
-    case {IsBindingKey andalso has_wildcard_word(Raw), Syntax} of
-        {true, _} -> error;
-        {_, regex} -> escape_regex_metacharacters(Raw);
-        {_, _}     -> escape_wildcard_metacharacters(Raw)
+    case raw_scope_var(Elem, Token, Vhost, Syntax) of
+        error -> error;
+        Raw ->
+            %% The expanded scope is parsed after the substitution, so a substituted
+            %% value must not be able to change its structure.
+            case {IsBindingKey andalso has_wildcard_word(Raw), Syntax} of
+                {true, _} -> error;
+                {_, regex} -> escape_regex_metacharacters(Raw);
+                {_, _}     -> escape_wildcard_metacharacters(Raw)
+            end
+    end.
+
+raw_scope_var("vhost", _Token, Vhost, _Syntax) ->
+    binary_to_list(Vhost);
+raw_scope_var(Elem, Token, _Vhost, Syntax) ->
+    case maps:get(list_to_binary(Elem), Token, undefined) of
+        Value when is_binary(Value) -> binary_to_list(Value);
+        _ when Syntax =:= regex     -> error;
+        _                           -> Elem
     end.
 
 has_wildcard_word(Str) ->
