@@ -1867,6 +1867,158 @@ single_active_consumer_revive_2_test(C) ->
     ?assertEqual(1, rabbit_fifo:query_messages_checked_out(S4)),
     ok.
 
+single_active_consumer_revive_higher_priority_test(C) ->
+    S0 = init(#{name => ?FUNCTION_NAME,
+                queue_resource => rabbit_misc:r("/", queue, ?FUNCTION_NAME_B),
+                single_active_consumer_on => true}),
+    Pid1 = test_util:fake_pid(node()),
+    Cid1 = {<<"one">>, Pid1},
+    Cid2 = {<<"two">>, self()},
+    Checkout1 = make_checkout(Cid1, {auto, {simple_prefetch, 2}},
+                              #{priority => 1}),
+    {S1, {ok, #{key := CKey1}}, _} = apply(meta(C, ?LINE), Checkout1, S0),
+    {S2, #{key := CKey2}, _} = checkout(C, ?LINE, Cid2, 2, S1),
+    {S3, _} = enq(C, ?LINE, 1, first, S2),
+    {S4, _, _} = apply(meta(C, ?LINE), make_checkout(Cid1, cancel, #{}), S3),
+    ?assertMatch(#{CKey1 := #consumer{status = cancelled},
+                   CKey2 := #consumer{status = up}},
+                 S4#rabbit_fifo.consumers),
+    {S5, {ok, #{key := CKey1,
+                is_active := true,
+                next_msg_id := 1,
+                num_checked_out := 1}}, _} =
+        apply(meta(C, ?LINE), Checkout1, S4),
+    ?assertMatch(#{CKey1 := #consumer{status = up,
+                                      cfg = #consumer_cfg{lifetime = auto},
+                                      next_msg_id = 1,
+                                      credit = 1,
+                                      checked_out = #{0 := _}}} = Cons
+                   when map_size(Cons) == 1,
+                 S5#rabbit_fifo.consumers),
+    ?assertMatch([{CKey2, _}], rabbit_fifo:query_waiting_consumers(S5)),
+    ?assertEqual(1, rabbit_fifo:query_messages_checked_out(S5)),
+    ?assertEqual(1, rabbit_fifo:query_messages_total(S5)),
+    {S6, _} = enq(C, ?LINE, 2, second, S5),
+    ?assertMatch(#{CKey1 := #consumer{next_msg_id = 2,
+                                      credit = 0,
+                                      checked_out = #{0 := _, 1 := _}}},
+                 S6#rabbit_fifo.consumers),
+    {S7, _} = settle(C, CKey1, ?LINE, 0, S6),
+    ?assertEqual(1, rabbit_fifo:query_messages_checked_out(S7)),
+    ?assertEqual(1, rabbit_fifo:query_messages_total(S7)),
+    {S7b, _, _} = apply(meta(C, ?LINE), {down, Pid1, shutdown}, S6),
+    ?assertMatch(#{CKey2 := #consumer{status = up,
+                                      checked_out = #{0 := _, 1 := _}}} = Cons
+                   when map_size(Cons) == 1,
+                 S7b#rabbit_fifo.consumers),
+    ?assertEqual(2, rabbit_fifo:query_messages_total(S7b)),
+    ok.
+
+single_active_consumer_revive_waiting_test(C) ->
+    S0 = init(#{name => ?FUNCTION_NAME,
+                queue_resource => rabbit_misc:r("/", queue, ?FUNCTION_NAME_B),
+                single_active_consumer_on => true}),
+    Cid1 = {<<"one">>, self()},
+    Cid2 = {<<"two">>, self()},
+    {S1, #{key := CKey1}, _} = checkout(C, ?LINE, Cid1, 2, S0),
+    {S2, #{key := CKey2}, _} = checkout(C, ?LINE, Cid2, 2, S1),
+    {S3, _} = enq(C, ?LINE, 1, first, S2),
+    {S4, _, _} = apply(meta(C, ?LINE), make_checkout(Cid1, cancel, #{}), S3),
+    {S5, #{key := CKey1,
+           is_active := false,
+           next_msg_id := 1,
+           num_checked_out := 1}, _} = checkout(C, ?LINE, Cid1, 2, S4),
+    ?assertMatch(#{CKey1 := #consumer{status = cancelled,
+                                      checked_out = #{0 := _}},
+                   CKey2 := #consumer{status = up}},
+                 S5#rabbit_fifo.consumers),
+    ?assertMatch([{CKey1, #consumer{status = up,
+                                    next_msg_id = 1}}],
+                 rabbit_fifo:query_waiting_consumers(S5)),
+    {S6, _, _} = apply(meta(C, ?LINE), make_checkout(Cid2, cancel, #{}), S5),
+    ?assertMatch(#{CKey1 := #consumer{status = up,
+                                      cfg = #consumer_cfg{lifetime = auto},
+                                      next_msg_id = 1,
+                                      credit = 1,
+                                      checked_out = #{0 := _}}} = Cons
+                   when map_size(Cons) == 1,
+                 S6#rabbit_fifo.consumers),
+    ?assertEqual([], rabbit_fifo:query_waiting_consumers(S6)),
+    {S7, _} = enq(C, ?LINE, 2, second, S6),
+    ?assertMatch(#{CKey1 := #consumer{next_msg_id = 2,
+                                      checked_out = #{0 := _, 1 := _}}},
+                 S7#rabbit_fifo.consumers),
+    ?assertEqual(2, rabbit_fifo:query_messages_checked_out(S7)),
+    {S6b, _} = settle(C, CKey1, ?LINE, 0, S5),
+    ?assertMatch(#{CKey2 := #consumer{status = up}} = Cons
+                   when map_size(Cons) == 1,
+                 S6b#rabbit_fifo.consumers),
+    {S7b, _, _} = apply(meta(C, ?LINE), make_checkout(Cid2, cancel, #{}), S6b),
+    {S8b, _} = enq(C, ?LINE, 2, second, S7b),
+    ?assertMatch(#{CKey1 := #consumer{status = up,
+                                      next_msg_id = 2,
+                                      checked_out = #{1 := _}}} = Cons
+                   when map_size(Cons) == 1,
+                 S8b#rabbit_fifo.consumers),
+    ok.
+
+single_active_consumer_revive_after_timeout_test(Config) ->
+    S0 = init(#{name => ?FUNCTION_NAME,
+                queue_resource => rabbit_misc:r("/", queue, ?FUNCTION_NAME_B),
+                single_active_consumer_on => true}),
+    C1 = {<<"one">>, self()},
+    C2 = {<<"two">>, self()},
+    CK1 = 1,
+    Spec = {auto, {simple_prefetch, 2}},
+    Entries =
+    [
+     {CK1, make_checkout(C1, Spec, #{timeout => 1000})},
+     {2, make_checkout(C2, Spec, #{})},
+     {10, rabbit_fifo:make_enqueue(self(), 1, one)},
+     {100, rabbit_fifo:make_enqueue(self(), 2, two)},
+     {200, make_checkout(C1, cancel, #{})},
+     {1011, {timeout, evaluate_consumer_timeout}},
+     ?ASSERT(#rabbit_fifo{consumers =
+                          #{CK1 := #consumer{status = {timeout, cancelled},
+                                             timed_out_msg_ids = [0],
+                                             checked_out = #{1 := _}}}}),
+     {1020, make_checkout(C1, Spec, #{timeout => 1000})},
+     {1030, make_checkout(C2, cancel, #{})},
+     ?ASSERT(#rabbit_fifo{consumers =
+                          #{CK1 := #consumer{status = up,
+                                             timed_out_msg_ids = [],
+                                             checked_out = #{1 := _}}}})
+    ],
+    {_, _} = run_log(Config, S0, Entries, fun single_active_invariant/1),
+    ok.
+
+single_active_consumer_revive_cancel_test(C) ->
+    S0 = init(#{name => ?FUNCTION_NAME,
+                queue_resource => rabbit_misc:r("/", queue, ?FUNCTION_NAME_B),
+                single_active_consumer_on => true}),
+    Cid1 = {<<"one">>, self()},
+    Cid2 = {<<"two">>, self()},
+    {S1, #{key := CKey1}, _} = checkout(C, ?LINE, Cid1, 2, S0),
+    {S2, #{key := CKey2}, _} = checkout(C, ?LINE, Cid2, 2, S1),
+    {S3, _} = enq(C, ?LINE, 1, first, S2),
+    {S4, _, _} = apply(meta(C, ?LINE), make_checkout(Cid1, cancel, #{}), S3),
+    {S5, #{key := CKey1}, _} = checkout(C, ?LINE, Cid1, 2, S4),
+    ?assertMatch([{CKey1, _}], rabbit_fifo:query_waiting_consumers(S5)),
+    {S6, {ok, #{num_checked_out := 1}}, _} =
+        apply(meta(C, ?LINE), make_checkout(Cid1, cancel, #{}), S5),
+    ?assertMatch(#{CKey1 := #consumer{status = cancelled,
+                                      checked_out = #{0 := _}},
+                   CKey2 := #consumer{status = up}},
+                 S6#rabbit_fifo.consumers),
+    ?assertEqual([], rabbit_fifo:query_waiting_consumers(S6)),
+    {S6b, _, _} = apply(meta(C, ?LINE), make_checkout(Cid1, remove, #{}), S5),
+    ?assertMatch(#{CKey2 := #consumer{status = up,
+                                      checked_out = #{0 := _}}} = Cons
+                   when map_size(Cons) == 1,
+                 S6b#rabbit_fifo.consumers),
+    ?assertEqual([], rabbit_fifo:query_waiting_consumers(S6b)),
+    ok.
+
 single_active_consumer_test(Config) ->
     State0 = init(#{name => ?FUNCTION_NAME,
                     queue_resource => rabbit_misc:r("/", queue,
@@ -7194,7 +7346,17 @@ single_active_invariant(#rabbit_fifo{consumers = Cons,
     1 >= map_size(maps:filter(fun (_, #consumer{status = S}) ->
                                       S == up
                               end, Cons)) andalso
-    not lists:any(fun ({K, _}) -> is_map_key(K, Cons) end, Waiting) andalso
+    %% Only a cancelled consumer that consumes again is also waiting.
+    not lists:any(fun ({K, _}) ->
+                          case Cons of
+                              #{K := #consumer{status = cancelled}} ->
+                                  false;
+                              #{K := #consumer{status = {_, cancelled}}} ->
+                                  false;
+                              #{} ->
+                                  is_map_key(K, Cons)
+                          end
+                  end, Waiting) andalso
     not lists:any(fun ({_, #consumer{status = S}}) ->
                           S == quiescing orelse
                           (is_tuple(S) andalso element(2, S) == quiescing)

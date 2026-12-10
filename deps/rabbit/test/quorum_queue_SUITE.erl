@@ -271,6 +271,7 @@ all_tests() ->
      cancel_consumer_gh_12424,
      queue_declare_passive_consumer_count,
      cancel_and_consume_with_same_tag,
+     single_active_cancel_and_consume_with_same_tag,
      validate_messages_on_queue,
      amqpl_headers,
      priority_queue_fifo,
@@ -7123,6 +7124,53 @@ cancel_and_consume_with_same_tag(Config) ->
 
 
     ok.
+
+single_active_cancel_and_consume_with_same_tag(Config) ->
+    QQ = ?config(queue_name, Config),
+    Server = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
+    ChA = rabbit_ct_client_helpers:open_channel(Config, Server),
+    ChB = rabbit_ct_client_helpers:open_channel(Config, Server),
+    Args = [{<<"x-queue-type">>, longstr, <<"quorum">>},
+            {<<"x-single-active-consumer">>, bool, true}],
+    ?assertEqual({'queue.declare_ok', QQ, 0, 0}, declare(ChA, QQ, Args)),
+    Priority = [{<<"x-priority">>, long, 10}],
+    ok = publish(ChA, QQ, <<"msg1">>),
+    ok = subscribe(ChA, QQ, false, <<"a">>, Priority),
+    DeliveryTag = receive
+                      {#'basic.deliver'{consumer_tag = <<"a">>,
+                                        delivery_tag = D},
+                       #amqp_msg{payload = <<"msg1">>}} ->
+                          D
+                  after ?TIMEOUT ->
+                            flush(100),
+                            ct:fail("basic.deliver timeout")
+                  end,
+    ok = subscribe(ChB, QQ, false, <<"b">>, []),
+    #'basic.cancel_ok'{} =
+        amqp_channel:call(ChA, #'basic.cancel'{consumer_tag = <<"a">>}),
+    ok = subscribe(ChA, QQ, false, <<"a">>, Priority),
+    ok = publish(ChA, QQ, <<"msg2">>),
+    receive
+        {#'basic.deliver'{consumer_tag = <<"a">>},
+         #amqp_msg{payload = <<"msg2">>}} ->
+            ok
+    after ?TIMEOUT ->
+              flush(100),
+              ct:fail("basic.deliver timeout 2")
+    end,
+    amqp_channel:cast(ChA, #'basic.ack'{delivery_tag = DeliveryTag}),
+    ok = rabbit_ct_client_helpers:close_channel(ChA),
+    receive
+        {#'basic.deliver'{consumer_tag = <<"b">>,
+                          delivery_tag = DeliveryTagB,
+                          redelivered = true},
+         #amqp_msg{payload = <<"msg2">>}} ->
+            amqp_channel:cast(ChB, #'basic.ack'{delivery_tag = DeliveryTagB})
+    after ?TIMEOUT ->
+              flush(100),
+              ct:fail("basic.deliver timeout 3")
+    end,
+    wait_for_messages(Config, [[QQ, <<"0">>, <<"0">>, <<"0">>]]).
 
 validate_messages_on_queue(Config) ->
     QQ = ?config(queue_name, Config),
