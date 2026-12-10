@@ -15,6 +15,15 @@ all() ->
      {group, tests}
     ].
 
+init_per_suite(Config) ->
+    ok = meck:new(rabbit_feature_flags, [no_link]),
+    ok = meck:expect(rabbit_feature_flags, is_enabled,
+                     fun('rabbitmq_5.0.0', non_blocking) -> true end),
+    Config.
+
+end_per_suite(_Config) ->
+    ok = meck:unload(rabbit_feature_flags).
+
 groups() ->
     [
      {tests, [shuffle],

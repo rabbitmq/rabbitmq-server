@@ -14,12 +14,17 @@
 
 all() ->
     [
-     {group, tests}
+     {group, tests},
+     {group, encoded_message_annotations}
     ].
 
 groups() ->
     [
-     {tests, [shuffle], all_tests()}
+     {tests, [shuffle], all_tests()},
+     {encoded_message_annotations, [shuffle],
+      [amqp_encoded_message_annotations,
+       amqp_encoded_message_annotations_encodings,
+       amqp_encoded_message_annotations_omitted]}
     ].
 
 all_tests() ->
@@ -77,6 +82,18 @@ all_tests() ->
      amqp_x_headers,
      amqpl_x_headers
     ].
+
+init_per_suite(Config) ->
+    ok = meck:new(rabbit_feature_flags, [no_link]),
+    Config.
+
+end_per_suite(_Config) ->
+    ok = meck:unload(rabbit_feature_flags).
+
+init_per_testcase(_TestCase, Config) ->
+    ok = meck:expect(rabbit_feature_flags, is_enabled,
+                     fun('rabbitmq_5.0.0', non_blocking) -> true end),
+    Config.
 
 %%%===================================================================
 %%% Test cases
@@ -1451,6 +1468,102 @@ amqp_x_headers(_Config) ->
                            <<"x-routing-key">> => {utf8, <<"apple">>}},
                  mc:x_headers(Msg10)).
 
+amqp_encoded_message_annotations(_Config) ->
+    DescribedArray = {array, {described, {symbol, <<"d">>}, ubyte},
+                      [{described, {symbol, <<"d">>}, {ubyte, N}} || N <- lists:seq(1, 200)]},
+    MAC = [{{symbol, <<"x-routing-key">>}, {utf8, <<"from client">>}},
+           {{symbol, <<"x-opt-string">>}, {utf8, <<"apple">>}},
+           {{symbol, <<"x-opt-described">>}, nest_described({utf8, <<"v">>}, 20)},
+           {{symbol, <<"x-opt-described-descriptor">>},
+            {described, nest_described({ulong, 0}, 20), {utf8, <<"v">>}}},
+           {{symbol, <<"x-opt-described-array">>}, DescribedArray},
+           {{symbol, <<"x-opt-float-array">>},
+            {array, float, [{float, 1.0}, {as_is, 16#72, <<16#7F, 16#C0, 0, 0>>}]}},
+           {{symbol, <<"x-opt-map">>}, {map, [{{utf8, <<"k">>}, {list, [{long, 1}]}}]}},
+           {{symbol, <<"x-exchange">>}, {utf8, <<"from client">>}},
+           {{symbol, <<"x-opt-int">>}, {int, -1}}],
+    M = #'v1_0.message_annotations'{content = MAC},
+    A = #'v1_0.application_properties'{content = [thead(long, 5)]},
+    D = #'v1_0.data'{content = <<"data">>},
+    Payload = serialize_sections([M, A, D]),
+    Anns = (annotations())#{?ANN_RECEIVED_AT_TIMESTAMP => 1},
+    Msg = init_amqp(Payload, Anns, true),
+    Encoded = mc:prepare(store, Msg),
+    Decoded = mc:prepare(store, init_amqp(Payload, Anns, false)),
+    ?assertEqual(Decoded, mc:prepare(store, init_amqp(Payload, Anns, state_changing))),
+    ?assertEqual({byte_size(serialize_sections([M])), byte_size(serialize_sections([A, D]))},
+                 mc:size(Encoded)),
+    ?assert(erts_debug:flat_size(Encoded) * 10 < erts_debug:flat_size(Decoded)),
+
+    Msgs = [mc:set_annotation(<<"x-opt-new">>, {utf8, <<"new">>},
+                              mc:set_annotation(<<"x-opt-int">>, 2, M0))
+            || M0 <- [Msg, Encoded, Decoded]],
+    AssertAllEqual = fun([X | _] = L) -> ?assertEqual([X || _ <- L], L) end,
+    [Sections | _] = AllSections = [amqp10_framing:decode_bin(iolist_to_binary(mc:protocol_state(M1)))
+                                    || M1 <- Msgs],
+    AssertAllEqual(AllSections),
+    [#'v1_0.header'{},
+     #'v1_0.message_annotations'{content = MAC1},
+     #'v1_0.application_properties'{},
+     #'v1_0.data'{}] = Sections,
+    ?assertEqual(lists:sort([{{symbol, <<"x-routing-key">>}, {utf8, <<"apple">>}},
+                             {{symbol, <<"x-exchange">>}, {utf8, <<"exch">>}},
+                             {{symbol, <<"x-opt-int">>}, {long, 2}},
+                             {{symbol, <<"x-opt-new">>}, {utf8, <<"new">>}}
+                             | lists:sublist(MAC, 2, 6)]),
+                 lists:sort(MAC1)),
+
+    lists:foreach(
+      fun(Key) ->
+              AssertAllEqual([mc:x_header(Key, M1) || M1 <- [Msg, Encoded, Decoded]])
+      end, [<<"x-opt-unknown">> | [K || {{symbol, K}, _} <- MAC]]),
+    ?assertEqual(DescribedArray, mc:x_header(<<"x-opt-described-array">>, Encoded)),
+    AssertAllEqual([mc:x_headers(M1) || M1 <- Msgs]),
+    AssertAllEqual([mc:routing_headers(M1, [x_headers]) || M1 <- Msgs]),
+    AssertAllEqual([mc:protocol_state(mc:convert(mc_amqpl, M1)) || M1 <- Msgs]).
+
+amqp_encoded_message_annotations_encodings(_Config) ->
+    Sym = <<"amqp:message-annotations:map">>,
+    Descriptors = [<<16#53, 16#72>>,
+                   <<16#80, 16#72:64>>,
+                   <<16#a3, 28, Sym/binary>>,
+                   <<16#b3, 28:32, Sym/binary>>],
+    Entries = <<16#a3, 7, "x-opt-a", 16#a1, 1, "a",
+                16#a3, 13, "x-routing-key", 16#a1, 6, "client",
+                16#b3, 7:32, "x-opt-b", 16#a1, 1, "b">>,
+    Maps = [<<16#c1, (byte_size(Entries) + 1), 6, Entries/binary>>,
+            <<16#d1, (byte_size(Entries) + 4):32, 6:32, Entries/binary>>],
+    Data = serialize_sections([#'v1_0.data'{content = <<"data">>}]),
+    Expected = lists:sort([{{symbol, <<"x-opt-a">>}, {utf8, <<"a">>}},
+                           {{symbol, <<"x-opt-b">>}, {utf8, <<"b">>}},
+                           {{symbol, <<"x-exchange">>}, {utf8, <<"exch">>}},
+                           {{symbol, <<"x-routing-key">>}, {utf8, <<"apple">>}}]),
+    lists:foreach(
+      fun(Section) ->
+              Msg = mc:prepare(store, init_amqp(<<Section/binary, Data/binary>>, annotations(), true)),
+              ?assertMatch({S, _} when S =:= byte_size(Section), mc:size(Msg)),
+              ?assertEqual({utf8, <<"a">>}, mc:x_header(<<"x-opt-a">>, Msg)),
+              ?assertEqual({utf8, <<"b">>}, mc:x_header(<<"x-opt-b">>, Msg)),
+              ?assertEqual(undefined, mc:x_header(<<"x-opt-c">>, Msg)),
+              [#'v1_0.header'{},
+               #'v1_0.message_annotations'{content = MA},
+               #'v1_0.data'{}] = amqp10_framing:decode_bin(
+                                   iolist_to_binary(mc:protocol_state(Msg))),
+              ?assertEqual(Expected, lists:sort(MA))
+      end, [<<0, Descriptor/binary, Map/binary>> || Descriptor <- Descriptors, Map <- Maps]).
+
+amqp_encoded_message_annotations_omitted(_Config) ->
+    D = #'v1_0.data'{content = <<"data">>},
+    Empty = mc:prepare(store, init_amqp(serialize_sections([#'v1_0.message_annotations'{content = []}, D]),
+                                        annotations(), true)),
+    ?assertEqual({0, byte_size(serialize_sections([D]))}, mc:size(Empty)),
+
+    M = #'v1_0.message_annotations'{content = [{{symbol, <<"x-opt-a">>}, {utf8, <<"a">>}}]},
+    Msg0 = mc:prepare(store, init_amqp(serialize_sections([M, D]), #{}, true)),
+    Msg = mc:set_annotation(<<"x-opt-a">>, undefined, Msg0),
+    ?assertMatch([#'v1_0.header'{}, D],
+                 amqp10_framing:decode_bin(iolist_to_binary(mc:protocol_state(Msg)))).
+
 amqpl_x_headers(_Config) ->
     Props = #'P_basic'{headers = [{<<"a-string">>, longstr, <<"a string">>},
                                   {<<"x-1">>, binary, <<"v1">>},
@@ -1478,6 +1591,18 @@ amqpl_x_headers(_Config) ->
                  mc:x_headers(BasicMsg)).
 
 %% Utility
+
+init_amqp(Payload, Anns, FeatureFlagState) ->
+    ok = meck:expect(rabbit_feature_flags, is_enabled,
+                     fun('rabbitmq_5.0.0', non_blocking) ->
+                             FeatureFlagState
+                     end),
+    mc:init(mc_amqp, Payload, Anns).
+
+nest_described(Value, 0) ->
+    Value;
+nest_described(Value, N) ->
+    nest_described({described, {ulong, N}, Value}, N - 1).
 
 %% Converts an AMQP 0.9.1 message whose `type' is <<"amqp-1.0">> and returns the
 %% body sections the conversion produced.

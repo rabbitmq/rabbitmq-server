@@ -218,6 +218,7 @@ groups() ->
        consumer_arguments_size_limit,
        bad_x_cc_annotation_exchange,
        decimal_types,
+       message_annotations_compound_values,
        consumer_timeout_quorum_queue_policy,
        consumer_timeout_quorum_queue_consumer_arg,
        handle_in_use
@@ -775,6 +776,7 @@ modified_quorum_queue(Config) ->
             #{<<"x-opt-requeued-by">> => {array, utf8, [{utf8, Receiver2Name} | L0]},
               <<"x-opt-requeue-reason">> => {list, [{symbol, <<"reason 2">>} | L1]},
               <<"x-opt-my-map">> => {map, L2 ++ [{{symbol, <<"k3">>}, {symbol, <<"val 3">>}}]},
+              <<"x-opt-described">> => {described, {symbol, <<"x-opt-type">>}, {utf8, <<"v">>}},
               <<"x-other">> => 99,
               <<"x-double">> => 1.5,
               <<"x-float">> => {float, -2.5}}}),
@@ -791,6 +793,7 @@ modified_quorum_queue(Config) ->
                                           {{utf8, <<"k2">>}, {ulong, 2}},
                                           {{symbol, <<"k3">>}, {symbol, <<"val 3">>}}
                                          ],
+                   <<"x-opt-described">> := {described, {symbol, <<"x-opt-type">>}, {utf8, <<"v">>}},
                    <<"x-other">> := 99,
                    <<"x-double">> := 1.5,
                    <<"x-float">> := -2.5}, amqp10_msg:message_annotations(M2e)),
@@ -8690,6 +8693,65 @@ decimal_types(Config) ->
     ok = rabbit_ct_client_helpers:close_connection_and_channel(Conn, Ch),
 
     {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
+    ok = close(Init).
+
+message_annotations_compound_values(Config) ->
+    QQ = <<"message_annotations_compound_values_qq">>,
+    CQ = <<"message_annotations_compound_values_cq">>,
+    {_, Session, LinkPair} = Init = init(Config),
+    {ok, #{type := <<"classic">>}} = rabbitmq_amqp_client:declare_queue(
+                                       LinkPair, CQ,
+                                       #{arguments => #{<<"x-queue-type">> => {utf8, <<"classic">>}}}),
+    {ok, #{type := <<"quorum">>}} = rabbitmq_amqp_client:declare_queue(
+                                      LinkPair, QQ,
+                                      #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>},
+                                                       <<"x-dead-letter-exchange">> => {utf8, <<>>},
+                                                       <<"x-dead-letter-routing-key">> => {utf8, CQ}}}),
+    {ok, Sender} = amqp10_client:attach_sender_link(
+                     Session, <<"sender">>, rabbitmq_amqp_address:queue(QQ)),
+    ok = wait_for_credit(Sender),
+
+    Described = lists:foldl(fun(N, V) -> {described, {ulong, N}, V} end,
+                            {utf8, <<"v">>}, lists:seq(1, 20)),
+    DescribedArray = {array, {described, {symbol, <<"d">>}, ubyte},
+                      [{described, {symbol, <<"d">>}, {ubyte, N}} || N <- lists:seq(1, 100)]},
+    FloatArray = {array, float, [{float, 1.0}, {as_is, 16#72, <<16#7F, 16#C0, 0, 0>>}]},
+    Map = [{{utf8, <<"k">>}, {list, [{long, 1}]}}],
+    MsgAnns = #{<<"x-opt-described">> => Described,
+                <<"x-opt-described-array">> => DescribedArray,
+                <<"x-opt-float-array">> => FloatArray,
+                <<"x-opt-map">> => {map, Map},
+                <<"x-routing-key">> => {utf8, <<"from client">>}},
+    ok = amqp10_client:send_msg(
+           Sender, amqp10_msg:set_message_annotations(
+                     MsgAnns, amqp10_msg:new(<<"t">>, <<"m">>))),
+    ok = wait_for_accepted(<<"t">>),
+    ok = detach_link_sync(Sender),
+
+    Expected = #{<<"x-opt-described">> => Described,
+                 <<"x-opt-described-array">> => DescribedArray,
+                 <<"x-opt-float-array">> => FloatArray,
+                 <<"x-opt-map">> => Map,
+                 <<"x-exchange">> => <<>>,
+                 <<"x-routing-key">> => QQ},
+    {ok, Receiver1} = amqp10_client:attach_receiver_link(
+                        Session, <<"receiver 1">>, rabbitmq_amqp_address:queue(QQ), unsettled),
+    {ok, M1} = amqp10_client:get_msg(Receiver1),
+    ?assertEqual(Expected, maps:with(maps:keys(Expected), amqp10_msg:message_annotations(M1))),
+    ok = amqp10_client:settle_msg(Receiver1, M1, rejected),
+
+    {ok, Receiver2} = amqp10_client:attach_receiver_link(
+                        Session, <<"receiver 2">>, rabbitmq_amqp_address:queue(CQ), settled),
+    {ok, M2} = amqp10_client:get_msg(Receiver2),
+    MsgAnns2 = amqp10_msg:message_annotations(M2),
+    ?assertEqual(Expected#{<<"x-routing-key">> := CQ},
+                 maps:with(maps:keys(Expected), MsgAnns2)),
+    ?assertMatch(#{<<"x-opt-deaths">> := {array, map, [_]}}, MsgAnns2),
+
+    ok = detach_link_sync(Receiver1),
+    ok = detach_link_sync(Receiver2),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QQ),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, CQ),
     ok = close(Init).
 
 consumer_timeout_quorum_queue_policy(Config) ->

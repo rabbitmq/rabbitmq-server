@@ -31,6 +31,7 @@
         is_boolean(V)).
 
 %% §3.2
+-define(DESCRIPTOR_CODE_MESSAGE_ANNOTATIONS, 16#72).
 -define(DESCRIPTOR_CODE_DATA, 16#75).
 -define(DESCRIPTOR_CODE_AMQP_SEQUENCE, 16#76).
 -define(DESCRIPTOR_CODE_AMQP_VALUE, 16#77).
@@ -93,7 +94,7 @@
 -record(msg_body_encoded,
         {
          header :: opt(#'v1_0.header'{}),
-         message_annotations = [] :: amqp_annotations(),
+         message_annotations = [] :: {amqp_annotations(), binary()} | amqp_annotations(),
          properties :: opt(#'v1_0.properties'{}),
          application_properties = [] :: application_properties(),
          bare_and_footer = uninit :: uninit | binary(),
@@ -114,7 +115,10 @@
 %% the future.
 -record(v1,
         {
-         message_annotations = [] :: amqp_annotations(),
+         %% Non-empty message annotations are stored as received if feature flag
+         %% `rabbitmq_5.0.0` is enabled. This takes less memory than the decoded form,
+         %% in particular when the message is routed to many queues.
+         message_annotations = [] :: binary() | amqp_annotations(),
          bare_and_footer :: binary(),
          bare_and_footer_properties_pos :: 0 | ?OMITTED_SECTION,
          bare_and_footer_application_properties_pos :: non_neg_integer() | ?OMITTED_SECTION,
@@ -146,7 +150,7 @@ init(Payload) ->
     Sections = amqp10_framing:decode_bin(Payload, [{server_mode, true}]),
     Msg = msg_body_encoded(Sections, Payload, #msg_body_encoded{}),
     Anns = essential_properties(Msg, new),
-    {Msg, Anns}.
+    {with_message_annotations_section(Sections, Payload, Msg), Anns}.
 
 convert_from(?MODULE, Sections, _Env) when is_list(Sections) ->
     msg_body_decoded(Sections, #msg_body_decoded{});
@@ -164,6 +168,7 @@ size(#v1{message_annotations = MA,
          bare_and_footer = Body}) ->
     MetaSize = case MA of
                    [] -> 0;
+                   _ when is_binary(MA) -> byte_size(MA);
                    _ -> ?MESSAGE_ANNOTATIONS_GUESS_SIZE
                end,
     {MetaSize, byte_size(Body)};
@@ -296,7 +301,7 @@ protocol_state(#msg_body_encoded{header = Header0,
                                  message_annotations = MA0,
                                  bare_and_footer = BareAndFooter}, Anns) ->
     Header = update_header_from_anns(Header0, Anns),
-    MA = protocol_state_message_annotations(MA0, Anns),
+    MA = protocol_state_message_annotations(decoded_message_annotations(MA0), Anns),
     Sections = to_sections(Header, MA, []),
     [encode(Sections), BareAndFooter];
 protocol_state(#v1{message_annotations = MA0,
@@ -319,9 +324,16 @@ protocol_state(#v1{message_annotations = MA0,
     Header = update_header_from_anns(#'v1_0.header'{durable = Durable,
                                                     priority = Priority,
                                                     ttl = Ttl}, Anns),
-    MA = protocol_state_message_annotations(MA0, Anns),
-    Sections = to_sections(Header, MA, []),
-    [encode(Sections), BareAndFooter];
+    case is_binary(MA0) of
+        true ->
+            [amqp10_framing:encode_bin(Header),
+             protocol_state_message_annotations_section(MA0, Anns),
+             BareAndFooter];
+        false ->
+            MA = protocol_state_message_annotations(MA0, Anns),
+            Sections = to_sections(Header, MA, []),
+            [encode(Sections), BareAndFooter]
+    end;
 protocol_state(#msg{} = Msg, Anns) ->
     protocol_state(convert_from_3_13_msg(Msg), Anns).
 
@@ -341,7 +353,7 @@ prepare(store, #msg_body_encoded{
                    undefined -> ?OMITTED_SECTION;
                    #'v1_0.properties'{} -> 0
                end,
-    #v1{message_annotations = MA,
+    #v1{message_annotations = stored_message_annotations(MA),
         bare_and_footer = BF,
         bare_and_footer_properties_pos = PropsPos,
         bare_and_footer_application_properties_pos = AppPropsPos,
@@ -352,6 +364,20 @@ prepare(store, Msg = #msg{}) ->
     Msg.
 
 %% internal
+
+stored_message_annotations({_MA, MASection}) ->
+    MASection;
+stored_message_annotations(MA) ->
+    MA.
+
+decoded_message_annotations({MA, _MASection}) ->
+    MA;
+decoded_message_annotations(MA)
+  when is_list(MA) ->
+    MA;
+decoded_message_annotations(MASection) ->
+    [#'v1_0.message_annotations'{content = MA}] = amqp10_framing:decode_bin(MASection),
+    MA.
 
 msg_to_sections(#msg_body_decoded{header = H,
                                   message_annotations = MAC,
@@ -388,12 +414,12 @@ msg_to_sections(#msg_body_encoded{header = H,
                         _ ->
                             [{amqp_encoded_body_and_footer, BodyAndFooterBin}]
                     end,
-    to_sections(H, MAC, P, APC, BodyAndFooter);
+    to_sections(H, decoded_message_annotations(MAC), P, APC, BodyAndFooter);
 msg_to_sections(#v1{message_annotations = MAC,
                     bare_and_footer = BareAndFooterBin,
                     body_code = ?DESCRIPTOR_CODE_DATA}) ->
     BareAndFooter = decode_bin_until_footer(BareAndFooterBin),
-    to_sections(undefined, MAC, BareAndFooter);
+    to_sections(undefined, decoded_message_annotations(MAC), BareAndFooter);
 msg_to_sections(#v1{message_annotations = MAC,
                     bare_and_footer = BareAndFooter,
                     bare_and_footer_body_pos = BodyPos
@@ -406,7 +432,7 @@ msg_to_sections(#v1{message_annotations = MAC,
                    Sections = amqp10_framing:decode_bin(Bin),
                    Sections ++ [{amqp_encoded_body_and_footer, BodyAndFooterBin}]
            end,
-    to_sections(undefined, MAC, Tail);
+    to_sections(undefined, decoded_message_annotations(MAC), Tail);
 msg_to_sections(#msg{} = Msg) ->
     msg_to_sections(convert_from_3_13_msg(Msg)).
 
@@ -473,23 +499,120 @@ convert_from_3_13_msg(#msg{header = H,
 -spec protocol_state_message_annotations(amqp_annotations(), mc:annotations()) ->
     amqp_annotations().
 protocol_state_message_annotations(MA0, Anns) ->
-    %% filter all MA's that are going to be overwritten by ANNS
-    MA = lists:filter(
-           fun
-               ({{symbol, <<"x-exchange">>}, _}) ->
-                   not maps:is_key(?ANN_EXCHANGE, Anns);
-               ({{symbol, <<"x-routing-key">>}, _}) ->
-                   not maps:is_key(?ANN_ROUTING_KEYS, Anns);
-               ({{symbol, <<"x-opt-rabbitmq-received-time">>}, _}) ->
-                   not maps:is_key(<<"timestamp_in_ms">>, Anns);
-               ({{symbol, <<"x-opt-deaths">>}, _}) ->
-                   not maps:is_key(deaths, Anns);
-               ({{symbol, <<"x-", _/binary>> = K}, _}) ->
-                   not maps:is_key(K, Anns);
-               (_) ->
-                   true
-           end, MA0),
+    MA = lists:filter(fun({{symbol, K}, _}) ->
+                              not is_overridden_annotation(K, Anns);
+                         (_) ->
+                              true
+                      end, MA0),
+    anns_to_message_annotations(Anns, MA).
 
+protocol_state_message_annotations_section(MASection, Anns) ->
+    Entries = message_annotations_entries(MASection),
+    {Kept, KeptCount} = kept_entries(Entries, Anns),
+    New = [[amqp10_binary_generator:generate(K), amqp10_binary_generator:generate(V)]
+           || {K, V} <- anns_to_message_annotations(Anns, [])],
+    case KeptCount + 2 * length(New) of
+        0 ->
+            [];
+        Count ->
+            Size = 4 + iolist_size(New) + iolist_size(Kept),
+            [<<?DESCRIBED, 16#53, ?DESCRIPTOR_CODE_MESSAGE_ANNOTATIONS, 16#d1, Size:32, Count:32>>,
+             New, Kept]
+    end.
+
+message_annotations_entries(<<?DESCRIBED, 16#53, ?DESCRIPTOR_CODE_MESSAGE_ANNOTATIONS, Map/binary>>) ->
+    map_entries(Map);
+message_annotations_entries(<<?DESCRIBED, 16#80, ?DESCRIPTOR_CODE_MESSAGE_ANNOTATIONS:64, Map/binary>>) ->
+    map_entries(Map);
+message_annotations_entries(<<?DESCRIBED, 16#a3, 28, "amqp:message-annotations:map", Map/binary>>) ->
+    map_entries(Map);
+message_annotations_entries(<<?DESCRIBED, 16#b3, 28:32, "amqp:message-annotations:map", Map/binary>>) ->
+    map_entries(Map).
+
+map_entries(<<16#c1, Size, _Count, Entries:(Size - 1)/binary>>) ->
+    Entries;
+map_entries(<<16#d1, Size:32, _Count:32, Entries:(Size - 4)/binary>>) ->
+    Entries.
+
+%% Returns the entries not overridden by `Anns` and the number of keys and
+%% values in them.
+kept_entries(Entries, Anns) ->
+    case overridden_entries(Entries, Anns, 0, [], 0) of
+        {[], Count} ->
+            {Entries, Count};
+        {Overridden, Count} ->
+            {End, Kept} = lists:foldl(
+                            fun({Pos, Len}, {End0, Acc}) ->
+                                    {Pos, slice(Entries, Pos + Len, End0, Acc)}
+                            end, {byte_size(Entries), []}, Overridden),
+            {slice(Entries, 0, End, Kept), Count}
+    end.
+
+%% Returns the positions and lengths of the entries overridden by `Anns` in
+%% reverse order and the number of keys and values in the other entries.
+overridden_entries(<<>>, _Anns, _Pos, Overridden, Count) ->
+    {Overridden, Count};
+overridden_entries(Bin, Anns, Pos, Overridden, Count) ->
+    {Key, KeyLen, ValueBin} = entry_key(Bin),
+    Len = KeyLen + value_size(ValueBin),
+    <<_:Len/binary, Rest/binary>> = Bin,
+    case is_overridden_annotation(Key, Anns) of
+        true ->
+            overridden_entries(Rest, Anns, Pos + Len, [{Pos, Len} | Overridden], Count);
+        false ->
+            overridden_entries(Rest, Anns, Pos + Len, Overridden, Count + 2)
+    end.
+
+slice(_Bin, Start, Start, Acc) ->
+    Acc;
+slice(Bin, Start, End, Acc) ->
+    [binary_part(Bin, Start, End - Start) | Acc].
+
+find_message_annotation(_Key, <<>>, Default) ->
+    Default;
+find_message_annotation(Key, Bin, Default) ->
+    case entry_key(Bin) of
+        {Key, _KeyLen, ValueBin} ->
+            {Value, _Size} = amqp10_binary_parser:parse(ValueBin),
+            Value;
+        {_OtherKey, KeyLen, ValueBin} ->
+            Len = KeyLen + value_size(ValueBin),
+            <<_:Len/binary, Rest/binary>> = Bin,
+            find_message_annotation(Key, Rest, Default)
+    end.
+
+%% Message annotation keys were validated to be symbols when the message was received.
+entry_key(<<16#a3, Size, Key:Size/binary, ValueBin/binary>>) ->
+    {Key, 2 + Size, ValueBin};
+entry_key(<<16#b3, Size:32, Key:Size/binary, ValueBin/binary>>) ->
+    {Key, 5 + Size, ValueBin}.
+
+%% Unlike `amqp10_binary_parser:peek_value_size/1`, this does not limit the
+%% nesting of described values because the parser does not either.
+value_size(Bin) ->
+    value_size(Bin, 0).
+
+value_size(<<?DESCRIBED, Rest/binary>>, Acc) ->
+    DescriptorSize = value_size(Rest, 0),
+    <<_:DescriptorSize/binary, Value/binary>> = Rest,
+    value_size(Value, Acc + 1 + DescriptorSize);
+value_size(Bin, Acc) ->
+    Acc + amqp10_binary_parser:peek_value_size(Bin).
+
+is_overridden_annotation(<<"x-exchange">>, Anns) ->
+    maps:is_key(?ANN_EXCHANGE, Anns);
+is_overridden_annotation(<<"x-routing-key">>, Anns) ->
+    maps:is_key(?ANN_ROUTING_KEYS, Anns);
+is_overridden_annotation(<<"x-opt-rabbitmq-received-time">>, Anns) ->
+    maps:is_key(<<"timestamp_in_ms">>, Anns);
+is_overridden_annotation(<<"x-opt-deaths">>, Anns) ->
+    maps:is_key(deaths, Anns);
+is_overridden_annotation(<<"x-", _/binary>> = K, Anns) ->
+    maps:is_key(K, Anns);
+is_overridden_annotation(_, _) ->
+    false.
+
+anns_to_message_annotations(Anns, MA) ->
     maps:fold(
       fun(?ANN_EXCHANGE, Exchange, L) ->
               [{{symbol, <<"x-exchange">>}, {utf8, Exchange}} | L];
@@ -539,6 +662,9 @@ omit(#'v1_0.footer'{content = []}) ->
 omit(_) ->
     false.
 
+message_annotation(Key, #v1{message_annotations = MASection}, Default)
+  when is_binary(Key) andalso is_binary(MASection) ->
+    find_message_annotation(Key, message_annotations_entries(MASection), Default);
 message_annotation(Key, State, Default)
   when is_binary(Key) ->
     case message_annotations(State) of
@@ -547,14 +673,14 @@ message_annotation(Key, State, Default)
     end.
 
 message_annotations(#msg_body_decoded{message_annotations = L}) -> L;
-message_annotations(#msg_body_encoded{message_annotations = L}) -> L;
-message_annotations(#v1{message_annotations = L}) -> L;
+message_annotations(#msg_body_encoded{message_annotations = MA}) -> decoded_message_annotations(MA);
+message_annotations(#v1{message_annotations = MA}) -> decoded_message_annotations(MA);
 message_annotations(#msg{message_annotations = L}) -> L.
 
-message_annotations_as_simple_map(#msg_body_encoded{message_annotations = Content}) ->
-    message_annotations_as_simple_map0(Content);
-message_annotations_as_simple_map(#v1{message_annotations = Content}) ->
-    message_annotations_as_simple_map0(Content);
+message_annotations_as_simple_map(#msg_body_encoded{message_annotations = MA}) ->
+    message_annotations_as_simple_map0(decoded_message_annotations(MA));
+message_annotations_as_simple_map(#v1{message_annotations = MA}) ->
+    message_annotations_as_simple_map0(decoded_message_annotations(MA));
 message_annotations_as_simple_map(#msg{message_annotations = Content}) ->
     message_annotations_as_simple_map0(Content).
 
@@ -629,7 +755,7 @@ msg_body_encoded([#'v1_0.header'{} = H | Rem], Payload, Msg) ->
     msg_body_encoded(Rem, Payload, Msg#msg_body_encoded{header = H});
 msg_body_encoded([_Ignore = #'v1_0.delivery_annotations'{} | Rem], Payload, Msg) ->
     msg_body_encoded(Rem, Payload, Msg);
-msg_body_encoded([#'v1_0.message_annotations'{content = MAC} | Rem], Payload, Msg) ->
+msg_body_encoded([{{pos, _}, #'v1_0.message_annotations'{content = MAC}} | Rem], Payload, Msg) ->
     msg_body_encoded(Rem, Payload, Msg#msg_body_encoded{message_annotations = MAC});
 msg_body_encoded([{{pos, Pos}, #'v1_0.properties'{} = Props} | Rem], Payload, Msg) ->
     %% properties is the first bare message section.
@@ -671,6 +797,24 @@ msg_body_encoded([], _, #msg_body_encoded{body_code = uninit}) ->
 %% We extract the binary part of the payload exactly once when the bare message starts.
 binary_part_bare_and_footer(Payload, Start) ->
     binary_part(Payload, Start, byte_size(Payload) - Start).
+
+%% In validated message sections, a bare message section follows the
+%% message-annotations section.
+with_message_annotations_section([{{pos, Pos}, #'v1_0.message_annotations'{content = [_ | _] = MA}},
+                                  {{pos, End}, _} | _], Payload, Msg) ->
+    case rabbit_feature_flags:is_enabled('rabbitmq_5.0.0', non_blocking) of
+        true ->
+            MASection = binary_part(Payload, Pos, End - Pos),
+            Msg#msg_body_encoded{message_annotations = {MA, MASection}};
+        _ ->
+            Msg
+    end;
+with_message_annotations_section([{{pos, _}, _} | _], _Payload, Msg) ->
+    Msg;
+with_message_annotations_section([_ | Sections], Payload, Msg) ->
+    with_message_annotations_section(Sections, Payload, Msg);
+with_message_annotations_section([], _Payload, Msg) ->
+    Msg.
 
 update_header_from_anns(undefined, Anns) ->
     Durable = maps:get(?ANN_DURABLE, Anns, true),
