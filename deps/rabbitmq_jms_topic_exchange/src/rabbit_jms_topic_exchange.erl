@@ -125,7 +125,9 @@ add_binding( _Tx
   BindGen = generate_binding_fun(Selector),
   case BindGen of
     {ok, BindFun} ->
-      add_binding_fun(XName, {{BindingKey, Dest}, BindFun});
+      %% Bindings that differ only in arguments carry different selectors,
+      %% so the arguments are part of the lookup key.
+      add_binding_fun(XName, {{BindingKey, Dest, Args}, BindFun});
     error ->
       parsing_error(XName, Selector, Dest)
   end,
@@ -167,16 +169,21 @@ get_string_arg(Args, ArgName, Default) ->
 match_bindings(XName, MessageContent, BindingFuns) ->
   MessageHeaders = get_headers(MessageContent),
   rabbit_router:match_bindings( XName
-                              , fun(#binding{key = Key, destination = Dest}) ->
-                                  binding_fun_match({Key, Dest}, MessageHeaders, BindingFuns)
+                              , fun(#binding{key = Key, destination = Dest, args = Args}) ->
+                                  binding_fun_match(Key, Dest, Args, MessageHeaders, BindingFuns)
                                 end
                               ).
 
 % Select binding function from Funs dictionary, apply it to Headers and return result (true|false)
-binding_fun_match(DictKey, Headers, FunsDict) ->
-  case dict:find(DictKey, FunsDict) of
-    {ok, Fun} when is_function(Fun, 1) -> Fun(Headers);
-    error                              -> false          % do not match if no function found
+binding_fun_match(Key, Dest, Args, Headers, FunsDict) ->
+  case dict:find({Key, Dest, Args}, FunsDict) of
+    {ok, Fun} when is_function(Fun, 1) ->
+      Fun(Headers);
+    error ->
+      case dict:find({Key, Dest}, FunsDict) of
+        {ok, Fun} when is_function(Fun, 1) -> Fun(Headers);
+        error                              -> false
+      end
   end.
 
 % get Headers from message content
@@ -225,7 +232,9 @@ add_binding_fun(XName, BindingKeyAndFun) ->
 
 % remove binding funs from binding fun dictionary
 remove_binding_funs(XName, Bindings) ->
-  BindingKeys = [ {BindingKey, DestName} || #binding{key = BindingKey, destination = DestName} <- Bindings ],
+  BindingKeys = lists:flatmap(fun(#binding{key = BindingKey, destination = DestName, args = Args}) ->
+                    [{BindingKey, DestName, Args}, {BindingKey, DestName}]
+                end, Bindings),
     rabbit_db_jms_exchange:delete(XName, BindingKeys, fun exchange_state_corrupt_error/1).
 
 % delete all the state saved for this exchange
