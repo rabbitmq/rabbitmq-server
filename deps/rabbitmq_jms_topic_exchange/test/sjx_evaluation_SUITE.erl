@@ -39,6 +39,8 @@ groups() ->
                                 basic_evaluate_test,
                                 arithmetic_type_mismatch_test,
                                 like_type_mismatch_test,
+                                like_results_test,
+                                like_long_multiline_subject_test,
                                 arithmetic_overflow_test,
                                 arithmetic_bignum_overflow_test,
                                 between_error_propagation_test
@@ -162,6 +164,38 @@ like_type_mismatch_test(_Config) ->
           ?assertEqual(true, evaluate(NotLike, [{<<"p">>, longstr, <<"y">>}]))
       end,
       [{<<"x">>, no_escape}, {regex, Regex}]).
+
+like_results_test(_Config) ->
+    Like = fun(Subject, Pattern, Escape) ->
+                   evaluate({like, {ident, <<"p">>}, Pattern, Escape},
+                            [{<<"p">>, longstr, Subject}])
+           end,
+    ?assertEqual(true,  Like(<<"blue">>, <<"bl%">>, no_escape)),
+    ?assertEqual(true,  Like(<<"blue">>, <<"bl_e">>, no_escape)),
+    ?assertEqual(true,  Like(<<"blue">>, <<"%">>, no_escape)),
+    ?assertEqual(true,  Like(<<>>, <<"%">>, no_escape)),
+    ?assertEqual(false, Like(<<"blue">>, <<"lu">>, no_escape)),
+    ?assertEqual(false, Like(<<"blue">>, <<"bl_">>, no_escape)),
+    ?assertEqual(false, Like(<<"blue">>, <<"red%">>, no_escape)),
+    ?assertEqual(true,  Like(<<"bl_e">>, <<"bl!_e">>, <<"!">>)),
+    ?assertEqual(false, Like(<<"blue">>, <<"bl!_e">>, <<"!">>)),
+    ?assertEqual(true,  Like(<<"100%">>, <<"100!%">>, <<"!">>)),
+    ?assertEqual(false, Like(<<"1000">>, <<"100!%">>, <<"!">>)),
+    ?assertEqual(true,  Like(<<"a.b">>, <<"a.b">>, no_escape)),
+    ?assertEqual(false, Like(<<"axb">>, <<"a.b">>, no_escape)),
+    ?assertEqual(true,  Like(<<"ab">>, <<"%b">>, no_escape)),
+    ?assertEqual(false, Like(<<"ba">>, <<"%b">>, no_escape)).
+
+like_long_multiline_subject_test(_Config) ->
+    Line = iolist_to_binary([lists:duplicate(299, $a), $\n]),
+    Subject = iolist_to_binary([lists:duplicate(30_000, Line), <<"x">>]),
+    {Micros, Result} =
+        timer:tc(fun() ->
+                         evaluate({like, {ident, <<"p">>}, <<"%a%b">>, no_escape},
+                                  [{<<"p">>, longstr, Subject}])
+                 end),
+    ?assertEqual(false, Result),
+    ?assert(Micros < 1_000_000).
 
 %% Float arithmetic that would overflow to infinity raises `badarith`.
 arithmetic_overflow_test(_Config) ->
