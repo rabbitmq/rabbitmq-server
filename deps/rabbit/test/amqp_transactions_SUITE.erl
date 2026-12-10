@@ -225,10 +225,25 @@ end_per_testcase(Testcase, Config) ->
     %% A test case that failed might have left queues behind, which other
     %% test cases use by the same name.
     _ = rpc(Config, ?MODULE, delete_queues, []),
-    %% Every test case must leave no transaction behind.
-    eventually(?_assertEqual(#{}, txn_log_records(Config)), 100, 50),
+    %% Every test case must leave no transaction behind. A prepared branch
+    %% left behind is rolled back, so that later test cases can use its xid.
+    Result = try eventually(?_assertEqual(#{}, txn_log_records(Config)), 100, 50) of
+                 _ -> Config
+             catch _:_ ->
+                       Records = txn_log_records(Config),
+                       ok = rollback_prepared_branches(Config),
+                       {fail, {transactions_left_behind, Records}}
+             end,
     eventually(?_assertEqual([], rpc(Config, rabbit_amqp_session, list_local, [])), 100, 50),
-    rabbit_ct_helpers:testcase_finished(Config, Testcase).
+    _ = rabbit_ct_helpers:testcase_finished(Config, Testcase),
+    Result.
+
+rollback_prepared_branches(Config) ->
+    {Connection, _Session, Coordinator} = init_xa(Config),
+    [ok = amqp10_client:xa_rollback(Coordinator, Xid)
+     || Xid <- lists:append(recover_pages(Coordinator, undefined))],
+    eventually(?_assertEqual(#{}, txn_log_records(Config)), 100, 50),
+    close_connection_sync(Connection).
 
 delete_queues() ->
     [rabbit_amqqueue:delete(Q, false, false, <<"test">>) || Q <- rabbit_amqqueue:list()].
