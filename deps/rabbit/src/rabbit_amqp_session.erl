@@ -2293,16 +2293,16 @@ settle_op_from_outcome(#'v1_0.modified'{delivery_failed = DelFailed,
                {map, KVList} ->
                    Anns1 = lists:map(
                              %% "all symbolic keys except those beginning with "x-" are reserved." [3.2.10]
-                             fun({{symbol, <<"x-opt-deferral-token">> = K}, {utf8, Bin} = V}) ->
+                             fun({{symbol, <<"x-opt-deferral-token">> = K}, {utf8, Bin}}) ->
                                      _ = validate_deferral_token_size(Bin),
-                                     {K, unwrap_simple_type(V)};
+                                     {K, Bin};
                                 ({{symbol, <<"x-opt-deferral-token">>}, Other}) ->
                                      protocol_error(
                                        ?V_1_0_AMQP_ERROR_INVALID_FIELD,
                                        "x-opt-deferral-token must be of AMQP type utf8, got: ~tP",
                                        [Other, ?FORMAT_DEPTH_LIMIT]);
                                 ({{symbol, <<"x-", _/binary>> = K}, V}) ->
-                                     {K, unwrap_simple_type(V)}
+                                     {K, modified_annotation_value(V)}
                              end, KVList),
                    maps:from_list(Anns1)
            end,
@@ -4404,16 +4404,24 @@ format_filter_value({_Type, Val}) ->
 format_filter_value(Val) ->
     Val.
 
-unwrap_simple_type(V = {list, _}) ->
+%% Quorum queues keep these annotations in memory for as long as the message
+%% is queued. A compound value takes less memory in its encoded form.
+modified_annotation_value({described, _, _} = V) ->
+    encoded_value(V);
+modified_annotation_value({list, _} = V) ->
+    encoded_value(V);
+modified_annotation_value({map, _} = V) ->
+    encoded_value(V);
+modified_annotation_value({array, _, _} = V) ->
+    encoded_value(V);
+modified_annotation_value({_SimpleType, V}) ->
     V;
-unwrap_simple_type(V = {map, _}) ->
-    V;
-unwrap_simple_type(V = {array, _, _}) ->
-    V;
-unwrap_simple_type({_SimpleType, V}) ->
-    V;
-unwrap_simple_type(V) ->
+modified_annotation_value(V) ->
     V.
+
+encoded_value(V) ->
+    <<Code, Bin/binary>> = iolist_to_binary(amqp10_binary_generator:generate(V)),
+    {as_is, Code, Bin}.
 
 %% rabbit_jms_topic is provided by the commercial rabbitmq_jms plugin
 jms_topic(Function, Args) ->

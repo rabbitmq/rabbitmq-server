@@ -250,6 +250,9 @@ generate2(ulong, {ulong, V}) -> {<<V:64/unsigned>>, 8};
 generate2(long, {long, V}) -> {<<V:64/signed>>, 8};
 generate2(float, {float, V}) -> {<<V:32/float>>, 4};
 generate2(double, {double, V}) -> {<<V:64/float>>, 8};
+%% NaN or +-inf
+generate2(float, {as_is, 16#72, <<_:4/binary>> = V}) -> {V, 4};
+generate2(double, {as_is, 16#82, <<_:8/binary>> = V}) -> {V, 8};
 generate2(timestamp, {timestamp,V}) -> {<<V:64/signed>>, 8};
 generate2(uuid, {uuid, V}) -> {<<V:16/binary>>, 16};
 generate2({described, D, P}, {described, D, V}) ->
