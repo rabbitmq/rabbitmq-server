@@ -222,6 +222,11 @@ init_per_testcase(Testcase, Config) ->
     rabbit_ct_helpers:testcase_started(Config, Testcase).
 
 end_per_testcase(Testcase, Config) ->
+    %% The connections of a test case that failed are still open.
+    ok = case ?config(tc_status, Config) of
+             ok -> ok;
+             _ -> rabbit_ct_broker_helpers:close_all_connections(Config, 0, "test case failed")
+         end,
     %% A test case that failed might have left queues behind, which other
     %% test cases use by the same name.
     _ = rpc(Config, ?MODULE, delete_queues, []),
@@ -231,19 +236,23 @@ end_per_testcase(Testcase, Config) ->
                  _ -> Config
              catch _:_ ->
                        Records = txn_log_records(Config),
-                       ok = rollback_prepared_branches(Config),
+                       ok = clear_transactions(Config),
                        {fail, {transactions_left_behind, Records}}
              end,
     eventually(?_assertEqual([], rpc(Config, rabbit_amqp_session, list_local, [])), 100, 50),
     _ = rabbit_ct_helpers:testcase_finished(Config, Testcase),
     Result.
 
-rollback_prepared_branches(Config) ->
+clear_transactions(Config) ->
     {Connection, _Session, Coordinator} = init_xa(Config),
     [ok = amqp10_client:xa_rollback(Coordinator, Xid)
      || Xid <- lists:append(recover_pages(Coordinator, undefined))],
-    eventually(?_assertEqual(#{}, txn_log_records(Config)), 100, 50),
-    close_connection_sync(Connection).
+    ok = close_connection_sync(Connection),
+    %% A committed record stays until its queues apply the outcome, which
+    %% a deleted queue never does.
+    [ok = rpc(Config, rabbit_txn_log_mem, forget, [TxnId])
+     || TxnId := _ <- txn_log_records(Config)],
+    eventually(?_assertEqual(#{}, txn_log_records(Config)), 100, 50).
 
 delete_queues() ->
     [rabbit_amqqueue:delete(Q, false, false, <<"test">>) || Q <- rabbit_amqqueue:list()].
