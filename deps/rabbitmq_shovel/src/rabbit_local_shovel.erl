@@ -586,8 +586,35 @@ do_forward(_, _, #{source := #{remaining_unacked := 0}} = State) ->
     %% come back. So drop subsequent messages on the floor to be
     %% requeued later
     State;
-do_forward(Tag, Msg0, #{dest := #{current := #{queue_states := QState} = Current} = Dest,
-                     ack_mode := AckMode} = State0) ->
+do_forward(Tag, Msg, State) ->
+    case exceeds_max_message_size(Msg, State) of
+        true ->
+            State1 = rabbit_shovel_behaviour:reject(Tag, State),
+            rabbit_shovel_behaviour:decr_remaining_unacked(
+              decr_remaining(1, State1));
+        false ->
+            deliver(Tag, Msg, State)
+    end.
+
+%% A local source holds messages this node has already accepted, possibly
+%% before the limit was lowered.
+exceeds_max_message_size(_Msg, #{source := #{module := ?MODULE}}) ->
+    false;
+exceeds_max_message_size(Msg, #{name := Name}) ->
+    {_MetaSize, Size} = mc:size(mc:prepare(store, Msg)),
+    MaxMessageSize = persistent_term:get(max_message_size),
+    case Size > MaxMessageSize of
+        true ->
+            ?LOG_WARNING("Shovel ~ts cannot forward a ~b byte message: it "
+                         "exceeds the maximum message size of ~b bytes",
+                         [Name, Size, MaxMessageSize]),
+            true;
+        false ->
+            false
+    end.
+
+deliver(Tag, Msg0, #{dest := #{current := #{queue_states := QState} = Current} = Dest,
+                  ack_mode := AckMode} = State0) ->
     {Options, #{dest := #{current := Current1} = Dest1} = State} =
         case AckMode of
             on_confirm  ->
