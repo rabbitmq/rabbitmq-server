@@ -2655,7 +2655,7 @@ retirement_of_returned_message(Config) ->
     ?assertNotEqual(nomatch, binary:match(Description, <<"no longer acquired">>)),
     ?assertMatch({error, {rejected, #'v1_0.error'{condition = ?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK}}},
                  amqp10_client:discharge_txn(Coordinator2, TxnId, false)),
-    ?assertMatch(#{num_pending_txns := 0}, qq_overview(Config, QName)),
+    eventually(?_assertMatch(#{num_pending_txns := 0}, qq_overview(Config, QName))),
     ?assertEqual([<<"m1">>], consume(Session, QName, 1)),
     _ = close_connection_sync(Connection2),
     ok = cleanup(Connection, LinkPair, [QName]).
