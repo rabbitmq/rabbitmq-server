@@ -294,10 +294,21 @@ amqp_sub_batch_credit(Config) ->
                        Session, <<"test-receiver">>, Address, settled,
                        configuration, #{<<"rabbitmq:stream-offset-spec">> => <<"first">>}),
 
-    {ok, M0} = amqp10_client:get_msg(Receiver),
-    ?assertEqual({<<"0">>, 0}, body_and_offset(M0)),
-    {ok, M1} = amqp10_client:get_msg(Receiver),
-    ?assertEqual({<<"1">>, 1}, body_and_offset(M1)),
+    Decode = {mc_amqp, init_from_stream, 2},
+    1 = rabbit_ct_broker_helpers:rpc(Config, erlang, trace_pattern,
+                                     [Decode, true, [call_count]]),
+    try
+        {ok, M0} = amqp10_client:get_msg(Receiver),
+        ?assertEqual({<<"0">>, 0}, body_and_offset(M0)),
+        {ok, M1} = amqp10_client:get_msg(Receiver),
+        ?assertEqual({<<"1">>, 1}, body_and_offset(M1)),
+        ?assertEqual({call_count, 2},
+                     rabbit_ct_broker_helpers:rpc(Config, erlang, trace_info,
+                                                  [Decode, call_count]))
+    after
+        rabbit_ct_broker_helpers:rpc(Config, erlang, trace_pattern,
+                                     [Decode, false, [call_count]])
+    end,
 
     ok = amqp10_client:flow_link_credit(Receiver, NumRecords, never),
     Msgs = receive_amqp_messages(Receiver, NumRecords - 2),
