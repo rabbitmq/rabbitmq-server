@@ -213,8 +213,8 @@ validate_compressed_sub_batch(CompressionType, MessageCount, UncompressedSize,
         ok ?= check_message_count_fits_uncompressed_size(MessageCount, UncompressedSize),
         ok ?= check_compression_type(CompressionType),
         ok ?= check_batch_size(byte_size(Batch), CompressionType),
-        check_uncompressed_batch(CompressionType, MessageCount, Batch,
-                                 MaxUncompressedSize)
+        check_uncompressed_batch(CompressionType, MessageCount, UncompressedSize,
+                                 Batch)
     end.
 
 check_uncompressed_size(UncompressedSize, MaxUncompressedSize)
@@ -247,20 +247,20 @@ check_batch_size(_BatchSize, _CompressionType) ->
     ok.
 
 %% Osiris assigns offsets by the declared message count, so it must match the records.
-check_uncompressed_batch(0, MessageCount, Batch, MaxUncompressedSize) ->
-    maybe
-        ok ?= check_uncompressed_size(byte_size(Batch), MaxUncompressedSize),
-        case count_records(Batch, 0) of
-            MessageCount ->
-                ok;
-            malformed ->
-                {error, malformed_sub_batch};
-            Count ->
-                {error, {message_count_mismatch, MessageCount, Count}}
-        end
+check_uncompressed_batch(0, _MessageCount, UncompressedSize, Batch)
+  when UncompressedSize =/= byte_size(Batch) ->
+    {error, {uncompressed_size_mismatch, UncompressedSize, byte_size(Batch)}};
+check_uncompressed_batch(0, MessageCount, _UncompressedSize, Batch) ->
+    case count_records(Batch, 0) of
+        MessageCount ->
+            ok;
+        malformed ->
+            {error, malformed_sub_batch};
+        Count ->
+            {error, {message_count_mismatch, MessageCount, Count}}
     end;
-check_uncompressed_batch(_CompressionType, _MessageCount, _Batch,
-                         _MaxUncompressedSize) ->
+check_uncompressed_batch(_CompressionType, _MessageCount, _UncompressedSize,
+                         _Batch) ->
     ok.
 
 count_records(<<>>, Count) ->

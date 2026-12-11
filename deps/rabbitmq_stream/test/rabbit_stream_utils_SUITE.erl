@@ -285,19 +285,20 @@ write_messages_uncompressed_sub_batch_accepted(_Config) ->
 
 write_messages_uncompressed_sub_batch_invalid_rejected(_Config) ->
     Max = 1000,
-    TwoRecords = <<0:1, 1:31, "a", 0:1, 1:31, "b">>,
+    TwoRecords = <<0:1, 3:31, "abc", 0:1, 3:31, "def">>,
+    OneRecord = <<0:1, 1:31, "a">>,
     [begin
-         Entry = sub_batch(42, 0, MessageCount, 40, Batch),
+         Entry = sub_batch(42, 0, MessageCount, UncompressedSize, Batch),
          ?assertEqual({0, [42]}, write_messages(?VERSION_1, self(), undefined, 7, 1,
                                                 Entry, Max, <<"s1">>)),
          ?assertEqual(no_message, flush_one())
-     end || {MessageCount, Batch} <- [{1, TwoRecords},
-                                      {3, TwoRecords},
-                                      {1, <<0:1, 10:31, "abc">>},
-                                      {1, <<0:1, 1:31, "a", 1, 2, 3>>},
-                                      {1, <<1:1, 0:3, 0:4, 1:16, 5:32, 5:32,
-                                            0:1, 1:31, "a">>},
-                                      {1, <<0:1, Max:31, 0:Max/unit:8>>}]],
+     end || {MessageCount, UncompressedSize, Batch} <-
+                [{1, 40, OneRecord},
+                 {1, byte_size(TwoRecords), TwoRecords},
+                 {3, byte_size(TwoRecords), TwoRecords},
+                 {1, 7, <<0:1, 10:31, "abc">>},
+                 {1, 8, <<0:1, 1:31, "a", 1, 2, 3>>},
+                 {1, 16, <<1:1, 0:3, 0:4, 1:16, 5:32, 5:32, 0:1, 1:31, "a">>}]],
     ok.
 
 %% once an entry fails validation, the rest of the frame is rejected too,
