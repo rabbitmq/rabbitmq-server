@@ -1768,7 +1768,7 @@ ensure_heartbeats(Heartbeats) ->
 
 millis_to_seconds(M) when M =< 0   -> 0;
 millis_to_seconds(M) when M < 1000 -> 1;
-millis_to_seconds(M)               -> M div 1000.
+millis_to_seconds(M)               -> min(M, ?MAX_WAIT) div 1000.
 
 %%----------------------------------------------------------------------------
 %% Queue Setup
