@@ -91,7 +91,9 @@ sort_partitions(_Config) ->
                                                                          0)])]),
     InvalidOrders = [{<<"x-stream-partition-order">>, longstr, <<"abc">>},
                      {<<"x-stream-partition-order">>, double, 1.5},
-                     {<<"x-stream-partition-order">>, table, []}],
+                     {<<"x-stream-partition-order">>, table, []},
+                     {<<"x-stream-partition-order">>, longstr,
+                      binary:copy(<<"9">>, 21)}],
     [begin
          Invalid = #binding{destination = #resource{name = <<"invalid">>},
                             args = [Arg]},
@@ -101,6 +103,10 @@ sort_partitions(_Config) ->
                               <- rabbit_stream_utils:sort_partitions(
                                    [Invalid, binding(<<"a">>, 0)])])
      end || Arg <- InvalidOrders],
+    ?assertEqual(-9223372036854775808,
+                 rabbit_stream_utils:partition_order(
+                   [{<<"x-stream-partition-order">>, longstr,
+                     <<"-9223372036854775808">>}])),
     ok.
 
 filter_defined(_) ->
