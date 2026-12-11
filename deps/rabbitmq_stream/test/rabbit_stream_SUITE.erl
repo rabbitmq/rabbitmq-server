@@ -76,6 +76,7 @@ groups() ->
        vhost_connection_limit,
        user_connection_limit,
        node_connection_limit,
+       open_must_follow_tune,
        connection_should_be_closed_on_token_expiry,
        connection_should_be_closed_if_token_expired_at_open,
        connection_should_be_closed_if_token_expired_at_update_secret,
@@ -1439,6 +1440,48 @@ node_connection_limit(Config) ->
 
     closed = wait_for_socket_close(T, S1, 10),
     ok.
+
+open_must_follow_tune(Config) ->
+    ?awaitMatch(0, count_connections_per_vhost(Config), 30000),
+    T = gen_tcp,
+    Null = 0,
+    Auth = request(2, {sasl_authenticate, <<"PLAIN">>, <<Null:8, "guest", Null:8, "guest">>}),
+    Tune = rabbit_stream_core:frame({response, 0, {tune, ?DEFAULT_FRAME_MAX, 0}}),
+    Open = request(3, {open, <<"/">>}),
+
+    {S0, C0} = connect_and_handshake(T, Config),
+    ok = T:send(S0, [Auth, Open]),
+    ?assertMatch({{response, 2, {sasl_authenticate, ?RESPONSE_CODE_OK}}, _},
+                 receive_commands(T, S0, C0)),
+    closed = recv_until_closed(T, S0),
+
+    {S1, _} = authenticate_until_tune(T, Config),
+    ok = T:send(S1, Open),
+    closed = recv_until_closed(T, S1),
+    ?awaitMatch(0, count_connections_per_vhost(Config), 30000),
+
+    {S2, C2} = authenticate_until_tune(T, Config),
+    ok = T:send(S2, [Tune, Open]),
+    {{response, 3, {open, ?RESPONSE_CODE_OK, _}}, C2_1} = receive_commands(T, S2, C2),
+    ?awaitMatch(1, count_connections_per_vhost(Config), 30000),
+    _ = test_close(T, S2, C2_1),
+    closed = wait_for_socket_close(T, S2, 10),
+    ?awaitMatch(0, count_connections_per_vhost(Config), 30000).
+
+connect_and_handshake(T, Config) ->
+    {ok, S} = T:connect("localhost", get_port(T, Config), get_opts(T)),
+    {S, sasl_handshake(T, S, test_peer_properties(T, S, rabbit_stream_core:init(0)))}.
+
+authenticate_until_tune(T, Config) ->
+    {S, C0} = connect_and_handshake(T, Config),
+    {{tune, _, _}, C} = receive_commands(T, S, test_plain_sasl_authenticate(T, S, C0, <<"guest">>)),
+    {S, C}.
+
+recv_until_closed(T, S) ->
+    case T:recv(S, 0, 10000) of
+        {ok, _} -> recv_until_closed(T, S);
+        {error, closed} -> closed
+    end.
 
 count_connections_per_vhost(Config)  ->
     rabbit_ct_broker_helpers:rpc(
