@@ -15,7 +15,7 @@
 -export([user_login_authentication/2, user_login_authorization/2,
          check_vhost_access/3, check_resource_access/4, check_topic_access/4,
          update_state/2, expiry_timestamp/1,
-         clear_cache_cluster_wide/0, clear_cache/0,
+         clear_cache_cluster_wide/0, clear_cache/0, clear_cache/1,
          init_key_salt/0, cache_key/2]).
 
 -define(AUTHN_IMPL(Impl), {?MODULE, authn, Impl}).
@@ -127,9 +127,13 @@ clear_cache_cluster_wide() ->
     rabbit_misc:append_rpc_all_nodes(Nodes, ?MODULE, clear_cache, []).
 
 clear_cache() ->
+    clear_cache(requested).
+
+-spec clear_cache(atom()) -> ok.
+clear_cache(Reason) ->
     {ok, AuthCache} = application:get_env(rabbitmq_auth_backend_cache,
                                           cache_module),
-    ?LOG_WARNING("Clearing auth_backend_cache"),
+    ?LOG_DEBUG("Clearing permission cache due to ~ts", [Reason]),
     AuthCache:clear().
 
 with_cache(BackendType, {F, A}, Fun) ->
