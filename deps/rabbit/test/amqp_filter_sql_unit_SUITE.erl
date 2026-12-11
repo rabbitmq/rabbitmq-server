@@ -32,6 +32,7 @@ groups() ->
        double_quoted_strings,
        binary_constants,
        like_operator,
+       like_operator_many_wildcards,
        in_operator,
        null_handling,
        literals,
@@ -534,6 +535,33 @@ like_operator(_Config) ->
     %% An oversized subject evaluates to unknown rather than false, so
     %% NOT LIKE does not match either.
     false = match("k NOT LIKE '%a%a%'", [{{utf8, <<"k">>}, {utf8, Oversized}}]).
+
+like_operator_many_wildcards(_Config) ->
+    Key = fun(Value) -> [{{utf8, <<"key">>}, {utf8, Value}}] end,
+    Subject = binary:copy(<<"a">>, 2000),
+    Underscores = lists:duplicate(1900, $_),
+    Pattern = "key LIKE '%%%" ++ Underscores ++ "b'",
+    {Micros, _} = timer:tc(fun() ->
+                                   false = match(Pattern, Key(Subject)),
+                                   false = match(Pattern, Key(<<Subject/binary, "c">>)),
+                                   true = match(Pattern, Key(<<Subject/binary, "b">>))
+                           end),
+    true = Micros < 1_000_000,
+
+    false = match("key LIKE '%a%a%a%b'", Key(binary:copy(<<"a">>, 4000))),
+    true = match("key LIKE '%a%a%a%b'", Key(<<"xaxaxab">>)),
+    true = match("key LIKE '%%a__%%b%'", Key(<<"1a22b3">>)),
+    false = match("key LIKE '%%a__%%b%'", Key(<<"1a2b3">>)),
+    true = match("key LIKE 'a%b_c%'", Key(<<"axxbbcc">>)),
+    false = match("key LIKE '%ab%ab'", Key(<<"ab">>)),
+    true = match("key LIKE '%ab%ab'", Key(<<"abab">>)),
+    false = match("key LIKE '_%_%'", Key(<<"a">>)),
+    true = match("key LIKE '_%_%'", Key(<<"ab">>)),
+    true = match("key LIKE 'a%b'", Key(<<"a\nb">>)),
+    true = match("key LIKE 'a_c'", Key(<<"a\nc">>)),
+    false = match("key LIKE 'a_c'", Key(<<"abc\n">>)),
+    true = match("key LIKE '%🥕_%🥕'", Key(<<"🥕x🥕"/utf8>>)),
+    ok.
 
 in_operator(_Config) ->
     AppPropsUtf8 = [{{utf8, <<"country">>}, {utf8, <<"🇬🇧"/utf8>>}}],
