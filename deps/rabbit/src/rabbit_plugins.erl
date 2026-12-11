@@ -19,6 +19,9 @@
 
 % Export for testing purpose.
 -export([is_version_supported/2, validate_plugins/2]).
+-ifdef(TEST).
+-export([prepare_dir_plugin/1]).
+-endif.
 %%----------------------------------------------------------------------------
 
 -export_type([
@@ -543,11 +546,21 @@ clean_plugin(Plugin, ExpandDir) ->
 prepare_dir_plugin(PluginAppDescPath) ->
     PluginEbinDir = filename:dirname(PluginAppDescPath),
     Plugin = filename:basename(PluginAppDescPath, ".app"),
-    _ = code:add_patha(PluginEbinDir),
-    case filelib:wildcard(PluginEbinDir++ "/*.beam") of
-        [] ->
+    %% A hot-patched plugin is already on the code path, from its patch
+    %% directory (see `rabbit_boot'). Probe that directory: the installed
+    %% ebin still has modules the patch removed.
+    ProbeDir = case rabbit_boot:patch_ebin(list_to_atom(Plugin)) of
+                   undefined ->
+                       _ = code:add_patha(PluginEbinDir),
+                       PluginEbinDir;
+                   PatchEbin ->
+                       PatchEbin
+               end,
+    %% `filelib:wildcard/1' treats `[' as a pattern.
+    case first_beam(ProbeDir) of
+        none ->
             ok;
-        [BeamPath | _] ->
+        BeamPath ->
             Module = list_to_atom(filename:basename(BeamPath, ".beam")),
             case code:ensure_loaded(Module) of
                 {module, _} ->
@@ -561,6 +574,20 @@ prepare_dir_plugin(PluginAppDescPath) ->
                 Error ->
                     throw({plugin_module_unloadable, Plugin, Error})
             end
+    end.
+
+first_beam(Dir) ->
+    case file:list_dir(Dir) of
+        {ok, Names} ->
+            case [filename:join(Dir, Name)
+                  || Name <- Names, filename:extension(Name) =:= ".beam"] of
+                [] ->
+                    none;
+                [Beam | _] ->
+                    Beam
+            end;
+        {error, _} ->
+            none
     end.
 
 %%----------------------------------------------------------------------------
@@ -608,6 +635,9 @@ plugin_info({ez, EZ}) ->
         {application, Name, Props} -> mkplugin(Name, Props, ez, EZ);
         {error, Reason}            -> {error, EZ, Reason}
     end;
+%% `vsn', `applications', `broker_version_requirements', and
+%% `dependency_version_requirements' come from this `.app'
+%% (`discover_plugins/1'), not from a patch `.app'.
 plugin_info({app, App}) ->
     case rabbit_file:read_term_file(App) of
         {ok, [{application, Name, Props}]} ->

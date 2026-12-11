@@ -30,6 +30,8 @@
          check_values_from_offline_remote_node/1,
          check_context_to_app_env_vars/1,
          check_context_to_code_path/1,
+         check_context_to_code_path_keeps_patch_ebins/1,
+         check_context_to_code_path_drops_patched_plugin/1,
          check_RABBITMQ_ADVANCED_CONFIG_FILE/1,
          check_RABBITMQ_CONFIG_FILE/1,
          check_RABBITMQ_CONFIG_FILES/1,
@@ -98,6 +100,8 @@ all() ->
      check_values_from_offline_remote_node,
      check_context_to_app_env_vars,
      check_context_to_code_path,
+     check_context_to_code_path_keeps_patch_ebins,
+     check_context_to_code_path_drops_patched_plugin,
      check_RABBITMQ_ADVANCED_CONFIG_FILE,
      check_RABBITMQ_CONFIG_FILE,
      check_RABBITMQ_CONFIG_FILES,
@@ -697,6 +701,84 @@ check_context_to_app_env_vars(_) ->
               ?assertEqual({ok, Value}, application:get_env(App, Param))
       end,
       Vars).
+
+%% The ebin directories of hot-patched applications, recorded by
+%% `rabbit_boot' in a persistent term, must stay ahead of the plugins
+%% directories, which contain the unpatched version of the same
+%% applications.
+check_context_to_code_path_keeps_patch_ebins(Config) ->
+    PrivDir = ?config(priv_dir, Config),
+    Base = filename:join(PrivDir, ?FUNCTION_NAME),
+    PluginsDir = filename:join(Base, "plugins"),
+    InstalledEbinDir = filename:join([PluginsDir, "my_patched_app-1.0", "ebin"]),
+    OtherEbinDir = filename:join([PluginsDir, "my_other_app-1.0", "ebin"]),
+    PatchEbinDir1 = filename:join([Base, "patches", "my_patched_app-1.1", "ebin"]),
+    PatchEbinDir2 = filename:join([Base, "patches", "my_patched_lib-2.1", "ebin"]),
+    lists:foreach(fun(Dir) -> ok = filelib:ensure_path(Dir) end,
+                  [InstalledEbinDir, OtherEbinDir, PatchEbinDir1, PatchEbinDir2]),
+    Ours = [InstalledEbinDir, OtherEbinDir, PatchEbinDir1, PatchEbinDir2],
+    Context = #{os_type => {unix, undefined}, plugins_path => PluginsDir},
+    try
+        %% Without patches, the plugins directories are in front.
+        rabbit_env:context_to_code_path(Context),
+        ?assertEqual(
+           lists:sort([InstalledEbinDir, OtherEbinDir]),
+           lists:sort([Dir || Dir <- code:get_path(), lists:member(Dir, Ours)])),
+
+        %% As done at boot: the patches are added first, then the
+        %% plugins directories.
+        persistent_term:put({rabbit_boot, patch_ebins},
+                            [PatchEbinDir1, PatchEbinDir2]),
+        true = code:add_patha(PatchEbinDir1),
+        true = code:add_patha(PatchEbinDir2),
+        rabbit_env:context_to_code_path(Context),
+        Path = code:get_path(),
+        OursInPath = [Dir || Dir <- Path, lists:member(Dir, Ours)],
+        %% Each directory is in the code path once, the patches first
+        %% and in the recorded order.
+        ?assertEqual(4, length(OursInPath)),
+        ?assertEqual([PatchEbinDir1, PatchEbinDir2],
+                     lists:sublist(OursInPath, 2)),
+        ?assertEqual([PatchEbinDir1, PatchEbinDir2], lists:sublist(Path, 2))
+    after
+        persistent_term:erase({rabbit_boot, patch_ebins}),
+        [code:del_path(Dir) || Dir <- Ours]
+    end.
+
+%% `code:which/1' walks every directory. The installed ebin of a
+%% patched plugin must not be added, or a module the patch removed
+%% loads again after a restart.
+check_context_to_code_path_drops_patched_plugin(Config) ->
+    PrivDir = ?config(priv_dir, Config),
+    Base = filename:join(PrivDir, ?FUNCTION_NAME),
+    PluginsDir = filename:join(Base, "plugins"),
+    InstalledEbinDir = filename:join([PluginsDir, "my_patched_app-1.0", "ebin"]),
+    OtherEbinDir = filename:join([PluginsDir, "my_other_app-1.0", "ebin"]),
+    PatchEbinDir = filename:join([Base, "patches", "my_patched_app-1.1", "ebin"]),
+    lists:foreach(fun(Dir) -> ok = filelib:ensure_path(Dir) end,
+                  [InstalledEbinDir, OtherEbinDir, PatchEbinDir]),
+    Gone = rabbit_env_removed_mod,
+    Forms = [{attribute, 1, module, Gone},
+             {attribute, 2, export, [{vsn, 0}]},
+             {function, 3, vsn, 0,
+              [{clause, 3, [], [], [{atom, 3, installed}]}]}],
+    {ok, Gone, Bin} = compile:forms(Forms, []),
+    ok = file:write_file(filename:join(InstalledEbinDir,
+                                       "rabbit_env_removed_mod.beam"), Bin),
+    Context = #{os_type => {unix, undefined}, plugins_path => PluginsDir},
+    Ours = [InstalledEbinDir, OtherEbinDir, PatchEbinDir],
+    try
+        true = code:add_patha(PatchEbinDir),
+        persistent_term:put({rabbit_boot, patch_ebins}, [PatchEbinDir]),
+        rabbit_env:context_to_code_path(Context),
+        ?assertEqual(non_existing, code:which(Gone)),
+        ?assertNot(lists:member(InstalledEbinDir, code:get_path())),
+        ?assert(lists:member(OtherEbinDir, code:get_path())),
+        ?assertEqual(PatchEbinDir, hd(code:get_path()))
+    after
+        persistent_term:erase({rabbit_boot, patch_ebins}),
+        [code:del_path(Dir) || Dir <- Ours]
+    end.
 
 check_context_to_code_path(Config) ->
     PrivDir = ?config(priv_dir, Config),
