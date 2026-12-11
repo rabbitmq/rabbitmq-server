@@ -38,6 +38,7 @@ all_tests() ->
      amqpl_cc_amqp_bin_amqpl,
      amqp_amqpl_amqp_uuid_correlation_id,
      amqp_amqpl,
+     amqp_init_from_stream_duplicate_annotations,
      amqp_amqpl_message_id_ulong,
      amqp_amqpl_amqp_message_id_uuid,
      amqp_amqpl_message_id_large,
@@ -1020,6 +1021,26 @@ amqp_amqpl_amqp_uuid_correlation_id(_Config) ->
     [_HeaderSect, _MessageAnnotationsSect | BareMsgIoList] = mc:protocol_state(MsgOut),
     BareMsgOut = iolist_to_binary(BareMsgIoList),
     ?assertEqual(BareMsgIn, BareMsgOut).
+
+amqp_init_from_stream_duplicate_annotations(_Config) ->
+    Sym = fun(K) -> {symbol, K} end,
+    Dups = [{Sym(<<"x-cc">>), {list, [{utf8, <<"d">>}]}} || _ <- lists:seq(1, 40000)],
+    MA = [{Sym(<<"x-routing-key">>), {utf8, <<"first">>}},
+          {Sym(<<"x-routing-key">>), {utf8, <<"second">>}},
+          {Sym(<<"x-exchange">>), {utf8, <<"exch1">>}},
+          {Sym(<<"x-exchange">>), {utf8, <<"exch2">>}},
+          {Sym(<<"x-cc">>), {list, [{utf8, <<"cc1">>}, {utf8, <<"cc2">>}]}},
+          {Sym(<<"x-cc">>), {list, [{utf8, <<"cc3">>}]}}
+          | Dups],
+    Bin = iolist_to_binary(
+            [amqp10_framing:encode_bin(#'v1_0.message_annotations'{content = MA}),
+             amqp10_framing:encode_bin(#'v1_0.data'{content = <<"data">>})]),
+    {Time, Msg} = timer:tc(fun() -> mc_amqp:init_from_stream(Bin, #{}) end),
+    ?assertEqual(<<"exch2">>, mc:exchange(Msg)),
+    ?assertEqual([<<"second">>, <<"first">>, <<"cc1">>, <<"cc2">>, <<"cc3">>
+                  | lists:duplicate(40000, <<"d">>)],
+                 mc:routing_keys(Msg)),
+    ?assert(Time < 2_000_000).
 
 amqp_amqpl(_Config) ->
     H = #'v1_0.header'{priority = {ubyte, 3},
