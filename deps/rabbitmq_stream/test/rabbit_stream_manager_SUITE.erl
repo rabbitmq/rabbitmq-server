@@ -40,7 +40,8 @@ groups() ->
        create_stream_with_negative_initial_offset,
        create_stream_with_too_large_initial_offset,
        create_stream_with_invalid_max_age,
-       create_super_stream_with_max_age]}].
+       create_super_stream_with_max_age,
+       route_on_recent_history_exchange]}].
 
 %% -------------------------------------------------------------------
 %% Testsuite setup/teardown.
@@ -438,6 +439,41 @@ partitions(Config, Name) ->
 route(Config, RoutingKey, SuperStream) ->
     rpc(Config, rabbit_stream_manager, route,
         [RoutingKey, <<"/">>, SuperStream]).
+
+route_on_recent_history_exchange(Config) ->
+    ok = rabbit_ct_broker_helpers:enable_plugin(Config, 0,
+                                                "rabbitmq_recent_history_exchange"),
+    X = <<"stream_manager_route_recent_history_x">>,
+    Q = <<"stream_manager_route_recent_history_q">>,
+    Conn = start_amqp_connection(Config),
+    {ok, Ch} = amqp_connection:open_channel(Conn),
+    #'exchange.declare_ok'{} =
+        amqp_channel:call(Ch, #'exchange.declare'{exchange = X,
+                                                  type = <<"x-recent-history">>}),
+    ?assertEqual({ok, no_route}, route(Config, <<"key">>, X)),
+    #'queue.declare_ok'{} =
+        amqp_channel:call(Ch, #'queue.declare'{queue = Q,
+                                               durable = true,
+                                               arguments = [{<<"x-queue-type">>,
+                                                             longstr,
+                                                             <<"quorum">>}]}),
+    #'queue.bind_ok'{} =
+        amqp_channel:call(Ch, #'queue.bind'{queue = Q,
+                                            exchange = X,
+                                            routing_key = <<"key">>}),
+    amqp_channel:cast(Ch, #'basic.publish'{routing_key = Q},
+                      #amqp_msg{payload = <<"hello">>}),
+    rabbit_ct_helpers:await_condition(
+      fun() ->
+              #'queue.declare_ok'{message_count = N} =
+                  amqp_channel:call(Ch, #'queue.declare'{queue = Q,
+                                                         durable = true,
+                                                         passive = true}),
+              N >= 1
+      end),
+    #'queue.delete_ok'{} = amqp_channel:call(Ch, #'queue.delete'{queue = Q}),
+    #'exchange.delete_ok'{} = amqp_channel:call(Ch, #'exchange.delete'{exchange = X}),
+    ok = amqp_connection:close(Conn).
 
 partition_index(Config, SuperStream, Stream) ->
     rpc(Config, rabbit_stream_manager, partition_index,
