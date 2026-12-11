@@ -21,6 +21,7 @@
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("kernel/include/file.hrl").
 
 -compile([export_all, nowarn_export_all]).
 
@@ -46,7 +47,14 @@ groups() ->
                   killed_caller_still_commits,
                   ambiguous_directory_is_refused,
                   unlistable_ebin_is_not_ambiguous,
-                  bad_directory_name_is_refused
+                  bad_directory_name_is_refused,
+                  install_unpacks_the_archive,
+                  install_rejects_a_bad_archive,
+                  install_rejects_a_mismatched_local_name,
+                  install_keeps_a_tmp_member,
+                  install_keeps_an_existing_directory,
+                  install_removes_the_directory_when_the_upgrade_fails,
+                  install_keeps_the_directory_when_the_upgrade_is_applied
                  ]},
      {single_node, [sequence], [
                         installed_version_runs,
@@ -386,6 +394,165 @@ unlistable_ebin_is_not_ambiguous(Config) ->
         end
     end).
 
+%% The archive is unpacked under the data directory. Modes from the
+%% archive are replaced, and the recorded path is that directory.
+
+install_unpacks_the_archive(Config) ->
+    with_running_app(Config, fun(App, Vsn) ->
+        with_patch_data(Config, fun(Data) ->
+            Src = make_patch(Config, App, "2.0", "1.0", "archive"),
+            case os:type() of
+                {win32, _} ->
+                    ok;
+                _ ->
+                    Beam = filename:join(ebin(Src),
+                                         atom_to_list(lib(App)) ++ ".beam"),
+                    ok = file:change_mode(Beam, 8#666),
+                    ok = file:change_mode(Src, 8#775)
+            end,
+            Archive = filename:join(?config(patches_dir, Config), "archive.zip"),
+            ok = zip_app(Archive, Src),
+            ?assertEqual({ok, []}, rabbit_patch:install(Archive)),
+            Dest = filename:join([Data, "patches",
+                                  atom_to_list(App) ++ "-2.0"]),
+            assert_recorded(Config, App, Vsn, Dest),
+            assert_mode_755(filename:join(Data, "patches"))
+        end)
+    end).
+
+install_rejects_a_bad_archive(Config) ->
+    with_patch_data(Config, fun(Data) ->
+        Outside = filename:join(Data, "outside"),
+        Unsafe = zip_entries(Config, "unsafe.zip",
+                             [{"app-1.0/../../outside", <<"x">>}]),
+        ?assertEqual({error, {invalid_patch_archive,
+                              filename:absname(Unsafe), unsafe_path}},
+                     rabbit_patch:install(Unsafe)),
+        ?assertNot(filelib:is_file(Outside)),
+        Empty = zip_entries(Config, "empty.zip", [{"readme", <<"hi">>}]),
+        ?assertEqual({error, {invalid_patch_archive,
+                              filename:absname(Empty), no_app_file}},
+                     rabbit_patch:install(Empty)),
+        UnknownName = "rabbit_patch_not_an_app_zz",
+        Unknown = zip_entries(Config, "unknown.zip",
+                              [{UnknownName ++ "-1.0/ebin/" ++ UnknownName ++ ".app",
+                                <<".">>}]),
+        ?assertEqual({error, {invalid_patch_archive,
+                              filename:absname(Unknown), unknown_app}},
+                     rabbit_patch:install(Unknown)),
+        ?assertNot(filelib:is_dir(filename:join(Data, "patches")))
+    end).
+
+%% The local-file-header name is not the central-directory name.
+%% Replacing it must not write into another patch directory.
+
+install_rejects_a_mismatched_local_name(Config) ->
+    with_patch_data(Config, fun(Data) ->
+        Good = "rabbit_patch-1.0/ebin/notes.txt",
+        Bad = "other_plugin-1.0/ebin/pwned.xxx",
+        true = length(Good) =:= length(Bad),
+        Archive = zip_entries(Config, "mismatch.zip",
+                              [{"rabbit_patch-1.0/ebin/rabbit_patch.app",
+                                <<".">>},
+                               {Good, <<"note">>}]),
+        {ok, Bin} = file:read_file(Archive),
+        ok = file:write_file(Archive,
+                             binary:replace(Bin, list_to_binary(Good),
+                                            list_to_binary(Bad))),
+        Other = filename:join([Data, "patches", "other_plugin-1.0", "ebin"]),
+        ok = filelib:ensure_path(Other),
+        Marker = filename:join(Other, "keep"),
+        ok = file:write_file(Marker, <<"keep">>),
+        ?assertEqual({error, {invalid_patch_archive,
+                              filename:absname(Archive), unsafe_path}},
+                     rabbit_patch:install(Archive)),
+        ?assertEqual({ok, <<"keep">>}, file:read_file(Marker)),
+        ?assertNot(filelib:is_file(filename:join(Other, "pwned.xxx"))),
+        ?assertNot(filelib:is_dir(
+                     filename:join([Data, "patches", "rabbit_patch-1.0"])))
+    end).
+
+install_keeps_a_tmp_member(Config) ->
+    with_running_app(Config, fun(App, Vsn) ->
+        with_patch_data(Config, fun(Data) ->
+            Src = make_patch(Config, App, "2.0", "1.0", "tmp-member"),
+            Ebin = ebin(Src),
+            ok = file:write_file(filename:join(Ebin, "notes.txt.tmp"), <<"KEEP">>),
+            ok = file:write_file(filename:join(Ebin, "notes.txt"), <<"body">>),
+            Archive = filename:join(?config(patches_dir, Config), "tmp-member.zip"),
+            ok = zip_app_tmp_first(Archive, Src),
+            ?assertEqual({ok, []}, rabbit_patch:install(Archive)),
+            Dest = filename:join([Data, "patches",
+                                  atom_to_list(App) ++ "-2.0"]),
+            ?assertEqual({ok, <<"KEEP">>},
+                         file:read_file(filename:join([Dest, "ebin", "notes.txt.tmp"]))),
+            ?assertEqual({ok, <<"body">>},
+                         file:read_file(filename:join([Dest, "ebin", "notes.txt"]))),
+            assert_recorded(Config, App, Vsn, Dest)
+        end)
+    end).
+
+install_keeps_an_existing_directory(Config) ->
+    with_running_app(Config, fun(App, _Vsn) ->
+        with_patch_data(Config, fun(Data) ->
+            Src = make_patch(Config, App, "2.0", "1.0", "exists"),
+            Archive = filename:join(?config(patches_dir, Config), "exists.zip"),
+            ok = zip_app(Archive, Src),
+            Dest = filename:join([Data, "patches",
+                                  atom_to_list(App) ++ "-2.0"]),
+            ok = filelib:ensure_path(Dest),
+            Marker = filename:join(Dest, "keep"),
+            ok = file:write_file(Marker, <<"keep">>),
+            Installed = code:lib_dir(App),
+            ?assertEqual({error, {patch_dir_exists, Dest}},
+                         rabbit_patch:install(Archive)),
+            ?assertEqual({ok, <<"keep">>}, file:read_file(Marker)),
+            ?assertEqual(Installed, code:lib_dir(App))
+        end)
+    end).
+
+install_removes_the_directory_when_the_upgrade_fails(Config) ->
+    with_running_app(Config, fun(App, _Vsn) ->
+        with_patch_data(Config, fun(Data) ->
+            Src = make_patch(Config, App, "2.0", "1.0", "bad-archive"),
+            Dir = filename:join(filename:dirname(Src), "fix123"),
+            ok = file:rename(Src, Dir),
+            Archive = filename:join(?config(patches_dir, Config), "bad-name.zip"),
+            ok = zip_app(Archive, Dir),
+            Dest = filename:join([Data, "patches", "fix123"]),
+            Installed = code:lib_dir(App),
+            ?assertEqual({error, {bad_name, Dest}},
+                         rabbit_patch:install(Archive)),
+            ?assertNot(filelib:is_dir(Dest)),
+            ?assertEqual(Installed, code:lib_dir(App))
+        end)
+    end).
+
+%% A failure after `point_of_no_return' has switched the code path.
+%% Deleting the unpacked directory would make the next boot refuse
+%% the recorded path.
+
+install_keeps_the_directory_when_the_upgrade_is_applied(Config) ->
+    with_running_app(Config, fun(App, Vsn) ->
+        with_patch_data(Config, fun(Data) ->
+            Src = make_patch(Config, App, "2.0", "1.0", "applied-archive"),
+            Srv = srv(App),
+            SrcFile = filename:join([Src, "src", atom_to_list(Srv) ++ ".erl"]),
+            ok = file:write_file(SrcFile, rejecting_srv(App)),
+            {ok, Srv} = compile:file(SrcFile, [{outdir, ebin(Src)}, debug_info,
+                                               return_errors]),
+            Archive = filename:join(?config(patches_dir, Config), "applied.zip"),
+            ok = zip_app(Archive, Src),
+            Dest = filename:join([Data, "patches",
+                                  atom_to_list(App) ++ "-2.0"]),
+            ?assertMatch({error, {upgrade_applied,
+                                  {code_change_failed, _, _, _, {error, nope}}}},
+                         rabbit_patch:install(Archive)),
+            ?assert(filelib:is_dir(Dest)),
+            assert_recorded(Config, App, Vsn, Dest)
+        end)
+    end).
+
 with_running_app(Config, Fun) ->
     App = ?APP_A,
     SavedPath = code:get_path(),
@@ -424,6 +591,81 @@ with_running_app(Config, Fun) ->
         end,
         restore_pt({rabbit_boot, installed_vsn}, SavedVsn),
         restore_pt({rabbit_boot, patch_ebins}, SavedEbins)
+    end.
+
+with_patch_data(Config, Fun) ->
+    Data = filename:absname(filename:join(
+                              [?config(priv_dir, Config), "patch-data",
+                               integer_to_list(erlang:unique_integer([positive]))])),
+    Saved = application:get_env(rabbit, data_dir),
+    ok = application:set_env(rabbit, data_dir, Data),
+    try
+        Fun(Data)
+    after
+        case Saved of
+            undefined ->
+                ok = application:unset_env(rabbit, data_dir);
+            {ok, Dir} ->
+                ok = application:set_env(rabbit, data_dir, Dir)
+        end
+    end.
+
+zip_app(Archive, Dir0) ->
+    zip_app(Archive, Dir0, fun(Files) -> Files end).
+
+%% `notes.txt.tmp' is stored first, so writing `notes.txt' must not
+%% truncate it.
+zip_app_tmp_first(Archive, Dir0) ->
+    zip_app(Archive, Dir0, fun(Files) ->
+                                   Tmp = [File || File <- Files,
+                                                  lists:suffix("notes.txt.tmp", File)],
+                                   Tmp ++ (Files -- Tmp)
+                           end).
+
+zip_app(Archive, Dir0, Order) ->
+    Dir = filename:absname(Dir0),
+    Parent = filename:dirname(Dir),
+    Files = filelib:fold_files(
+              Dir, ".*", true,
+              fun(File, Acc) ->
+                      [relative_name(Parent, File) | Acc]
+              end, []),
+    {ok, _} = zip:zip(filename:absname(Archive), Order(Files), [{cwd, Parent}]),
+    ok.
+
+relative_name(Parent, File) ->
+    relative_path(filename:split(Parent), filename:split(File)).
+
+relative_path([Comp | Parent], [Comp | File]) ->
+    relative_path(Parent, File);
+relative_path([], File) ->
+    filename:join(File).
+
+zip_entries(Config, Name, Entries) ->
+    Archive = filename:join(?config(patches_dir, Config), Name),
+    ok = filelib:ensure_path(filename:dirname(Archive)),
+    {ok, {_Name, Bin}} = zip:zip(Name, Entries, [memory]),
+    ok = file:write_file(Archive, Bin),
+    Archive.
+
+assert_mode_755(Path) ->
+    case os:type() of
+        {win32, _} ->
+            ok;
+        _ ->
+            assert_mode_755_1(Path)
+    end.
+
+assert_mode_755_1(Path) ->
+    {ok, #file_info{mode = Mode}} = file:read_file_info(Path),
+    ?assertEqual(8#755, Mode band 8#777),
+    case file:list_dir(Path) of
+        {ok, Names} ->
+            lists:foreach(fun(Name) ->
+                                  assert_mode_755_1(filename:join(Path, Name))
+                          end, Names);
+        {error, enotdir} ->
+            ok
     end.
 
 assert_recorded(Config, App, Vsn, Dir) ->
