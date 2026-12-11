@@ -390,7 +390,8 @@ process_connect(Implicit, Frame,
                   ok ?= check_creds(Creds, PeerIp),
                   {ok, DefaultVHost} = application:get_env(rabbitmq_stomp, default_vhost),
                   VHost = login_header(Frame1, ?HEADER_HOST, DefaultVHost),
-                  Heartbeat = login_header(Frame1, ?HEADER_HEART_BEAT, <<"0,0">>),
+                  {ok, Heartbeat} ?= parse_heartbeat(
+                                       login_header(Frame1, ?HEADER_HEART_BEAT, <<"0,0">>)),
                   StateN1 = StateN#state{cfg = Config#cfg{vhost = VHost,
                                                           proto_ver = ProtoVer,
                                                           frame_transformer = FT,
@@ -476,7 +477,9 @@ process_connect(Implicit, Frame,
                   {error, node_connection_limit_exceeded} ->
                       error("Bad CONNECT",
                             "Connection refused: node connection limit reached",
-                            State)
+                            State);
+                  {error, invalid_heartbeat} ->
+                      error("Bad CONNECT", "Invalid heart-beat header", State)
               end
       end,
       State).
@@ -1755,11 +1758,16 @@ perform_transaction_action({_Frame, Fun}, {ok, State}) ->
 %% Heartbeat Management
 %%--------------------------------------------------------------------
 
-ensure_heartbeats(Heartbeats) ->
+parse_heartbeat(Value) ->
+    try binary:split(Value, <<",">>) of
+        [CX, CY] -> {ok, {rabbit_data_coercion:to_integer(CX),
+                          rabbit_data_coercion:to_integer(CY)}};
+        _        -> {error, invalid_heartbeat}
+    catch
+        error:badarg -> {error, invalid_heartbeat}
+    end.
 
-    [CX, CY] = [binary_to_integer(X) ||
-                   X <- binary:split(Heartbeats, <<",">>)],
-
+ensure_heartbeats({CX, CY}) ->
     {SendTimeout, ReceiveTimeout} =
         {millis_to_seconds(CY), millis_to_seconds(CX)},
 
@@ -1768,7 +1776,7 @@ ensure_heartbeats(Heartbeats) ->
 
 millis_to_seconds(M) when M =< 0   -> 0;
 millis_to_seconds(M) when M < 1000 -> 1;
-millis_to_seconds(M)               -> M div 1000.
+millis_to_seconds(M)               -> min(M, ?MAX_WAIT) div 1000.
 
 %%----------------------------------------------------------------------------
 %% Queue Setup

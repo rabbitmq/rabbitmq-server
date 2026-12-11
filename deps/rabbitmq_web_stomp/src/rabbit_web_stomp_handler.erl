@@ -250,7 +250,7 @@ websocket_handle(_Frame, State) ->
 
 websocket_info({send, Msg}, State=#state{frame_type=FrameType}) ->
     case reply_before_login(State) of
-        {ok, State1} -> {reply, {FrameType, Msg}, State1};
+        {ok, State1} -> {reply, outgoing_frame(FrameType, Msg), State1};
         Stop -> Stop
     end;
 
@@ -425,6 +425,15 @@ filter_stomp_protocols(Protocols) ->
         Protocols))).
 
 %%----------------------------------------------------------------------------
+
+outgoing_frame(text, Msg) ->
+    Bin = iolist_to_binary(Msg),
+    case rabbit_binary_parser:validate_utf8(Bin) of
+        ok    -> {text, Bin};
+        error -> {binary, Bin}
+    end;
+outgoing_frame(FrameType, Msg) ->
+    {FrameType, Msg}.
 
 handle_data(Data, State0) ->
     case handle_data1(Data, State0) of
