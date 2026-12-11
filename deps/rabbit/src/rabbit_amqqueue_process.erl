@@ -1441,11 +1441,9 @@ txn_prepare(TxnId, State0 = #q{txns = Txns,
                     State3 = backing_queue_timeout(State2),
                     {ok, txn_subtract_acks(Owner, Retired, State3)};
                 {error, _} = Err ->
-                    %% The session rolls the branch back, see
-                    %% rabbit_amqp_session:txn_prepare_failed/4.
-                    Held = Txn#txn{prepared = true,
-                                   retired = [R#retired{orphan = true} || R <- Retired]},
-                    {Err, State1#q{txns = Txns#{TxnId := Held}}}
+                    %% The session rolls the branch back and returns the
+                    %% retired deliveries, see `rabbit_amqp_session:txn_prepare_failed/4'.
+                    {Err, State1#q{txns = Txns}}
             end;
         _ ->
             {ok, State0}
