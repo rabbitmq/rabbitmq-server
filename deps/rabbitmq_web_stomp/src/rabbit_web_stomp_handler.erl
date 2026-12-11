@@ -239,14 +239,7 @@ websocket_handle(_Frame, State) ->
     {ok, State}.
 
 websocket_info({send, Msg}, State=#state{frame_type=FrameType}) ->
-<<<<<<< HEAD
-    {reply, {FrameType, Msg}, State};
-=======
-    case reply_before_login(State) of
-        {ok, State1} -> {reply, outgoing_frame(FrameType, Msg), State1};
-        Stop -> Stop
-    end;
->>>>>>> 1c224c5 (STOMP, Web STOMP: handle certain edge cases)
+    {reply, outgoing_frame(FrameType, Msg), State};
 
 websocket_info({conserve_resources, Source, Conserve},
                State = #state{blocked_by = BlockedBy0}) ->
