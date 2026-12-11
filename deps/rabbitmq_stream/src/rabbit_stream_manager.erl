@@ -349,7 +349,7 @@ route(RoutingKey, VirtualHost, SuperStream) ->
     ExchangeName = rabbit_misc:r(VirtualHost, exchange, SuperStream),
     try
         Exchange = rabbit_exchange:lookup_or_die(ExchangeName),
-        Content = #content{properties = #'P_basic'{}},
+        Content = rabbit_basic:build_content(#'P_basic'{}, <<>>),
         {ok, DummyMsg} = mc_amqpl:message(ExchangeName,
                                           RoutingKey,
                                           Content),
