@@ -404,10 +404,12 @@ that only a subset of deployments are affected.
 
 ## After Completing a Task
 
-### Iterative Reviews
+### Post-Completion Reviews
 
-After completing a task, perform up to twenty iterative reviews of your changes.
-In every iteration, look for meaningful improvements that were missed, for gaps in test coverage, and for deviations from the instructions in this file,
+After completing a task, perform one thorough critical review of the changes.
+Look for meaningful improvements that were missed, simplification opportunities,
+for gaps in test coverage that are worth addressing,
+and for violations of the instructions in this file,
 including new comments that can be shortened or dropped.
 
 If no meaningful improvements are found for three iterations in a row, report it and stop iterating.
