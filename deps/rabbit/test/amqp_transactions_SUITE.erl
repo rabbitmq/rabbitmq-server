@@ -76,6 +76,7 @@ groups() ->
        xa_commit_classic_queue_after_unreadable_txn_file,
        xa_commit_rejected_and_released_classic_queue,
        xa_prepare_fails_when_classic_queue_cannot_write,
+       xa_prepare_retirement_fails_when_classic_queue_cannot_write,
        xa_prepare_fails_when_classic_queue_goes_down,
        xa_prepare_record_not_written,
        xa_prepare_record_unavailable,
@@ -2019,6 +2020,38 @@ xa_prepare_fails_when_classic_queue_cannot_write(Config) ->
                      amqp10_client:xa_prepare(Coordinator, TxnId)),
         xa_assert_rolled_back(Config, LinkPair, CQ, QQ, TxnId),
         ok = cleanup(Connection, LinkPair, [CQ, QQ])
+    after
+        ok = rpc(Config, file, delete, [TxnsDir])
+    end.
+
+%% The session returns the retired delivery, so the queue does not return it
+%% as well.
+xa_prepare_retirement_fails_when_classic_queue_cannot_write(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    TxnsDir = rpc(Config, ?MODULE, block_txns_dir, []),
+    try
+        {Connection, Session, Coordinator, LinkPair} = init_xa_with_link_pair(Config),
+        {ok, _} = rabbitmq_amqp_client:declare_queue(
+                    LinkPair, QName,
+                    #{auto_delete => true,
+                      arguments => #{<<"x-queue-type">> => {utf8, <<"classic">>}}}),
+        ok = publish(Session, QName, [<<"m0">>]),
+        {Receiver, [D0]} = receive_deliveries(Session, QName, 1),
+        {ok, TxnId} = amqp10_client:xa_declare_txn(Coordinator, {1, <<"gtrid">>, QName}),
+        ok = amqp10_client_session:disposition(
+               Receiver, D0, D0, false, {transactional_state, TxnId, accepted}),
+        eventually(?_assertMatch({ok, #{settlements := 1}}, queue_txn_info(Config, QName, TxnId))),
+        ok = amqp10_client:flow_link_credit(Receiver, 2, never),
+        ?assertMatch({error, {rejected, #'v1_0.error'{
+                                           condition = ?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK}}},
+                     amqp10_client:xa_prepare(Coordinator, TxnId)),
+        [Msg] = amqp_utils:receive_messages(Receiver, 1),
+        ?assertEqual(<<"m0">>, amqp10_msg:body_bin(Msg)),
+        receive {amqp10_msg, Receiver, _} -> ct:fail(delivered_twice)
+        after 500 -> ok
+        end,
+        ok = amqp_utils:detach_link_sync(Receiver),
+        ok = cleanup(Connection, LinkPair, [QName])
     after
         ok = rpc(Config, file, delete, [TxnsDir])
     end.
