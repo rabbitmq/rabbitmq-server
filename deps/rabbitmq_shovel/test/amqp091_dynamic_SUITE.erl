@@ -41,6 +41,8 @@ groups() ->
           restart,
           validation,
           runtime_parse_failure,
+          connect_with_empty_cacertfile,
+          connect_with_unparsable_uri,
           security_validation,
           get_connection_name,
           credit_flow,
@@ -388,6 +390,62 @@ runtime_parse_failure1() ->
     Expected = {terminated, "failed to parse configuration"},
     ok = await_status(Name, Expected, 50),
     ok = rabbit_shovel_status:remove(Name).
+
+connect_with_empty_cacertfile(Config) ->
+    CACertFile = filename:join(rabbit_ct_helpers:get_config(Config, priv_dir),
+                               "empty.pem"),
+    ok = file:write_file(CACertFile, <<>>),
+    ok = rabbit_ct_broker_helpers:rpc(
+           Config, 0, ?MODULE, connect_with_empty_cacertfile1, [CACertFile]).
+
+connect_with_empty_cacertfile1(CACertFile) ->
+    Uri = "amqps://user:user-pass@localhost?password=key-pass&cacertfile=" ++ CACertFile,
+    Conf = #{name   => {<<"/">>, <<"empty-cacertfile">>},
+             source => #{uris => rabbit_shovel_util:obfuscate_uris([Uri])}},
+    ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{pid => self()}}),
+    try
+        ?assertError(failed_to_connect_using_provided_uris,
+                     rabbit_amqp091_shovel:connect_source(Conf))
+    after
+        logger:remove_handler(?MODULE)
+    end,
+    receive
+        {connection_failure_warning, Msg} ->
+            ?assertNotEqual(nomatch, string:find(Msg, "cacertfile")),
+            ?assertEqual(nomatch, string:find(Msg, "user-pass")),
+            ?assertEqual(nomatch, string:find(Msg, "key-pass")),
+            ok
+    after 5000 ->
+            exit(no_connection_failure_warning)
+    end.
+
+log(#{level := warning, msg := {Format, Args}}, #{config := #{pid := Pid}}) ->
+    Msg = lists:flatten(io_lib:format(Format, Args)),
+    case lists:prefix("Shovel 'empty-cacertfile' in vhost '/' failed to connect", Msg) of
+        true  -> Pid ! {connection_failure_warning, Msg};
+        false -> ok
+    end;
+log(_, _) ->
+    ok.
+
+connect_with_unparsable_uri(Config) ->
+    ok = rabbit_ct_broker_helpers:rpc(
+           Config, 0, ?MODULE, connect_with_unparsable_uri1, []).
+
+connect_with_unparsable_uri1() ->
+    Uri = "http://localhost",
+    ?assertMatch({error, {unexpected_uri_scheme, _}}, amqp_uri:parse(Uri)),
+    Uris = rabbit_shovel_util:obfuscate_uris([Uri]),
+    Name = {<<"/">>, <<"unparsable-uri">>},
+    AMQP091Conf = #{name => Name, source => #{uris => Uris}},
+    ?assertError(failed_to_connect_using_provided_uris,
+                 rabbit_amqp091_shovel:connect_source(AMQP091Conf)),
+    LocalConf = #{name => Name,
+                  source => #{uris => Uris,
+                              queue => <<"q">>,
+                              resource_decl => {erlang, is_list, []}}},
+    ?assertExit({shutdown, {invalid_uri, unexpected_uri_scheme}},
+                rabbit_local_shovel:connect_source(LocalConf)).
 
 await_status(Name, _Expected, 0) ->
     exit({shovel_status_not_reported, Name, rabbit_shovel_status:status()});
