@@ -48,6 +48,7 @@ groups() ->
        xa_unknown_xid,
        xa_commit_on_another_session,
        xa_commit_keeps_record_of_participant_not_found,
+       xa_commit_participant_declared_again_as_stream,
        xa_recover_pages,
        xa_retirement_commit,
        xa_retirement_rollback_after_prepare,
@@ -3133,6 +3134,24 @@ xa_commit_keeps_record_of_participant_not_found(Config) ->
     ?assertMatch(#{TxnId := #{status := committed}}, txn_log_records(Config)),
     ok = rpc(Config, rabbit_txn_log_mem, forget, [TxnId]),
     ok = close_connection_sync(Connection2).
+
+xa_commit_participant_declared_again_as_stream(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    {Connection, Session, Coordinator, LinkPair} = init_xa_with_link_pair(Config),
+    ok = declare_qq(LinkPair, QName),
+    Sender = attach_sender(Session, rabbitmq_amqp_address:queue(QName)),
+    Xid = {1, <<"gtrid">>, <<"bqual">>},
+    {ok, TxnId} = amqp10_client:xa_declare_txn(Coordinator, Xid),
+    ok = send_txn(Sender, TxnId, <<"m1">>, false),
+    ?assertEqual({transactional_state, TxnId, accepted}, receive_disposition(<<"m1">>)),
+    ok = amqp10_client:xa_prepare(Coordinator, TxnId),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
+    ok = declare_stream(LinkPair, QName),
+    {Connection2, _Session2, Coordinator2} = init_xa(Config),
+    ok = amqp10_client:xa_commit(Coordinator2, Xid),
+    eventually(?_assertEqual(#{}, txn_log_records(Config))),
+    ok = close_connection_sync(Connection2),
+    ok = cleanup(Connection, LinkPair, [QName]).
 
 xa_recover_pages(Config) ->
     {Connection, Session, Coordinator} = init_xa(Config),

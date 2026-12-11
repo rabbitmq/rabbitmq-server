@@ -924,8 +924,14 @@ assign_deferred(QName, CTag, Tokens, Ctxs) ->
 discharge_txn(QName, TxnId, Outcome, Ctxs) ->
     case get_ctx(QName, Ctxs, undefined) of
         #ctx{state = State0, module = Mod} = Ctx ->
-            {State, Actions} = Mod:discharge_txn(QName, TxnId, Outcome, State0),
-            {ok, set_ctx(QName, Ctx#ctx{state = State}, Ctxs), Actions};
+            case supports_transactions(Mod) of
+                true ->
+                    {State, Actions} = Mod:discharge_txn(QName, TxnId, Outcome, State0),
+                    {ok, set_ctx(QName, Ctx#ctx{state = State}, Ctxs), Actions};
+                false ->
+                    %% The queue was deleted and declared again with another type.
+                    {ok, Ctxs, [{txn_discharged, QName, TxnId}]}
+            end;
         undefined ->
             %% The queue was deleted, so there is nothing left to discharge.
             {ok, Ctxs, [{txn_discharged, QName, TxnId}]}
@@ -936,8 +942,13 @@ discharge_txn(QName, TxnId, Outcome, Ctxs) ->
 prepare_txn(QName, TxnId, Ctxs) ->
     case get_ctx(QName, Ctxs, undefined) of
         #ctx{state = State0, module = Mod} = Ctx ->
-            {State, Actions} = Mod:prepare_txn(QName, TxnId, State0),
-            {ok, set_ctx(QName, Ctx#ctx{state = State}, Ctxs), Actions};
+            case supports_transactions(Mod) of
+                true ->
+                    {State, Actions} = Mod:prepare_txn(QName, TxnId, State0),
+                    {ok, set_ctx(QName, Ctx#ctx{state = State}, Ctxs), Actions};
+                false ->
+                    {ok, Ctxs, [{txn_prepared, QName, TxnId}]}
+            end;
         undefined ->
             {ok, Ctxs, [{txn_prepared, QName, TxnId}]}
     end.
