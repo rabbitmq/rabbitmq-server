@@ -294,6 +294,7 @@ write_messages_uncompressed_sub_batch_invalid_rejected(_Config) ->
          ?assertEqual(no_message, flush_one())
      end || {MessageCount, UncompressedSize, Batch} <-
                 [{1, 40, OneRecord},
+                 {1, 5, <<0:1, Max:31, 0:Max/unit:8>>},
                  {1, byte_size(TwoRecords), TwoRecords},
                  {3, byte_size(TwoRecords), TwoRecords},
                  {1, 7, <<0:1, 10:31, "abc">>},
