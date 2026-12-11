@@ -13,7 +13,8 @@
 -compile([export_all, nowarn_export_all]).
 
 all() ->
-    [mqtt_retained_store_files_are_ignored].
+    [mqtt_retained_store_files_are_ignored,
+     patch_dir_is_ignored].
 
 init_per_testcase(Testcase, Config) ->
     DataDir = filename:join(?config(priv_dir, Config), Testcase),
@@ -35,6 +36,16 @@ mqtt_retained_store_files_are_ignored(Config) ->
     DataDir = ?config(data_dir, Config),
     Dets = filename:join(DataDir, "mqtt_retained_1a2b3c.dets"),
     ok = file:write_file(Dets, <<>>),
+    ?assertEqual([], rabbit_mnesia:mnesia_and_msg_store_files()),
+    ?assert(rabbit_mnesia:is_virgin_node()),
+
+    ok = file:write_file(filename:join(DataDir, "schema.DAT"), <<>>),
+    ?assertEqual(["schema.DAT"], rabbit_mnesia:mnesia_and_msg_store_files()),
+    ?assertNot(rabbit_mnesia:is_virgin_node()).
+
+patch_dir_is_ignored(Config) ->
+    DataDir = ?config(data_dir, Config),
+    ok = filelib:ensure_path(filename:join([DataDir, "patches", "app-1"])),
     ?assertEqual([], rabbit_mnesia:mnesia_and_msg_store_files()),
     ?assert(rabbit_mnesia:is_virgin_node()),
 

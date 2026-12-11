@@ -2041,6 +2041,22 @@ to the connected client:
 .Pp
 Evaluates an Erlang expression on the target node
 .\" ------------------------------------------------------------------
+.It Cm apply_patch Ar archive
+.Pp
+Unpacks a patch archive on the target node and hot-patches the
+application in that archive.
+.Ar archive
+is an absolute path on the target node.
+.Pp
+On success the result is a list of modules that could not be
+soft-purged.
+Each element is {Module, soft_purge} or {Module, brutal_purge}.
+.Pp
+.Cm restart_emulator
+is also a successful result.
+The upgrade instructions asked for an emulator restart.
+The directory is already recorded, and the next boot uses it.
+.\" ------------------------------------------------------------------
 .\" ## Queue Operations
 .\" ------------------------------------------------------------------
 .Ss Queue Operations
