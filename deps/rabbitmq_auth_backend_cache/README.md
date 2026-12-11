@@ -15,9 +15,11 @@ It's not an independent auth backend but a caching layer for existing backends
 such as the built-in, [LDAP](https://github.com/rabbitmq/rabbitmq-auth-backend-ldap), or [HTTP](https://github.com/rabbitmq/rabbitmq-auth-backend-http)
 ones.
 
-Cache expiration is currently time-based. It is not very useful with the built-in
+Cache expiration is time-based. It is not very useful with the built-in
 (internal) [authn/authz backends](https://rabbitmq.com/access-control.html) but can be very useful for LDAP, HTTP or other backends that
 use network requests.
+
+The cache is also cleared on all nodes when a user is deleted or its permissions change.
 
 ## RabbitMQ Version Requirements
 
