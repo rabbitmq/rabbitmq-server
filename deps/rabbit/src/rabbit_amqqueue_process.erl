@@ -1360,7 +1360,8 @@ txn_discharge(TxnId, Outcome, State0 = #q{txns = Txns0}) ->
                                 end, State1, lists:reverse(Retired))
             end,
             case Prepared of
-                true -> txn_store(State);
+                %% The outcome must be on disk before the file drops the branch.
+                true -> txn_store(backing_queue_timeout(State));
                 false -> State
             end
     end.

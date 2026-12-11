@@ -74,6 +74,7 @@ groups() ->
        xa_commit_classic_queue_after_queue_crash,
        xa_commit_classic_queue_after_purge_and_queue_crash,
        xa_rollback_classic_queue_after_queue_crash,
+       xa_rollback_classic_queue_then_queue_crash,
        xa_commit_classic_queue_after_unreadable_txn_file,
        xa_commit_rejected_and_released_classic_queue,
        xa_prepare_fails_when_classic_queue_cannot_write,
@@ -1951,6 +1952,21 @@ xa_rollback_classic_queue_after_queue_crash(Config) ->
     ?assertEqual(<<"m0">>, amqp10_msg:body_bin(Msg)),
     ?assertMatch(#{delivery_count := 1}, amqp10_msg:headers(Msg)),
     ok = amqp_utils:detach_link_sync(Receiver),
+    ok = cleanup(Connection, LinkPair, [QName]).
+
+%% The messages that a rollback returns to the queue survive a crash right
+%% after it.
+xa_rollback_classic_queue_then_queue_crash(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    {Connection, Session, Coordinator, LinkPair, Xid, TxnId} =
+        prepare_classic_queue_branch(Config, QName),
+    ok = amqp10_client:xa_rollback(Coordinator, Xid),
+    ?assertEqual({ok, #{held => false}}, queue_txn_info(Config, QName, TxnId)),
+    Pid = classic_queue_pid(Config, QName),
+    true = rpc(Config, erlang, exit, [Pid, kill]),
+    eventually(?_assertNotEqual(Pid, classic_queue_pid(Config, QName))),
+    ?assertEqual(1, message_count(LinkPair, QName)),
+    ?assertEqual([<<"m0">>], consume(Session, QName, 1)),
     ok = cleanup(Connection, LinkPair, [QName]).
 
 xa_commit_classic_queue_after_unreadable_txn_file(Config) ->
