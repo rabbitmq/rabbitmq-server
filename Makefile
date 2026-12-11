@@ -87,6 +87,8 @@ export RABBITMQ_ENABLED_PLUGINS
 include erlang.mk
 include mk/github-actions.mk
 
+install-cli-escripts: | deps
+
 # --------------------------------------------------------------------
 # Distribution - common variables and generic functions.
 # --------------------------------------------------------------------
