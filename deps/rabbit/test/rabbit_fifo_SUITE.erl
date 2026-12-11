@@ -2859,15 +2859,15 @@ service_queue_requeue_after_delivery_test(Config) ->
     [
      {CK1, make_checkout(C1, {auto, {simple_prefetch, 2}}, #{})},
      {CK2, make_checkout(C2, {auto, {simple_prefetch, 1}}, #{})},
-     ?ASSERT(_, fun(S) -> ?assertEqual([CK1, CK2], SQKeys(S)) end),
+     ?ASSERT(#rabbit_fifo{}, fun(St) -> ?assertEqual([CK1, CK2], SQKeys(St)) end),
      {?LINE, rabbit_fifo:make_enqueue(Pid1, 1, msg1)},
-     ?ASSERT(_, fun(S) -> ?assertEqual([CK2, CK1], SQKeys(S)) end),
+     ?ASSERT(#rabbit_fifo{}, fun(St) -> ?assertEqual([CK2, CK1], SQKeys(St)) end),
      {?LINE, rabbit_fifo:make_enqueue(Pid1, 2, msg2)},
-     ?ASSERT(_, fun(S) -> ?assertEqual([CK1], SQKeys(S)) end),
+     ?ASSERT(#rabbit_fifo{}, fun(St) -> ?assertEqual([CK1], SQKeys(St)) end),
      {?LINE, rabbit_fifo:make_enqueue(Pid1, 3, msg3)},
      ?ASSERT(#rabbit_fifo{consumers = #{CK1 := #consumer{credit = 0},
                                         CK2 := #consumer{credit = 0}}},
-             fun(S) -> ?assertEqual([], SQKeys(S)) end)
+             fun(St) -> ?assertEqual([], SQKeys(St)) end)
     ],
     {_, _} = run_log(Config, S0, Entries),
     ok.
