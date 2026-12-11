@@ -270,13 +270,28 @@ discharge_txn(QName, TxnId, Outcome, State) ->
     Cmd = rabbit_fifo:make_tx_discharge(TxnId, Outcome),
     {schedule_txn_retry(QName, txn_send(TxnId, undefined, Cmd, State)), []}.
 
-schedule_txn_retry(QName, #state{txn_retry = undefined} = State) ->
+schedule_txn_retry(QName, State) ->
+    schedule_txn_retry(QName, pick_server(State), State).
+
+schedule_txn_retry(QName, Server, #state{txn_retry = undefined} = State) ->
     Ref = make_ref(),
     erlang:send_after(?COMMAND_RETRY_INTERVAL, self(),
-                      {'$gen_cast', {queue_event, QName, {pick_server(State), {retry_txn, Ref}}}}),
+                      {'$gen_cast', {queue_event, QName, {Server, {retry_txn, Ref}}}}),
     State#state{txn_retry = Ref};
-schedule_txn_retry(_QName, State) ->
+schedule_txn_retry(_QName, _Server, State) ->
     State.
+
+%% Sends the pending discharges to another member with the same sequence
+%% numbers, so that the `applied' of an earlier send still matches.
+probe_discharges(Server, #state{pending = Pending}) ->
+    maps:foreach(fun(Seq, {_Corr, Cmd}) ->
+                         case rabbit_fifo:txn_command(Cmd) of
+                             {discharge, _} ->
+                                 ok = ra:pipeline_command(Server, Cmd, Seq, normal);
+                             _ ->
+                                 ok
+                         end
+                 end, Pending).
 
 has_pending_discharge(#state{pending = Pending, txn = Txn}) ->
     Held = case Txn of
@@ -1008,8 +1023,8 @@ handle_ra_event(QName, From, {retry_txn, Ref}, #state{txn_retry = Ref} = State0)
     case has_pending_discharge(State) of
         true ->
             Server = next_server(From, State),
-            Retried = resend_all_pending(State#state{leader = Server}),
-            {ok, schedule_txn_retry(QName, Retried), []};
+            ok = probe_discharges(Server, State),
+            {ok, schedule_txn_retry(QName, Server, State), []};
         false ->
             {ok, State, []}
     end;

@@ -20,7 +20,8 @@ all() ->
      credit_rejects_non_boolean_drain,
      discharge_retries_without_leader,
      discharge_retries_without_reply,
-     discharge_retries_another_member
+     discharge_retries_another_member,
+     discharge_retry_to_follower_keeps_sequence
     ].
 
 %% While a consumer is over the soft limit, return/3 and discard/3 stash
@@ -137,13 +138,12 @@ discharge_retries(Rejected) ->
                  false -> State1
              end,
     State3 = receive_retry(QName, Server, State2),
-    {Seq1, Cmd} = receive_correlated_command(),
-    ?assertNotEqual(Seq0, Seq1),
+    {Seq0, Cmd} = receive_correlated_command(),
     ?assertEqual(1, rabbit_fifo_client:pending_size(State3)),
     {ok, State4, []} = rabbit_fifo_client:handle_ra_event(
-                        QName, Server, {rejected, {not_leader, undefined, Seq1}}, State3),
+                        QName, Server, {rejected, {not_leader, undefined, Seq0}}, State3),
     {ok, State5, [{txn_discharged, QName, TxnId}]} =
-        rabbit_fifo_client:handle_ra_event(QName, Server, {applied, [{Seq1, ok}]}, State4),
+        rabbit_fifo_client:handle_ra_event(QName, Server, {applied, [{Seq0, ok}]}, State4),
     State6 = receive_retry(QName, Server, State5),
     ?assertEqual(0, rabbit_fifo_client:pending_size(State6)),
     receive
@@ -169,6 +169,48 @@ discharge_retries_another_member(_Config) ->
     State4 = receive_retry(QName, Server, State3),
     ?assertEqual(0, rabbit_fifo_client:pending_size(State4)),
     true = unregister(?MODULE).
+
+%% A leader that applies the discharge after the retry is still heard.
+discharge_retry_to_follower_keeps_sequence(_Config) ->
+    true = register(?MODULE, self()),
+    Self = self(),
+    Forwarder = spawn_link(fun() -> forward(Self) end),
+    true = register(follower_txn_server, Forwarder),
+    Leader = {?MODULE, node()},
+    Follower = {follower_txn_server, node()},
+    QName = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    TxnId = <<"txn">>,
+    State0 = rabbit_fifo_client:init([Leader, Follower]),
+    {State1, []} = rabbit_fifo_client:discharge_txn(QName, TxnId, commit, State0),
+    {Seq0, Cmd} = receive_correlated_command(),
+    {ok, State2, []} = rabbit_fifo_client:handle_ra_event(
+                         QName, Follower, {rejected, {not_leader, Leader, Seq0}}, State1),
+    {Seq, Cmd} = receive_correlated_command(),
+    State3 = receive_retry(QName, Leader, State2),
+    receive
+        {follower, {'$gen_cast', {command, normal, {'$usr', Cmd, {notify, Seq, _}}}}} -> ok
+    after 1000 ->
+              ct:fail(command_not_retried)
+    end,
+    {ok, State4, []} = rabbit_fifo_client:handle_ra_event(
+                         QName, Follower, {rejected, {not_leader, Leader, Seq}}, State3),
+    receive
+        {'$gen_cast', {command, _, _}} -> ct:fail(command_resent)
+    after 0 ->
+              ok
+    end,
+    {ok, State5, [{txn_discharged, QName, TxnId}]} =
+        rabbit_fifo_client:handle_ra_event(QName, Leader, {applied, [{Seq, ok}]}, State4),
+    ?assertEqual(0, rabbit_fifo_client:pending_size(State5)),
+    unlink(Forwarder),
+    exit(Forwarder, kill),
+    true = unregister(?MODULE).
+
+forward(Pid) ->
+    receive
+        Msg -> Pid ! {follower, Msg},
+               forward(Pid)
+    end.
 
 receive_correlated_command() ->
     receive
