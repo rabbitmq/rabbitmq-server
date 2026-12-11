@@ -127,9 +127,9 @@ clear_cache_cluster_wide() ->
     rabbit_misc:append_rpc_all_nodes(Nodes, ?MODULE, clear_cache, []).
 
 clear_cache() ->
-    clear_cache(requested).
+    clear_cache("manual request").
 
--spec clear_cache(atom()) -> ok.
+-spec clear_cache(string()) -> ok.
 clear_cache(Reason) ->
     {ok, AuthCache} = application:get_env(rabbitmq_auth_backend_cache,
                                           cache_module),

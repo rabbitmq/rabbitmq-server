@@ -27,15 +27,15 @@
 init([]) ->
     {ok, []}.
 
+handle_event(#event{type = user_deleted}, State) ->
+    clear_cache("user deletion"),
+    {ok, State};
 handle_event(#event{type = Type}, State)
-  when Type =:= user_deleted;
-       Type =:= permission_created;
+  when Type =:= permission_created;
        Type =:= permission_deleted;
        Type =:= topic_permission_created;
        Type =:= topic_permission_deleted ->
-    _ = rabbit_misc:append_rpc_all_nodes(
-          rabbit_nodes:list_running(), rabbit_auth_backend_cache,
-          clear_cache, [Type], ?CLEAR_TIMEOUT),
+    clear_cache("permission change"),
     {ok, State};
 handle_event(_Event, State) ->
     {ok, State}.
@@ -51,3 +51,10 @@ terminate(_Arg, _State) ->
 
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
+
+-spec clear_cache(string()) -> ok.
+clear_cache(Reason) ->
+    _ = rabbit_misc:append_rpc_all_nodes(
+          rabbit_nodes:list_running(), rabbit_auth_backend_cache,
+          clear_cache, [Reason], ?CLEAR_TIMEOUT),
+    ok.
