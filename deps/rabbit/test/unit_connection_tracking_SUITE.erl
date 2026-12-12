@@ -33,6 +33,10 @@ groups() ->
           connection_tracking_event_churn,
           registration_with_delayed_events,
           registration_failure,
+          direct_connection_registration,
+          amqpl_connection_registration,
+          amqp_connection_registration,
+          killed_connection_is_untracked,
           channel_tracking_event_churn,
           tracking_handlers_survive_errors,
           channels_shut_down_only_for_amqpl_connections,
@@ -94,34 +98,17 @@ queue_count(Config) ->
     rabbit_ct_client_helpers:close_connection(Conn),
     ok.
 
-%% connection_count/1 has been failing on Travis. This seems a legit failure, as the registering
-%% of connections in the tracker is async. `rabbit_connection_tracking_handler` receives a rabbit
-%% event with `connection_created`, which then forwards as a cast to `rabbit_connection_tracker`
-%% for register. We should wait a reasonable amount of time for the counter to increase before
-%% failing.
 connection_count(Config) ->
+    ?awaitMatch(0, rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking, count, []),
+                ?TIMEOUT),
     Conn = rabbit_ct_client_helpers:open_connection(Config, 0),
-
-    rabbit_ct_helpers:await_condition(
-      fun() ->
-              rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking, count, []) == 1
-      end, 30000),
-
+    ?assertEqual(1, rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking, count, [])),
     rabbit_ct_client_helpers:close_connection(Conn),
     ok.
 
 connection_lookup(Config) ->
     ConnsBefore = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking, list, []),
     Conn = rabbit_ct_client_helpers:open_connection(Config, 0),
-
-    %% Let's wait until the connection is registered, otherwise this test could fail in a slow
-    %% machine as connection tracking is asynchronous
-    rabbit_ct_helpers:await_condition(
-      fun() ->
-              length(rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking, list, [])
-                     -- ConnsBefore) == 1
-      end, 30000),
-
     [Connection] = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking, list, []) -- ConnsBefore,
     ?assertMatch(Connection, rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking,
                                                           lookup,
@@ -207,6 +194,75 @@ fail_registration() ->
         ets:delete(tracked_connection_per_user, Name)
     end,
     ok.
+
+direct_connection_registration(Config) ->
+    connection_registration(
+      Config,
+      fun() -> rabbit_ct_client_helpers:open_unmanaged_connection_direct(Config) end,
+      fun rabbit_ct_client_helpers:close_connection/1).
+
+amqpl_connection_registration(Config) ->
+    connection_registration(
+      Config,
+      fun() -> rabbit_ct_client_helpers:open_unmanaged_connection(Config) end,
+      fun rabbit_ct_client_helpers:close_connection/1).
+
+amqp_connection_registration(Config) ->
+    OpnConf = #{address => ?config(rmq_hostname, Config),
+                port => rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_amqp),
+                container_id => atom_to_binary(?FUNCTION_NAME),
+                sasl => {plain, <<"guest">>, <<"guest">>}},
+    Open = fun() ->
+                   {ok, C} = amqp10_client:open_connection(OpnConf),
+                   receive {amqp10_event, {connection, C, opened}} -> C;
+                           {amqp10_event, {connection, C, {closed, Reason}}} -> {error, Reason}
+                   after ?TIMEOUT -> ct:fail(opened_timeout)
+                   end
+           end,
+    Close = fun(C) ->
+                    ok = amqp10_client:close_connection(C),
+                    receive {amqp10_event, {connection, C, {closed, normal}}} -> ok
+                    after ?TIMEOUT -> ct:fail(closed_timeout)
+                    end
+            end,
+    connection_registration(Config, Open, Close).
+
+%% With `rabbit_event` suspended, only a synchronous registration tracks the connection.
+connection_registration(Config, Open, Close) ->
+    ?awaitMatch({0, 0, []}, tracked_connections(Config, <<"/">>, <<"guest">>), ?TIMEOUT),
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, sys, suspend, [rabbit_event]),
+    try
+        Conn = Open(),
+        {1, 1, [#tracked_connection{pid = Pid}]} = tracked_connections(Config, <<"/">>, <<"guest">>),
+        ?assertMatch([_], rabbit_ct_broker_helpers:rpc(Config, 0, ets, lookup, [connection_created, Pid])),
+        Close(Conn)
+    after
+        ok = rabbit_ct_broker_helpers:rpc(Config, 0, sys, resume, [rabbit_event])
+    end,
+    ?awaitMatch({0, 0, []}, tracked_connections(Config, <<"/">>, <<"guest">>), ?TIMEOUT),
+
+    rabbit_ct_broker_helpers:setup_meck(Config),
+    Mod = rabbit_connection_tracking,
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, meck, new, [Mod, [passthrough, no_link]]),
+    try
+        ok = rabbit_ct_broker_helpers:rpc(Config, 0, meck, expect,
+                                          [Mod, connection_created, 1, {error, test}]),
+        ?assertMatch({error, _}, Open()),
+        ?assertEqual({0, 0, []}, tracked_connections(Config, <<"/">>, <<"guest">>))
+    after
+        ok = rabbit_ct_broker_helpers:rpc(Config, 0, meck, unload, [Mod])
+    end.
+
+killed_connection_is_untracked(Config) ->
+    ?awaitMatch({0, 0, []}, tracked_connections(Config, <<"/">>, <<"guest">>), ?TIMEOUT),
+    _Conn = rabbit_ct_client_helpers:open_unmanaged_connection(Config),
+    {1, 1, [#tracked_connection{pid = Pid}]} = tracked_connections(Config, <<"/">>, <<"guest">>),
+    true = rabbit_ct_broker_helpers:rpc(Config, 0, erlang, exit, [Pid, kill]),
+    ?awaitMatch({0, 0, []},
+                begin
+                    ok = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking, gc, []),
+                    tracked_connections(Config, <<"/">>, <<"guest">>)
+                end, ?TIMEOUT).
 
 channel_tracking_event_churn(Config) ->
     User = atom_to_binary(?FUNCTION_NAME),
