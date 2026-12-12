@@ -14,6 +14,10 @@
 
 -compile([export_all, nowarn_export_all]).
 
+-define(FORWARDING_QUEUE, <<"orders-dead-letters">>).
+-define(FORWARDING_EXCHANGE, <<"orders-forwarding">>).
+-define(FORWARDING_SOURCE, <<"orders-relay">>).
+
 all() ->
     [
      {group, sequential_tests}
@@ -31,6 +35,19 @@ groups() ->
        dead_letter_routing_key_missing_exchange,
        dead_letter_routing_key_direct_exchange,
        dead_letter_routing_key_no_topic_permissions,
+       forward_dead_letter_refused,
+       forward_dead_letter_permitted,
+       forward_dead_letter_no_topic_permissions,
+       forward_alternate_exchange_refused,
+       forward_alternate_exchange_permitted,
+       forward_alternate_exchange_no_topic_permissions,
+       forward_exchange_binding_refused,
+       forward_exchange_binding_permitted,
+       forward_exchange_binding_no_topic_permissions,
+       forward_single_word_pattern_refused,
+       forward_multi_word_pattern_refused,
+       forward_redeclare_not_rechecked,
+       forward_exchange_binding_new_key_refused,
        topic_permission_database_access,
        topic_permission_checks,
        topic_permission_projection,
@@ -66,6 +83,15 @@ init_per_testcase(Testcase, Config) ->
     rabbit_ct_helpers:testcase_started(Config, Testcase).
 
 end_per_testcase(Testcase, Config) ->
+    case atom_to_list(Testcase) of
+        "forward_" ++ _ ->
+            ok = clear_topic_permissions(Config),
+            Ch = rabbit_ct_client_helpers:open_channel(Config),
+            delete_forwarding(Ch),
+            ok = rabbit_ct_client_helpers:close_channel(Ch);
+        _ ->
+            ok
+    end,
     rabbit_ct_helpers:testcase_finished(Config, Testcase).
 
 amqp_x_cc_annotation(Config) ->
@@ -297,6 +323,122 @@ dead_letter_routing_key_no_topic_permissions(Config) ->
                                                                  <<"admin.secret">>)}),
     #'queue.delete_ok'{} = amqp_channel:call(Ch, #'queue.delete'{queue = QName}),
     ok = rabbit_ct_client_helpers:close_channel(Ch).
+
+forward_dead_letter_refused(Config) ->
+    forward_refused(Config, dead_letter).
+
+forward_dead_letter_permitted(Config) ->
+    forward_permitted(Config, dead_letter, ".*").
+
+forward_dead_letter_no_topic_permissions(Config) ->
+    forward_permitted(Config, dead_letter, undefined).
+
+forward_alternate_exchange_refused(Config) ->
+    forward_refused(Config, alternate_exchange).
+
+forward_alternate_exchange_permitted(Config) ->
+    forward_permitted(Config, alternate_exchange, ".*").
+
+forward_alternate_exchange_no_topic_permissions(Config) ->
+    forward_permitted(Config, alternate_exchange, undefined).
+
+forward_exchange_binding_refused(Config) ->
+    forward_refused(Config, exchange_binding).
+
+forward_exchange_binding_permitted(Config) ->
+    forward_permitted(Config, exchange_binding, ".*").
+
+forward_exchange_binding_no_topic_permissions(Config) ->
+    forward_permitted(Config, exchange_binding, undefined).
+
+forward_single_word_pattern_refused(Config) ->
+    forward_refused(Config, exchange_binding, "^[^.]+$", <<"#.#">>).
+
+forward_multi_word_pattern_refused(Config) ->
+    forward_refused(Config, exchange_binding, ".*\\..*", <<"#">>).
+
+forward_redeclare_not_rechecked(Config) ->
+    Ch = rabbit_ct_client_helpers:open_channel(Config),
+    Routes = [dead_letter, alternate_exchange, exchange_binding],
+    [declare_forwarding(Ch, Route) || Route <- Routes],
+    ok = set_topic_permissions(Config, "^public\\..*$", ".*"),
+    [declare_forwarding(Ch, Route) || Route <- Routes],
+    ok = rabbit_ct_client_helpers:close_channel(Ch).
+
+forward_exchange_binding_new_key_refused(Config) ->
+    Ch1 = rabbit_ct_client_helpers:open_channel(Config),
+    declare_forwarding(Ch1, exchange_binding),
+    ok = rabbit_ct_client_helpers:close_channel(Ch1),
+    ok = set_topic_permissions(Config, "^public\\..*$", ".*"),
+    Ch2 = rabbit_ct_client_helpers:open_channel(Config),
+    ?assertExit({{shutdown, {server_initiated_close, 403, _}}, _},
+                amqp_channel:call(Ch2, #'exchange.bind'{source = ?FORWARDING_SOURCE,
+                                                        destination = <<"amq.topic">>,
+                                                        routing_key = <<"public.orders">>})).
+
+forward_refused(Config, Route) ->
+    forward_refused(Config, Route, "^public\\..*$", <<"#">>).
+
+forward_refused(Config, Route, WritePat, Topic) ->
+    ok = set_topic_permissions(Config, WritePat, ".*"),
+    Ch = rabbit_ct_client_helpers:open_channel(Config),
+    Reason = <<"ACCESS_REFUSED - write access to topic '", Topic/binary,
+               "' in exchange 'amq.topic' in vhost '/' refused for user 'guest'">>,
+    ?assertExit({{shutdown, {server_initiated_close, 403, Reason}}, _},
+                declare_forwarding(Ch, Route)),
+    assert_not_forwarding(Config, Route).
+
+forward_permitted(Config, Route, undefined) ->
+    Ch = rabbit_ct_client_helpers:open_channel(Config),
+    declare_forwarding(Ch, Route),
+    ok = rabbit_ct_client_helpers:close_channel(Ch);
+forward_permitted(Config, Route, WritePat) ->
+    ok = set_topic_permissions(Config, WritePat, ".*"),
+    forward_permitted(Config, Route, undefined).
+
+assert_not_forwarding(Config, dead_letter) ->
+    assert_not_found(Config, #'queue.declare'{queue = ?FORWARDING_QUEUE,
+                                              passive = true});
+assert_not_forwarding(Config, alternate_exchange) ->
+    assert_not_found(Config, #'exchange.declare'{exchange = ?FORWARDING_EXCHANGE,
+                                                 passive = true});
+assert_not_forwarding(Config, exchange_binding) ->
+    ?assertEqual([], rabbit_ct_broker_helpers:rpc(
+                       Config, 0, rabbit_binding, list_for_source_and_destination,
+                       [rabbit_misc:r(<<"/">>, exchange, ?FORWARDING_SOURCE),
+                        rabbit_misc:r(<<"/">>, exchange, <<"amq.topic">>)])).
+
+assert_not_found(Config, PassiveDeclare) ->
+    Ch = rabbit_ct_client_helpers:open_channel(Config),
+    ?assertExit({{shutdown, {server_initiated_close, 404, _}}, _},
+                amqp_channel:call(Ch, PassiveDeclare)).
+
+declare_forwarding(Ch, dead_letter) ->
+    #'queue.declare_ok'{} = amqp_channel:call(
+                              Ch, #'queue.declare'{queue = ?FORWARDING_QUEUE,
+                                                   durable = true,
+                                                   arguments = [{<<"x-dead-letter-exchange">>,
+                                                                 longstr, <<"amq.topic">>}]});
+declare_forwarding(Ch, alternate_exchange) ->
+    #'exchange.declare_ok'{} = amqp_channel:call(
+                                 Ch, #'exchange.declare'{exchange = ?FORWARDING_EXCHANGE,
+                                                         type = <<"fanout">>,
+                                                         arguments = [{<<"alternate-exchange">>,
+                                                                       longstr, <<"amq.topic">>}]});
+declare_forwarding(Ch, exchange_binding) ->
+    #'exchange.declare_ok'{} = amqp_channel:call(
+                                 Ch, #'exchange.declare'{exchange = ?FORWARDING_SOURCE,
+                                                         type = <<"fanout">>}),
+    #'exchange.bind_ok'{} = amqp_channel:call(
+                              Ch, #'exchange.bind'{source = ?FORWARDING_SOURCE,
+                                                   destination = <<"amq.topic">>,
+                                                   routing_key = <<>>}).
+
+delete_forwarding(Ch) ->
+    #'queue.delete_ok'{} = amqp_channel:call(Ch, #'queue.delete'{queue = ?FORWARDING_QUEUE}),
+    [#'exchange.delete_ok'{} = amqp_channel:call(Ch, #'exchange.delete'{exchange = X})
+     || X <- [?FORWARDING_EXCHANGE, ?FORWARDING_SOURCE]],
+    ok.
 
 dead_letter_args(DLX, RoutingKey) ->
     [{<<"x-dead-letter-exchange">>, longstr, DLX},
