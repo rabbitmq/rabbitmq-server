@@ -278,6 +278,7 @@ all_tests() ->
      dont_leak_file_handles,
      leader_health_check,
      consumer_timeout,
+     nack_multiple_after_consumer_timeout_with_reused_consumer_tag,
      consumer_disconnected_timeout_queue_arg,
      consumer_disconnected_timeout_policy,
      consumer_disconnected_timeout_global,
@@ -7737,6 +7738,59 @@ consumer_timeout(Config) ->
     ?awaitMatch({ok, #{machine := #{num_consumers := 0}}, _},
                 ra:member_overview({RaName, Server}),
                 ?DEFAULT_AWAIT),
+    flush(1),
+    ok.
+
+nack_multiple_after_consumer_timeout_with_reused_consumer_tag(Config) ->
+    check_quorum_queues_v8_compat(Config),
+    Server = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
+    Ch = rabbit_ct_client_helpers:open_channel(Config, Server),
+    qos(Ch, 2, false),
+    QQ = ?config(queue_name, Config),
+    ?assertEqual({'queue.declare_ok', QQ, 0, 0},
+                 declare(Ch, QQ,
+                         [{<<"x-queue-type">>, longstr, <<"quorum">>}])),
+    Tag = <<"ctag1">>,
+    Consume = #'basic.consume'{queue = QQ,
+                               arguments = [{"x-consumer-timeout", long, 500}],
+                               no_ack = false,
+                               consumer_tag = Tag},
+    publish(Ch, QQ),
+
+    amqp_channel:subscribe(Ch, Consume, self()),
+    receive #'basic.consume_ok'{consumer_tag = Tag} -> ok end,
+    DT1 = receive
+              {#'basic.deliver'{delivery_tag = D1, consumer_tag = Tag}, _} -> D1
+          after ?TIMEOUT -> ct:fail("first basic.deliver timeout")
+          end,
+    receive
+        #'basic.cancel'{consumer_tag = Tag} ->
+            amqp_channel:cast(Ch, #'basic.cancel_ok'{consumer_tag = Tag})
+    after ?TIMEOUT -> ct:fail("basic.cancel timeout")
+    end,
+
+    amqp_channel:subscribe(Ch, Consume, self()),
+    receive #'basic.consume_ok'{consumer_tag = Tag} -> ok end,
+    DT2 = receive
+              {#'basic.deliver'{delivery_tag = D2, consumer_tag = Tag}, _} -> D2
+          after ?TIMEOUT -> ct:fail("second basic.deliver timeout")
+          end,
+    ?assertNotEqual(DT1, DT2),
+    ?assertMatch(#'basic.cancel_ok'{},
+                 amqp_channel:call(Ch, #'basic.cancel'{consumer_tag = Tag})),
+
+    amqp_channel:cast(Ch, #'basic.nack'{delivery_tag = max(DT1, DT2),
+                                        multiple = true,
+                                        requeue = true}),
+
+    RaName = ra_name(QQ),
+    ?awaitMatch({ok, #{machine := #{num_consumers := 0,
+                                    num_ready_messages := 1}}, _},
+                ra:member_overview({RaName, Server}),
+                ?DEFAULT_AWAIT),
+    ?assertMatch({#'basic.get_ok'{}, #amqp_msg{}},
+                 amqp_channel:call(Ch, #'basic.get'{queue = QQ,
+                                                    no_ack = true})),
     flush(1),
     ok.
 
