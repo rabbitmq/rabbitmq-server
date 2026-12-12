@@ -212,14 +212,7 @@ groups() ->
        x_cc_annotation_queue,
        x_cc_annotation_null,
        non_utf8_names,
-<<<<<<< HEAD
-=======
        non_utf8_container_id_and_link_name,
-       binding_arguments_size_limit,
-       queue_arguments_size_limit,
-       exchange_arguments_size_limit,
-       consumer_arguments_size_limit,
->>>>>>> f7641c3 (AMQP 1.0: handle non-UTF-8 binding keys, container ids and link names)
        bad_x_cc_annotation_exchange,
        decimal_types,
        consumer_timeout_quorum_queue_policy,
@@ -8395,8 +8388,6 @@ non_utf8_names(Config) ->
 
     ok = close({Connection, Session, LinkPair}).
 
-<<<<<<< HEAD
-=======
 non_utf8_container_id_and_link_name(Config) ->
     OpnConf = maps:put(container_id, <<255>>, connection_config(Config)),
     {ok, Connection} = amqp10_client:open_connection(OpnConf),
@@ -8419,17 +8410,6 @@ non_utf8_container_id_and_link_name(Config) ->
                       end, LinkNames)),
     ok = amqp10_client:close_connection(Connection).
 
-queue_args_of_size(Type, Size) ->
-    args_of_size([{<<"x-queue-type">>, longstr, Type}], Size).
-
-args_of_size(Table0, Size) ->
-    Table = fun(Pad) -> Table0 ++ [{<<"x-pad">>, longstr, Pad}] end,
-    Overhead = iolist_size(rabbit_binary_generator:generate_table(Table(<<>>))),
-    Pad = binary:copy(<<"a">>, Size - Overhead),
-    Size = iolist_size(rabbit_binary_generator:generate_table(Table(Pad))),
-    maps:from_list([{K, {utf8, V}} || {K, longstr, V} <- Table(Pad)]).
-
->>>>>>> f7641c3 (AMQP 1.0: handle non-UTF-8 binding keys, container ids and link names)
 management_request(#link_pair{outgoing_link = OutgoingLink,
                               incoming_link = IncomingLink},
                    Props, Body) ->
