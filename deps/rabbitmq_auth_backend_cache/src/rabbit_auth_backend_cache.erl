@@ -147,7 +147,12 @@ with_cache(BackendType, {F, A}, Fun) ->
             Backend = get_cached_backend(BackendType),
             {ok, TTL} = application:get_env(rabbitmq_auth_backend_cache,
                                             cache_ttl),
-            BackendResult = apply(Backend, F, A),
+            BackendResult = case code:ensure_loaded(Backend) of
+                                {module, Backend} ->
+                                    apply(Backend, F, A);
+                                {error, _} ->
+                                    {error, {cached_backend_not_available, Backend}}
+                            end,
             case should_cache(BackendResult, Fun) of
                 true  ->
                     case entry_ttl(Backend, A, BackendResult, TTL) of

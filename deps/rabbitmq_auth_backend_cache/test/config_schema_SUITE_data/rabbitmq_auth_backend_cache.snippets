@@ -15,6 +15,22 @@
       {rabbitmq_auth_backend_cache,
           [{cached_backend,rabbit_auth_backend_ldap}]}],
      [rabbitmq_auth_backend_cache]},
+ {cached_backend_oauth2,
+  "auth_backends.1 = cache
+  auth_cache.cached_backend = oauth2",
+     [{rabbit,[{auth_backends,[rabbit_auth_backend_cache]}]},
+      {rabbitmq_auth_backend_cache,
+          [{cached_backend,rabbit_auth_backend_oauth2}]}],
+     [rabbitmq_auth_backend_cache]},
+ {cached_authn_authz_short_names,
+  "auth_backends.1 = cache
+  auth_cache.cached_backend.authn = oauth
+  auth_cache.cached_backend.authz = internal_loopback",
+     [{rabbit,[{auth_backends,[rabbit_auth_backend_cache]}]},
+      {rabbitmq_auth_backend_cache,
+          [{cached_backend,
+               {rabbit_auth_backend_oauth2,rabbit_auth_backend_internal_loopback}}]}],
+     [rabbitmq_auth_backend_cache]},
  {cached_authn_authz,
   "auth_backends.1 = cache
   auth_cache.cached_backend.authn = ldap
