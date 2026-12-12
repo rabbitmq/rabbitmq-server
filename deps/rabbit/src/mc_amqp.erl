@@ -734,31 +734,23 @@ essential_properties(#msg_body_encoded{} = Msg, new) ->
     Anns;
 essential_properties(#msg_body_encoded{message_annotations = MA} = Msg, recover) ->
     Anns = essential_properties(Msg, new),
-    case MA of
-        [] ->
-            Anns;
+    {Anns1, RKs, CCs} =
+        lists:foldl(
+          fun ({{symbol, <<"x-routing-key">>}, {utf8, Key}}, {A, Ks, Cs}) ->
+                  {A, [Key | Ks], Cs};
+              ({{symbol, <<"x-cc">>}, {list, CCs0}}, {A, Ks, Cs}) ->
+                  {A, Ks, [[CC || {_T, CC} <- CCs0] | Cs]};
+              ({{symbol, <<"x-exchange">>}, {utf8, Exchange}}, {A, Ks, Cs}) ->
+                  {A#{?ANN_EXCHANGE => Exchange}, Ks, Cs};
+              ({{symbol, <<"x-opt-rabbitmq-received-time">>}, {timestamp, Ts}},
+               {A, Ks, Cs}) ->
+                  {A#{?ANN_RECEIVED_AT_TIMESTAMP => Ts}, Ks, Cs};
+              (_, Acc) ->
+                  Acc
+          end, {Anns, [], []}, MA),
+    case {RKs, CCs} of
+        {[], []} ->
+            Anns1;
         _ ->
-            lists:foldl(
-              fun ({{symbol, <<"x-routing-key">>},
-                    {utf8, Key}}, Acc) ->
-                      maps:update_with(?ANN_ROUTING_KEYS,
-                                       fun(L) -> [Key | L] end,
-                                       [Key],
-                                       Acc);
-                  ({{symbol, <<"x-cc">>},
-                    {list, CCs0}}, Acc) ->
-                      CCs = [CC || {_T, CC} <- CCs0],
-                      maps:update_with(?ANN_ROUTING_KEYS,
-                                       fun(L) -> L ++ CCs end,
-                                       CCs,
-                                       Acc);
-                  ({{symbol, <<"x-exchange">>},
-                    {utf8, Exchange}}, Acc) ->
-                      Acc#{?ANN_EXCHANGE => Exchange};
-                  ({{symbol, <<"x-opt-rabbitmq-received-time">>},
-                    {timestamp, Ts}}, Acc) ->
-                      Acc#{?ANN_RECEIVED_AT_TIMESTAMP => Ts};
-                  (_, Acc) ->
-                      Acc
-              end, Anns, MA)
+            Anns1#{?ANN_ROUTING_KEYS => RKs ++ lists:append(lists:reverse(CCs))}
     end.
