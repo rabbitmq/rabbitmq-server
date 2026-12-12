@@ -113,7 +113,7 @@ set_token_auth(AuthSettings, Req0) ->
                 {bearer, Token} ->
                     {
                         Req0,
-                        ["set_token_auth(", rabbit_json:encode(Token), ");"]
+                        set_token_auth_js(Token)
                     };
                 _ ->
                     Cookies = cowboy_req:parse_cookies(Req0),
@@ -131,7 +131,7 @@ set_token_auth(AuthSettings, Req0) ->
                                         path => rabbit_mgmt_util:prefixed_path(?OAUTH2_BOOTSTRAP_PATH),
                                         same_site => strict
                                     }),
-                                ["set_token_auth(", rabbit_json:encode(Token), ");"]
+                                set_token_auth_js(Token)
                             }
                     end
             end;
@@ -140,6 +140,10 @@ set_token_auth(AuthSettings, Req0) ->
                 []
             }
     end.
+
+%% A token from the identity provider starts a new login session.
+set_token_auth_js(Token) ->
+    ["clear_local_pref(SESSION_EXPIRY);set_token_auth(", rabbit_json:encode(Token), ");"].
 
 import_dependencies(Dependencies) ->
     ["import {", string:join(Dependencies, ","), "} from './helper.js';"].
