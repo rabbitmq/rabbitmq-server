@@ -154,6 +154,7 @@ groups() ->
        delivery_count_amqpl_reject_nack_quorum_queue,
        modified_classic_queue,
        modified_quorum_queue,
+       modified_quorum_queue_annotation_binaries,
        modified_quorum_queue_delivery_time,
        modified_quorum_queue_deferral_token,
        modified_quorum_queue_deferral_token_ranged_disposition,
@@ -218,6 +219,7 @@ groups() ->
        consumer_arguments_size_limit,
        bad_x_cc_annotation_exchange,
        decimal_types,
+       message_annotations_compound_values,
        consumer_timeout_quorum_queue_policy,
        consumer_timeout_quorum_queue_consumer_arg,
        handle_in_use
@@ -775,6 +777,7 @@ modified_quorum_queue(Config) ->
             #{<<"x-opt-requeued-by">> => {array, utf8, [{utf8, Receiver2Name} | L0]},
               <<"x-opt-requeue-reason">> => {list, [{symbol, <<"reason 2">>} | L1]},
               <<"x-opt-my-map">> => {map, L2 ++ [{{symbol, <<"k3">>}, {symbol, <<"val 3">>}}]},
+              <<"x-opt-described">> => {described, {symbol, <<"x-opt-type">>}, {utf8, <<"v">>}},
               <<"x-other">> => 99,
               <<"x-double">> => 1.5,
               <<"x-float">> => {float, -2.5}}}),
@@ -791,6 +794,7 @@ modified_quorum_queue(Config) ->
                                           {{utf8, <<"k2">>}, {ulong, 2}},
                                           {{symbol, <<"k3">>}, {symbol, <<"val 3">>}}
                                          ],
+                   <<"x-opt-described">> := {described, {symbol, <<"x-opt-type">>}, {utf8, <<"v">>}},
                    <<"x-other">> := 99,
                    <<"x-double">> := 1.5,
                    <<"x-float">> := -2.5}, amqp10_msg:message_annotations(M2e)),
@@ -816,6 +820,63 @@ modified_quorum_queue(Config) ->
     ok = amqp10_client:detach_link(Receiver1),
     {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
     ok = close(Init).
+
+%% Annotation binaries kept by a quorum queue must not reference the binary
+%% that the frame was received in.
+modified_quorum_queue_annotation_binaries(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    {_, Session, LinkPair} = Init = init(Config),
+    {ok, #{type := <<"quorum">>}} = rabbitmq_amqp_client:declare_queue(
+                                      LinkPair, QName,
+                                      #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>}}}),
+    Address = rabbitmq_amqp_address:queue(QName),
+    {ok, Sender} = amqp10_client:attach_sender_link(Session, <<"sender">>, Address),
+    ok = wait_for_credit(Sender),
+    ok = amqp10_client:send_msg(Sender, amqp10_msg:new(<<"t1">>, <<"m1">>, true)),
+    ok = amqp10_client:detach_link(Sender),
+
+    {ok, Receiver} = amqp10_client:attach_receiver_link(
+                       Session, <<"receiver">>, Address, unsettled),
+    {ok, Msg} = amqp10_client:get_msg(Receiver),
+    Key = <<"x-opt-", (binary:copy(<<"k">>, 100))/binary>>,
+    Value = binary:copy(<<"v">>, 100),
+    Token = binary:copy(<<"t">>, 100),
+    ok = amqp10_client:settle_msg(
+           Receiver, Msg,
+           {modified, false, false,
+            #{Key => Value,
+              <<"x-opt-deferral-token">> => Token,
+              <<"x-opt-delivery-time">> => erlang:system_time(millisecond) + 3_600_000}}),
+
+    Expected = lists:sort([{B, byte_size(B)} || B <- [Key, Value, Token]]),
+    eventually(?_assertEqual(
+                  Expected,
+                  rpc(Config, ?MODULE, quorum_queue_binaries, [QName, [Key, Value, Token]]))),
+
+    ok = amqp10_client:detach_link(Receiver),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
+    ok = close(Init).
+
+quorum_queue_binaries(QName, Bins) ->
+    {ok, Q} = rabbit_amqqueue:lookup(rabbit_misc:r(<<"/">>, queue, QName)),
+    {RaName, _} = amqqueue:get_pid(Q),
+    {ok, {_, Found}, _} = ra:local_query({RaName, node()},
+                                         fun(State) -> find_binaries(State, Bins, []) end),
+    lists:usort(Found).
+
+find_binaries(B, Bins, Acc) when is_binary(B) ->
+    case lists:member(B, Bins) of
+        true -> [{B, binary:referenced_byte_size(B)} | Acc];
+        false -> Acc
+    end;
+find_binaries(T, Bins, Acc) when is_tuple(T) ->
+    find_binaries(tuple_to_list(T), Bins, Acc);
+find_binaries(M, Bins, Acc) when is_map(M) ->
+    find_binaries(maps:to_list(M), Bins, Acc);
+find_binaries([H | T], Bins, Acc) ->
+    find_binaries(T, Bins, find_binaries(H, Bins, Acc));
+find_binaries(_, _, Acc) ->
+    Acc.
 
 %% Test that x-opt-delivery-time in the modified outcome delays
 %% redelivery of a message in a quorum queue.
@@ -8690,6 +8751,65 @@ decimal_types(Config) ->
     ok = rabbit_ct_client_helpers:close_connection_and_channel(Conn, Ch),
 
     {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
+    ok = close(Init).
+
+message_annotations_compound_values(Config) ->
+    QQ = <<"message_annotations_compound_values_qq">>,
+    CQ = <<"message_annotations_compound_values_cq">>,
+    {_, Session, LinkPair} = Init = init(Config),
+    {ok, #{type := <<"classic">>}} = rabbitmq_amqp_client:declare_queue(
+                                       LinkPair, CQ,
+                                       #{arguments => #{<<"x-queue-type">> => {utf8, <<"classic">>}}}),
+    {ok, #{type := <<"quorum">>}} = rabbitmq_amqp_client:declare_queue(
+                                      LinkPair, QQ,
+                                      #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>},
+                                                       <<"x-dead-letter-exchange">> => {utf8, <<>>},
+                                                       <<"x-dead-letter-routing-key">> => {utf8, CQ}}}),
+    {ok, Sender} = amqp10_client:attach_sender_link(
+                     Session, <<"sender">>, rabbitmq_amqp_address:queue(QQ)),
+    ok = wait_for_credit(Sender),
+
+    Described = lists:foldl(fun(N, V) -> {described, {ulong, N}, V} end,
+                            {utf8, <<"v">>}, lists:seq(1, 20)),
+    DescribedArray = {array, {described, {symbol, <<"d">>}, ubyte},
+                      [{described, {symbol, <<"d">>}, {ubyte, N}} || N <- lists:seq(1, 100)]},
+    FloatArray = {array, float, [{float, 1.0}, {as_is, 16#72, <<16#7F, 16#C0, 0, 0>>}]},
+    Map = [{{utf8, <<"k">>}, {list, [{long, 1}]}}],
+    MsgAnns = #{<<"x-opt-described">> => Described,
+                <<"x-opt-described-array">> => DescribedArray,
+                <<"x-opt-float-array">> => FloatArray,
+                <<"x-opt-map">> => {map, Map},
+                <<"x-routing-key">> => {utf8, <<"from client">>}},
+    ok = amqp10_client:send_msg(
+           Sender, amqp10_msg:set_message_annotations(
+                     MsgAnns, amqp10_msg:new(<<"t">>, <<"m">>))),
+    ok = wait_for_accepted(<<"t">>),
+    ok = detach_link_sync(Sender),
+
+    Expected = #{<<"x-opt-described">> => Described,
+                 <<"x-opt-described-array">> => DescribedArray,
+                 <<"x-opt-float-array">> => FloatArray,
+                 <<"x-opt-map">> => Map,
+                 <<"x-exchange">> => <<>>,
+                 <<"x-routing-key">> => QQ},
+    {ok, Receiver1} = amqp10_client:attach_receiver_link(
+                        Session, <<"receiver 1">>, rabbitmq_amqp_address:queue(QQ), unsettled),
+    {ok, M1} = amqp10_client:get_msg(Receiver1),
+    ?assertEqual(Expected, maps:with(maps:keys(Expected), amqp10_msg:message_annotations(M1))),
+    ok = amqp10_client:settle_msg(Receiver1, M1, rejected),
+
+    {ok, Receiver2} = amqp10_client:attach_receiver_link(
+                        Session, <<"receiver 2">>, rabbitmq_amqp_address:queue(CQ), settled),
+    {ok, M2} = amqp10_client:get_msg(Receiver2),
+    MsgAnns2 = amqp10_msg:message_annotations(M2),
+    ?assertEqual(Expected#{<<"x-routing-key">> := CQ},
+                 maps:with(maps:keys(Expected), MsgAnns2)),
+    ?assertMatch(#{<<"x-opt-deaths">> := {array, map, [_]}}, MsgAnns2),
+
+    ok = detach_link_sync(Receiver1),
+    ok = detach_link_sync(Receiver2),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QQ),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, CQ),
     ok = close(Init).
 
 consumer_timeout_quorum_queue_policy(Config) ->
