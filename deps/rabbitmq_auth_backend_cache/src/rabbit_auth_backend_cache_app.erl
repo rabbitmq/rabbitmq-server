@@ -54,4 +54,8 @@ validate_cached_backend() ->
                 "to rabbit_auth_backend_cache (the cache cannot wrap itself)");
         false ->
             ok
-    end.
+    end,
+    _ = [?LOG_ERROR("Auth backend cache: cached_backend module ~ts is not available",
+                    [Mod])
+         || Mod <- lists:usort(Backends), code:ensure_loaded(Mod) =/= {module, Mod}],
+    ok.

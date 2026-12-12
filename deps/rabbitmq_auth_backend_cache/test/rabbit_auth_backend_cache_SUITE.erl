@@ -23,7 +23,8 @@ all() ->
     cleared_permissions_are_not_served_from_cache,
     expiry_timestamp_delegation,
     cache_entries_do_not_outlive_credentials,
-    expiry_timestamp_of_different_authn_backend
+    expiry_timestamp_of_different_authn_backend,
+    unavailable_cached_backend_falls_through
     ].
 
 init_per_suite(Config) ->
@@ -80,6 +81,12 @@ init_per_testcase(expiry_timestamp_of_different_authn_backend, Config) ->
         rabbit_auth_backend_internal}]),
     ok = rpc(Config, rabbit_auth_backend_cache, clear_cache, []),
     Config;
+init_per_testcase(unavailable_cached_backend_falls_through, Config) ->
+    ok = rpc(
+      Config, application, set_env,
+      [rabbitmq_auth_backend_cache, cached_backend, oauth2]),
+    ok = rpc(Config, rabbit_auth_backend_cache, clear_cache, []),
+    Config;
 init_per_testcase(_TestCase, Config) ->
     Config.
 
@@ -107,7 +114,9 @@ end_per_testcase(TestCase, Config)
       [rabbit, auth_backends, [rabbit_auth_backend_internal]]),
     ok = rpc(Config, rabbit_auth_backend_cache, clear_cache, []),
     Config;
-end_per_testcase(cache_entries_do_not_outlive_credentials, Config) ->
+end_per_testcase(TestCase, Config)
+  when TestCase == cache_entries_do_not_outlive_credentials;
+       TestCase == unavailable_cached_backend_falls_through ->
     ok = rpc(
       Config, application, set_env,
       [rabbitmq_auth_backend_cache, cached_backend,
@@ -327,6 +336,14 @@ expiry_timestamp_of_different_authn_backend(Config) ->
     Ts2 = Ts + 120,
     Ts2 = rpc(Config, rabbit_access_control, expiry_timestamp, [User2]),
     {refused, _, _} = rpc(Config, rabbit_access_control, update_state, [User2, refuse]).
+
+unavailable_cached_backend_falls_through(Config) ->
+    {error, {cached_backend_not_available, oauth2}} =
+        rpc(Config, rabbit_auth_backend_cache, user_login_authentication,
+            [<<"guest">>, [{password, <<"guest">>}]]),
+    {ok, _} = rpc(Config, rabbit_access_control, check_user_login,
+                  [<<"guest">>, [{password, <<"guest">>}],
+                   [rabbit_auth_backend_cache, rabbit_auth_backend_internal]]).
 
 rpc(Config, M, F, A) ->
     rabbit_ct_broker_helpers:rpc(Config, 0, M, F, A).
