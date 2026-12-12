@@ -589,9 +589,8 @@ do_forward(_, _, #{source := #{remaining_unacked := 0}} = State) ->
 do_forward(Tag, Msg, State) ->
     case exceeds_max_message_size(Msg, State) of
         true ->
-            State1 = rabbit_shovel_behaviour:reject(Tag, State),
-            rabbit_shovel_behaviour:decr_remaining_unacked(
-              decr_remaining(1, State1));
+            flush_on_autodelete(
+              fun() -> rabbit_shovel_behaviour:discard(Tag, State) end, State);
         false ->
             deliver(Tag, Msg, State)
     end.
@@ -1164,8 +1163,12 @@ send_confirms_and_nacks(State = #{dest := Dst = #{confirmed := C,
                                      rejected_count => 0}}).
 
 decr_remaining(Num, State) ->
+    flush_on_autodelete(
+      fun() -> rabbit_shovel_behaviour:decr_remaining(Num, State) end, State).
+
+flush_on_autodelete(Fun, State) ->
     try
-        rabbit_shovel_behaviour:decr_remaining(Num, State)
+        Fun()
     catch
         exit:{shutdown, autodelete} = R ->
             _ = send_confirms_and_nacks(State),
