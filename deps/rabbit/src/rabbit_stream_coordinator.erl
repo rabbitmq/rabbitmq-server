@@ -96,6 +96,7 @@
 -define(REPLICA_FRESHNESS_LIMIT_MS, (10 * 1000)). %% 10s
 -define(SAC_CURRENT, rabbit_stream_sac_coordinator).
 -define(V9_OR_MORE(Vsn), (Vsn >= 9)).
+-define(V9_MEMBER_SIZE, 7).
 %% Upper bound on the number of action worker processes the leader runs
 %% concurrently. Excess actions are queued in the aux state and started as
 %% running ones complete, so a mass stream event cannot spawn an unbounded
@@ -376,11 +377,14 @@ query_members(StreamId, #?MODULE{streams = Streams}) ->
     case Streams of
         #{StreamId := #stream{members = Members}} ->
             {ok, maps:map(
-                   fun (_, #member{state = {running, _, Pid},
-                                   role = {Role, _}}) ->
-                           {Pid, Role};
-                       (_, #member{role = {Role, _}}) ->
-                           {undefined, Role}
+                   fun (_, M) ->
+                           case member_from_v9(M) of
+                               #member{state = {running, _, Pid},
+                                       role = {Role, _}} ->
+                                   {Pid, Role};
+                               #member{role = {Role, _}} ->
+                                   {undefined, Role}
+                           end
                    end, Members)};
         _ ->
             {error, not_found}
@@ -396,10 +400,13 @@ query_stream_overview(StreamId, #?MODULE{streams = Streams}) ->
 
 query_local_pid(StreamId, Node, #?MODULE{streams = Streams}) ->
     case Streams of
-        #{StreamId := #stream{members =
-                              #{Node := #member{state =
-                                                {running, _, Pid}}}}} ->
-            {ok, Pid};
+        #{StreamId := #stream{members = #{Node := M}}} ->
+            case member_from_v9(M) of
+                #member{state = {running, _, Pid}} ->
+                    {ok, Pid};
+                _ ->
+                    {error, not_found}
+            end;
         _ ->
             {error, not_found}
     end.
@@ -408,11 +415,14 @@ query_writer_pid(StreamId, #?MODULE{streams = Streams}) ->
     case Streams of
         #{StreamId := #stream{members = Members}} ->
             maps:fold(
-              fun (_Node, #member{role = {writer, _},
-                                  state = {running, _, Pid}}, _Acc) ->
-                      {ok, Pid};
-                  (_, _, Acc) ->
-                      Acc
+              fun (_Node, M, Acc) ->
+                      case member_from_v9(M) of
+                          #member{role = {writer, _},
+                                  state = {running, _, Pid}} ->
+                              {ok, Pid};
+                          _ ->
+                              Acc
+                      end
               end, {error, writer_not_found}, Members);
         _ ->
             {error, stream_not_found}
@@ -572,14 +582,17 @@ reachable_coord_members() ->
     Nodes = rabbit_nodes:list_reachable(),
     [{?MODULE, Node} || Node <- Nodes].
 
-version() -> 9.
+version() -> 10.
 
-%% Machine versions up to 7 are served by the frozen rabbit_stream_coordinator_v7
-%% module (a verbatim copy of the v7 implementation), so old-version log entries
-%% and the mixed-version window during a rolling upgrade replay against byte
-%% identical code. Version 8 and later are served by this module.
+%% Machine versions up to 7 and 8 to 9 are served by the frozen
+%% rabbit_stream_coordinator_v7 and rabbit_stream_coordinator_v9 modules, so
+%% old-version log entries and the mixed-version window during a rolling upgrade
+%% replay against byte identical code. Version 10 and later are served by this
+%% module.
 which_module(V) when V =< 7 ->
     rabbit_stream_coordinator_v7;
+which_module(V) when V =< 9 ->
+    rabbit_stream_coordinator_v9;
 which_module(_) ->
     ?MODULE.
 
@@ -651,7 +664,15 @@ apply(#{machine_version := Vsn} = Meta, {down, Pid, Reason} = Cmd,
     Effects1 = Effects0 ++ SacEffects,
     State1 = State#?MODULE{single_active_consumer = SacState1},
     case maps:take(Pid, Monitors0) of
-        {{PidStreams, listener}, Monitors} ->
+        {{PidStreams, Role}, _}
+          when Reason == noconnection andalso
+               (Role == listener orelse Role == disconnected_listener) ->
+            %% Keep the listener: `{nodeup, Node}` monitors it again and
+            %% resends what it may have missed. rabbitmq/rabbitmq-server#18572.
+            Monitors = Monitors0#{Pid => {PidStreams, disconnected_listener}},
+            return(Meta, State1#?MODULE{monitors = Monitors}, ok, Effects1);
+        {{PidStreams, Role}, Monitors}
+          when Role == listener orelse Role == disconnected_listener ->
             Streams = maps:fold(
                 fun(StreamId, _, Acc) ->
                     case Acc of
@@ -709,8 +730,8 @@ apply(#{machine_version := MachineVersion} = Meta,
             {Listeners, Effects} = eval_listener(MachineVersion, LKey, LValue,
                                                  {Listeners0, []}, Stream0),
             Stream = Stream0#stream{listeners = Listeners},
-            {PidStreams, listener} = maps:get(Pid, Monitors0, {#{}, listener}),
-            Monitors = maps:put(Pid, {PidStreams#{StreamId => ok}, listener}, Monitors0),
+            {PidStreams, Role} = maps:get(Pid, Monitors0, {#{}, listener}),
+            Monitors = maps:put(Pid, {PidStreams#{StreamId => ok}, Role}, Monitors0),
             return(Meta,
                    State0#?MODULE{streams = maps:put(StreamId, Stream, Streams),
                                   monitors = Monitors}, ok,
@@ -718,7 +739,7 @@ apply(#{machine_version := MachineVersion} = Meta,
         _ ->
             return(Meta, State0, stream_not_found, [])
     end;
-apply(Meta, {nodeup, Node} = Cmd,
+apply(#{machine_version := Vsn} = Meta, {nodeup, Node} = Cmd,
       #?MODULE{monitors = Monitors0,
                streams = Streams0,
                single_active_consumer = Sac0} = State) ->
@@ -727,7 +748,7 @@ apply(Meta, {nodeup, Node} = Cmd,
     %% whose pending action went to sleep waiting for the node. Every other
     %% stream is left untouched rather than re-evaluating all of them, which is
     %% O(total streams) and, in steady state, a no-op.
-    {Streams, Monitors, Effects0} =
+    {Streams1, Monitors1, EffectsM} =
         maps:fold(
           fun(Id, #stream{members = M} = S0, {Ss, Mon, E0}) ->
                   case M of
@@ -747,6 +768,8 @@ apply(Meta, {nodeup, Node} = Cmd,
                           {Ss, Mon, E0}
                   end
           end, {Streams0, Monitors0, []}, Streams0),
+    {Streams, Monitors, Effects0} =
+        reconnect_listeners(Vsn, Node, Monitors1, Streams1, EffectsM),
     {Sac1, Effects1} = sac_handle_node_reconnected(Meta, Node, Sac0, Effects0),
     return(Meta, State#?MODULE{monitors = Monitors,
                                streams = Streams,
@@ -857,7 +880,8 @@ members() ->
             end
     end.
 
-maybe_resize_coordinator_cluster(LeaderPid, SacNodes, MachineVersion) ->
+maybe_resize_coordinator_cluster(LeaderPid, SacNodes, Deleting,
+                                 MachineVersion) ->
     spawn(fun() ->
                   RabbitIsRunning = rabbit:is_running(),
                   case members() of
@@ -878,7 +902,7 @@ maybe_resize_coordinator_cluster(LeaderPid, SacNodes, MachineVersion) ->
                                   ?LOG_INFO("~ts: New rabbit node(s) detected, "
                                                   "adding : ~w",
                                                   [?MODULE, New]),
-                                  add_member(Members, New)
+                                  add_member(Members, New, MachineVersion)
                           end,
                           case MemberNodes -- RabbitNodes of
                               [] ->
@@ -895,11 +919,40 @@ maybe_resize_coordinator_cluster(LeaderPid, SacNodes, MachineVersion) ->
                           end,
                           maybe_handle_stale_nodes(SacNodes, RabbitNodes,
                                                    LeaderPid,
-                                                   MachineVersion);
+                                                   MachineVersion),
+                          retry_deletes_on_removed_nodes(Deleting, RabbitNodes);
                       _ ->
                           ok
                   end
           end).
+
+%% A node that was forgotten while down never sends `{nodeup, Node}`, so the
+%% delete of its members is retried here instead.
+%% rabbitmq/rabbitmq-server#18475.
+deletes_awaiting_nodeup(#?MODULE{streams = Streams}) ->
+    maps:fold(
+      fun (StreamId, #stream{members = Members}, Acc0) ->
+              maps:fold(fun (Node, #member{target = deleted,
+                                           current = {sleeping, nodeup},
+                                           role = {_, Epoch}}, Acc) ->
+                                [{StreamId, Node, Epoch} | Acc];
+                            (_, _, Acc) ->
+                                Acc
+                        end, Acc0, Members)
+      end, [], Streams).
+
+retry_deletes_on_removed_nodes(Deleting, RabbitNodes)
+  when length(RabbitNodes) > 0 ->
+    _ = [send_self_command({action_failed, StreamId,
+                            #{action => sleeping,
+                              index => nodeup,
+                              node => Node,
+                              epoch => Epoch}})
+         || {StreamId, Node, Epoch} <- Deleting,
+            not lists:member(Node, RabbitNodes)],
+    ok;
+retry_deletes_on_removed_nodes(_Deleting, _RabbitNodes) ->
+    ok.
 
 maybe_handle_stale_nodes(SacNodes, BrokerNodes, LeaderPid, _Vsn) ->
     case SacNodes -- BrokerNodes of
@@ -923,8 +976,11 @@ maybe_update_sac_configuration(SacState) ->
             []
     end.
 
-add_member(Members, Node) ->
-    MinMacVersion = erpc:call(Node, ?MODULE, version, []),
+%% A new member starts at the effective machine version of the cluster, as a
+%% newer version would apply the existing log differently.
+add_member(Members, Node, EffectiveVersion) ->
+    MinMacVersion = min(erpc:call(Node, ?MODULE, version, []),
+                        EffectiveVersion),
     Conf = make_ra_conf(Node, [N || {_, N} <- Members], MinMacVersion),
     ServerId = {?MODULE, Node},
     case ra:start_server(?RA_SYSTEM, Conf) of
@@ -1051,8 +1107,11 @@ handle_aux(leader, _, maybe_resize_coordinator_cluster,
            #?AUX{resizer = undefined} = Aux, RaAux) ->
     Leader = ra_aux:leader_id(RaAux),
     MachineVersion = ra_aux:effective_machine_version(RaAux),
-    SacNodes = sac_list_nodes(ra_aux:machine_state(RaAux), MachineVersion),
-    Pid = maybe_resize_coordinator_cluster(Leader, SacNodes, MachineVersion),
+    MacState = ra_aux:machine_state(RaAux),
+    SacNodes = sac_list_nodes(MacState, MachineVersion),
+    Deleting = deletes_awaiting_nodeup(MacState),
+    Pid = maybe_resize_coordinator_cluster(Leader, SacNodes, Deleting,
+                                           MachineVersion),
     {no_reply, Aux#?AUX{resizer = Pid}, RaAux, [{monitor, process, aux, Pid}]};
 handle_aux(leader, _, maybe_resize_coordinator_cluster,
            AuxState, RaAux) ->
@@ -1159,10 +1218,11 @@ stream_overview0(#stream{epoch = Epoch,
                          members = Members,
                          listeners = StreamListeners,
                          target = Target}) ->
-    MembO = maps:map(fun (_, #member{state = MS,
+    MembO = maps:map(fun (_, M) ->
+                             #member{state = MS,
                                      role = R,
                                      current = C,
-                                     target = T}) ->
+                                     target = T} = member_from_v9(M),
                              #{state => MS,
                                role => R,
                                current => C,
@@ -1245,12 +1305,14 @@ phase_start_replica(StreamId, #{epoch := Epoch,
                     %% can it ever happen?
                     _ = osiris:stop_member(Node, Conf1),
                     send_action_failed(StreamId, starting, Args);
-                {error, {already_started, Pid}} ->
-                    %% TODO: we need to check that the current epoch is the same
-                    %% before we can be 100% sure it is started in the correct
-                    %% epoch, can this happen? who knows...
-                    send_self_command({member_started, StreamId,
-                                       Args#{pid => Pid}});
+                {error, {already_started, _Pid}} ->
+                    %% The running replica may be from an earlier epoch, so
+                    %% stop it and let the retry start it in this one.
+                    ?LOG_INFO("~ts: ~ts: replica already started on ~ts, "
+                              "restarting it in ~b",
+                              [?MODULE, StreamId, Node, Epoch]),
+                    _ = osiris:stop_member(Node, Conf1),
+                    send_action_failed(StreamId, starting, Args);
                 {error, Reason} ->
                     ?LOG_WARNING("~ts: Error while starting replica for ~ts on node ~ts in ~b : ~W",
                                  [?MODULE, maps:get(name, Conf1), Node, Epoch, Reason, 10]),
@@ -1649,7 +1711,8 @@ update_stream0(#{system_time := _Ts},
             %% this is what we expect, leader epoch should match overall
             %% epoch
             Member = Member0#member{state = {running, E, Pid},
-                                    current = undefined},
+                                    current = undefined,
+                                    last_running_epoch = E},
             %% TODO: we need to tell the machine to monitor the leader
             Stream0#stream{members =
                            Members#{Node => Member}};
@@ -1745,13 +1808,7 @@ update_stream0(Meta,
                                             current = undefined}
                      end,
             Stream1 = Stream0#stream{members = Members0#{Node => Member}},
-            Candidates = stopped_in_epoch(Stream1),
-            case is_quorum(length(Stream1#stream.nodes), map_size(Candidates)) of
-                true ->
-                    promote_writer(Meta, Candidates, Stream1);
-                false ->
-                    Stream1
-            end;
+            maybe_promote_writer(Meta, Stream1);
         _Member ->
             Stream0
     end;
@@ -1882,6 +1939,49 @@ inform_listeners_eol(_Vsn,
 inform_listeners_eol(_, _) ->
     [].
 
+
+%% A notification sent while the node was disconnected may have been dropped,
+%% so the listener's leader and local member are reset before they are
+%% evaluated again.
+reconnect_listeners(Vsn, Node, Monitors0, Streams0, Effects0) ->
+    maps:fold(
+      fun (P, {PidStreams, disconnected_listener}, {Ss0, Mons, Es0})
+            when node(P) == Node ->
+              {Ss, Es} = maps:fold(
+                           fun (Id, _, {SAcc, EAcc} = Acc) ->
+                                   case SAcc of
+                                       #{Id := S0} ->
+                                           {S, E} = reset_listener(Vsn, P, S0,
+                                                                   EAcc),
+                                           {SAcc#{Id => S}, E};
+                                       _ ->
+                                           Acc
+                                   end
+                           end, {Ss0, Es0}, PidStreams),
+              {Ss, Mons#{P => {PidStreams, listener}},
+               [{monitor, process, P} | Es]};
+          (_, _, Acc) ->
+              Acc
+      end, {Streams0, Monitors0, Effects0}, Monitors0).
+
+reset_listener(Vsn, P, #stream{listeners = Listeners0} = Stream, Effects0) ->
+    Reset = case Listeners0 of
+                #{{P, member} := {ListNode, _}} ->
+                    [{{P, member}, {ListNode, undefined}}];
+                _ ->
+                    []
+            end ++
+            case Listeners0 of
+                #{{P, leader} := _} ->
+                    [{{P, leader}, undefined}];
+                _ ->
+                    []
+            end,
+    {Listeners, Effects} =
+        lists:foldl(fun ({Key, Value}, Acc) ->
+                            eval_listener(Vsn, Key, Value, Acc, Stream)
+                    end, {Listeners0, Effects0}, Reset),
+    {Stream#stream{listeners = Listeners}, Effects}.
 
 eval_listeners(MachineVersion, #stream{} = Stream, Effects) ->
     eval_listeners(MachineVersion, Stream, undefined, Effects).
@@ -2014,7 +2114,8 @@ recover_leaderless_stream(Meta,
                                 end, Members),
             RunnableStream = Stream#stream{members = Runnable},
             Candidates = stopped_in_epoch(RunnableStream),
-            case is_quorum(length(Nodes), map_size(Candidates)) of
+            case is_quorum(length(Nodes), map_size(Candidates)) andalso
+                 not awaiting_tail(Candidates, Stream) of
                 true ->
                     promote_writer(Meta, Candidates, RunnableStream);
                 false ->
@@ -2065,6 +2166,40 @@ stopped_in_epoch(#stream{epoch = Epoch, members = Members}) ->
                         false
                 end, Members).
 
+maybe_promote_writer(Meta, #stream{nodes = Nodes} = Stream) ->
+    Candidates = stopped_in_epoch(Stream),
+    case is_quorum(length(Nodes), map_size(Candidates)) andalso
+         not awaiting_tail(Candidates, Stream) of
+        true ->
+            promote_writer(Meta, Candidates, Stream);
+        false ->
+            Stream
+    end.
+
+%% A member that ran in a later epoch than the newest candidate tail may hold
+%% chunks that no candidate has, for example after a candidate lost unsynced
+%% writes. Wait for its tail unless its stop has failed.
+%% rabbitmq/rabbitmq-server#18515.
+awaiting_tail(Candidates, #stream{members = Members}) ->
+    Newest = newest_tail_epoch(Candidates),
+    lists:any(fun (M) -> is_awaiting_tail(M, Newest) end,
+              maps:values(maps:without(maps:keys(Candidates), Members))).
+
+newest_tail_epoch(Candidates) ->
+    maps:fold(fun (_, #member{state = {stopped, _, {E, _}}}, Acc) ->
+                      max(E, Acc);
+                  (_, _, Acc) ->
+                      Acc
+              end, 0, Candidates).
+
+is_awaiting_tail(#member{current = {sleeping, _}}, _Newest) ->
+    false;
+is_awaiting_tail(#member{target = stopped, last_running_epoch = E}, Newest)
+  when is_integer(E) ->
+    E > Newest;
+is_awaiting_tail(#member{}, _Newest) ->
+    false.
+
 %% Advance to the next epoch, promoting one of the candidates (which must be a
 %% quorum of members stopped in the current epoch) to writer and demoting the
 %% rest to replicas. Start latches left over from the previous epoch are dropped
@@ -2108,11 +2243,14 @@ promote_writer(Meta, Candidates,
 %% it should modify the state such that it won't issue duplicate
 %% actions when called again
 evaluate_stream(#{index := Idx} = Meta, #stream{} = Stream00, Effs0) ->
+    %% Runs an election that `awaiting_tail/2` held back once the member it
+    %% waited for has been parked after a failed stop.
     #stream{id = StreamId,
             reply_to = From,
             epoch = Epoch,
             mnesia = {MnesiaTag, MnesiaEpoch},
-            members = Members0} = Stream0 = recover_leaderless_stream(Meta, Stream00),
+            members = Members0} = Stream0 =
+        recover_leaderless_stream(Meta, maybe_promote_writer(Meta, Stream00)),
     case find_leader(Members0) of
         {{LeaderNode, #member{state = LState,
                               target = deleted,
@@ -2376,8 +2514,13 @@ maybe_park_action(Meta,
                 #stream{members = #{Node := #member{current = {A, I}}}}
                   when A == Action andalso I == Idx ->
                     #{Node := M} = Members,
-                    park_action(Class, Node, StreamId, M, Members, Meta,
-                                Stream1, Parked);
+                    case is_stop_due(Action, M) of
+                        true ->
+                            {Stream1, Parked, []};
+                        false ->
+                            park_action(Class, Node, StreamId, M, Members,
+                                        Meta, Stream1, Parked)
+                    end;
                 _ ->
                     %% the failure did not clear a matching action (stale or
                     %% already superseded), so there is nothing to park
@@ -2386,6 +2529,13 @@ maybe_park_action(Meta,
     end;
 maybe_park_action(_Meta, _Cmd, _Stream0, Stream1, Parked) ->
     {Stream1, Parked, []}.
+
+%% A failed start is not parked when the member is due to stop, so that the
+%% retry timer does not hold back the stop and the tail it reports.
+is_stop_due(starting, #member{target = stopped}) ->
+    true;
+is_stop_due(_Action, #member{}) ->
+    false.
 
 park_action(nodeup, Node, _StreamId, M, Members, _Meta, Stream1, Parked) ->
     %% wait for the node to come back rather than polling; the node monitor
@@ -2671,7 +2821,8 @@ machine_version(3, 4, #?MODULE{streams = Streams0} = State) ->
     Streams = maps:map(
                 fun (_, #stream{members = Members} = S) ->
                         S#stream{members = maps:map(
-                                             fun (_N, M) ->
+                                             fun (_N, M0) ->
+                                                     M = member_from_v9(M0),
                                                      M#member{preferred = false}
                                              end, Members)}
                 end, Streams0),
@@ -2689,10 +2840,32 @@ machine_version(7, 8, State) ->
 machine_version(8, 9, #?MODULE{single_active_consumer = Sac0} = State) ->
     Sac = rabbit_stream_sac_coordinator:convert_v8_to_v9(Sac0),
     {State#?MODULE{single_active_consumer = Sac}, []};
+machine_version(9, 10, #?MODULE{streams = Streams0} = State) ->
+    Streams = maps:map(
+                fun (_, #stream{members = Members} = S) ->
+                        S#stream{members = maps:map(fun (_, M) ->
+                                                            member_from_v9(M)
+                                                    end, Members)}
+                end, Streams0),
+    {State#?MODULE{streams = Streams}, []};
 machine_version(From, To, State) ->
     ?LOG_INFO("Stream coordinator machine version changes from ~tp to ~tp, no state changes required.",
                     [From, To]),
     {State, []}.
+
+%% Queries also run against the state of an effective machine version below 10,
+%% which holds members without `last_running_epoch`.
+-spec member_from_v9(#member{} | tuple()) -> #member{}.
+member_from_v9(M0) when tuple_size(M0) =:= ?V9_MEMBER_SIZE ->
+    case erlang:append_element(M0, undefined) of
+        #member{state = {S, E, _}} = M
+          when S == running orelse S == disconnected ->
+            M#member{last_running_epoch = E};
+        M ->
+            M
+    end;
+member_from_v9(#member{} = M) ->
+    M.
 
 -spec transfer_leadership([node()]) -> {ok, in_progress | undefined | node()} | {error, any()}.
 transfer_leadership([Destination | _] = _TransferCandidates) ->
