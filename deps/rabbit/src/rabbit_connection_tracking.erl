@@ -23,7 +23,8 @@
          register_tracked/1,
          unregister_tracked/1,
          count_tracked_items_in/1,
-         shutdown_tracked_items/2]).
+         shutdown_tracked_items/2,
+         gc/0]).
 
 -export([tracked_connection_table_name_for/1,
          tracked_connection_per_vhost_table_name_for/1,
@@ -208,6 +209,22 @@ register_tracked(#tracked_connection{username = Username, vhost = VHost, pid = P
             true = ets:insert(?TRACKED_CONNECTION_TABLE, Conn),
             ok
     end.
+
+%% A connection process killed with `kill` emits no `connection_closed`.
+-spec gc() -> ok.
+gc() ->
+    ets:foldl(
+      fun(#tracked_connection{name = Name, pid = Pid}, ok) when node(Pid) =:= node() ->
+              case erlang:is_process_alive(Pid) of
+                  true ->
+                      ok;
+                  false ->
+                      update_tracked({connection_closed,
+                                      [{name, Name}, {pid, Pid}, {node, node()}]})
+              end;
+         (_, ok) ->
+              ok
+      end, ok, ?TRACKED_CONNECTION_TABLE).
 
 -spec unregister_tracked(rabbit_types:tracked_connection_id()) -> ok.
 unregister_tracked(ConnId = {Node, _Name}) when Node =:= node() ->
