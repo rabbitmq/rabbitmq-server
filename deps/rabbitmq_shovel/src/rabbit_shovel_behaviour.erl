@@ -32,6 +32,7 @@
          % common functions
          decr_remaining_unacked/1,
          decr_remaining/2,
+         discard/2,
          incr_forwarded/1
         ]).
 
