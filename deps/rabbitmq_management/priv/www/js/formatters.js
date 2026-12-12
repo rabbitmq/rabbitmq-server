@@ -666,6 +666,9 @@ function fmt_uri_with_credentials(uri) {
 }
 
 function fmt_client_name(properties) {
+    if (properties == undefined) {
+        return '';
+    }
     var res = [];
     if (properties.product != undefined) {
         res.push(fmt_trunc(properties.product, 120));
