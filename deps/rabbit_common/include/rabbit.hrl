@@ -249,6 +249,9 @@
 %% Applies to each of `CC`, `BCC` and `x-cc` separately.
 -define(MAX_ROUTING_HEADER_ENTRIES, 64).
 -define(DELETED_HEADER, <<"BCC">>).
+%% A topic permission pattern must match all of these for a user to write
+%% any routing key: `#` alone passes `^[^.]+$`, `#.#` alone passes `.*\..*`.
+-define(ANY_ROUTING_KEY_PROBES, [<<"#">>, <<"#.#">>]).
 
 -define(EXCHANGE_DELETE_IN_PROGRESS_COMPONENT, <<"exchange-delete-in-progress">>).
 -define(IMPORTED_DEFINITION_HASH_COMPONENT, <<"imported_definition_hash_value">>).

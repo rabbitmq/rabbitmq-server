@@ -228,7 +228,7 @@ handle_http_req(<<"PUT">>,
                 Vhost,
                 User = #user{username = Username},
                 _ConnPid,
-                {PermCache0, TopicPermCache}) ->
+                {PermCache0, TopicPermCache0}) ->
     XNameBin = cow_uri:urldecode(XNameBinQuoted),
     #{type := XTypeBin,
       durable := Durable,
@@ -243,20 +243,22 @@ handle_http_req(<<"PUT">>,
     XName = exchange_resource(Vhost, XNameBin),
     ok = prohibit_default_exchange(XName),
     PermCache1 = check_resource_access(XName, configure, User, PermCache0),
-    {X, PermCache} =
+    {X, PermCache, TopicPermCache} =
         case rabbit_exchange:lookup(XName) of
             {ok, FoundX} ->
-                {FoundX, PermCache1};
+                {FoundX, PermCache1, TopicPermCache0};
             {error, not_found} ->
                 ok = prohibit_cr_lf(XNameBin),
                 ok = require_utf8(XNameBin),
                 ok = prohibit_reserved_amq(XName),
                 PermCache2 = check_alternate_exchange(XName, XArgs, User, PermCache1),
+                TopicPermCache1 = check_alternate_exchange_topic_access(
+                                    XName, XArgs, User, TopicPermCache0),
                 try rabbit_exchange:declare(
                       XName, XTypeAtom, Durable, AutoDelete,
                       Internal, XArgs, Username) of
                     {ok, DeclaredX} ->
-                        {DeclaredX, PermCache2};
+                        {DeclaredX, PermCache2, TopicPermCache1};
                     {error, timeout} ->
                         throw(
                           <<"503">>,
@@ -372,13 +374,16 @@ handle_http_req(<<"POST">>,
                             end,
     SrcXName = exchange_resource(Vhost, SrcXNameBin),
     DstName = rabbit_misc:r(Vhost, DstKind, DstNameBin),
-    PermCaches = binding_checks(SrcXName, DstName, BindingKey, User, PermCaches0),
+    {PermCache, TopicPermCache1} = binding_checks(
+                                     SrcXName, DstName, BindingKey, User, PermCaches0),
     Binding = #binding{source      = SrcXName,
                        destination = DstName,
                        key         = BindingKey,
                        args        = Args},
+    TopicPermCache = check_write_permitted_on_new_exchange_binding(
+                       Binding, User, TopicPermCache1),
     ok = binding_action(add, Binding, Username, ConnPid),
-    {<<"204">>, null, PermCaches};
+    {<<"204">>, null, {PermCache, TopicPermCache}};
 
 handle_http_req(<<"DELETE">>,
                 [<<"bindings">>, BindingSegment],
@@ -787,16 +792,44 @@ check_dead_letter_exchange(QName, QArgs, User, PermCache) ->
     check_routing_arg(QName, QArgs, ?DEAD_LETTER_EXCHANGE_KEY, User, PermCache).
 
 check_dead_letter_routing_key(#resource{virtual_host = Vhost}, QArgs, User, TopicPermCache) ->
-    case {rabbit_misc:r_arg(Vhost, exchange, QArgs, ?DEAD_LETTER_EXCHANGE_KEY),
-          rabbit_misc:table_lookup(QArgs, ?DEAD_LETTER_ROUTING_KEY_KEY)} of
-        {#resource{} = DLX, {longstr, RoutingKey}} ->
-            case rabbit_exchange:lookup(DLX) of
-                {ok, X} ->
-                    check_write_permitted_on_topics(X, User, [RoutingKey], TopicPermCache);
-                {error, not_found} ->
-                    TopicPermCache
+    case rabbit_misc:r_arg(Vhost, exchange, QArgs, ?DEAD_LETTER_EXCHANGE_KEY) of
+        #resource{} = DLX ->
+            RoutingKeys = case rabbit_misc:table_lookup(QArgs, ?DEAD_LETTER_ROUTING_KEY_KEY) of
+                              {longstr, RK} -> [RK];
+                              _ -> ?ANY_ROUTING_KEY_PROBES
+                          end,
+            check_write_permitted_on_routing_keys(DLX, RoutingKeys, User, TopicPermCache);
+        _ ->
+            TopicPermCache
+    end.
+
+check_alternate_exchange_topic_access(#resource{virtual_host = Vhost}, XArgs, User, TopicPermCache) ->
+    case rabbit_misc:r_arg(Vhost, exchange, XArgs, ?ALTERNATE_EXCHANGE_KEY) of
+        #resource{} = AE ->
+            check_write_permitted_on_routing_keys(AE, ?ANY_ROUTING_KEY_PROBES, User, TopicPermCache);
+        _ ->
+            TopicPermCache
+    end.
+
+check_write_permitted_on_new_exchange_binding(
+  #binding{destination = #resource{kind = exchange} = XName} = Binding, User, TopicPermCache) ->
+    case rabbit_exchange:lookup(XName) of
+        {ok, #exchange{type = topic} = X} ->
+            case rabbit_binding:exists(Binding) of
+                true -> TopicPermCache;
+                _ -> check_write_permitted_on_topics(X, User, ?ANY_ROUTING_KEY_PROBES, TopicPermCache)
             end;
         _ ->
+            TopicPermCache
+    end;
+check_write_permitted_on_new_exchange_binding(_, _, TopicPermCache) ->
+    TopicPermCache.
+
+check_write_permitted_on_routing_keys(XName, RoutingKeys, User, TopicPermCache) ->
+    case rabbit_exchange:lookup(XName) of
+        {ok, X} ->
+            check_write_permitted_on_topics(X, User, RoutingKeys, TopicPermCache);
+        {error, not_found} ->
             TopicPermCache
     end.
 

@@ -997,17 +997,42 @@ check_write_permitted_on_topics(_, _, _, _) ->
     ok.
 
 check_dead_letter_routing_key(DLX, Args, User, AuthzContext) ->
-    case rabbit_misc:table_lookup(Args, <<"x-dead-letter-routing-key">>) of
-        {longstr, RoutingKey} ->
-            case rabbit_exchange:lookup(DLX) of
-                {ok, X} ->
-                    check_topic_authorisation(X, User, RoutingKey, AuthzContext, write);
-                {error, not_found} ->
-                    ok
+    RoutingKeys = case rabbit_misc:table_lookup(Args, <<"x-dead-letter-routing-key">>) of
+                      {longstr, RK} -> [RK];
+                      _ -> ?ANY_ROUTING_KEY_PROBES
+                  end,
+    check_write_permitted_on_routing_keys(DLX, RoutingKeys, User, AuthzContext).
+
+check_write_permitted_on_any_routing_key(XName, User, AuthzContext) ->
+    check_write_permitted_on_routing_keys(XName, ?ANY_ROUTING_KEY_PROBES, User, AuthzContext).
+
+check_write_permitted_on_routing_keys(#resource{} = XName, RoutingKeys, User, AuthzContext) ->
+    case rabbit_exchange:lookup(XName) of
+        {ok, X} ->
+            check_write_permitted_on_routing_keys(X, RoutingKeys, User, AuthzContext);
+        {error, not_found} ->
+            ok
+    end;
+check_write_permitted_on_routing_keys(#exchange{} = X, RoutingKeys, User, AuthzContext) ->
+    lists:foreach(
+      fun(RoutingKey) ->
+              check_topic_authorisation(X, User, RoutingKey, AuthzContext, write)
+      end, RoutingKeys).
+
+check_write_permitted_on_new_exchange_binding(
+  add, #binding{destination = #resource{kind = exchange} = XName} = Binding,
+  User, AuthzContext) ->
+    case rabbit_exchange:lookup(XName) of
+        {ok, #exchange{type = topic} = X} ->
+            case rabbit_binding:exists(Binding) of
+                true -> ok;
+                _ -> check_write_permitted_on_any_routing_key(X, User, AuthzContext)
             end;
         _ ->
             ok
-    end.
+    end;
+check_write_permitted_on_new_exchange_binding(_, _, _, _) ->
+    ok.
 
 check_read_permitted_on_topic(Resource, User, RoutingKey, AuthzContext) ->
     check_topic_authorisation(Resource, User, RoutingKey, AuthzContext, read).
@@ -1978,6 +2003,7 @@ binding_action_with_checks(
                        destination = DestinationName,
                        key = RoutingKey,
                        args = Arguments},
+    check_write_permitted_on_new_exchange_binding(Action, Binding, User, AuthzContext),
     binding_action(Action, Binding, Username, ConnPid).
 
 -spec binding_action(add | remove,
@@ -2803,7 +2829,7 @@ handle_method(#'exchange.declare'{exchange    = XNameBin,
                           [Type, AeKey, rabbit_misc:rs(ExchangeName)]);
                     AName     -> check_read_permitted(ExchangeName, User, AuthzContext),
                                  check_write_permitted(AName, User, AuthzContext),
-                                 ok
+                                 check_write_permitted_on_any_routing_key(AName, User, AuthzContext)
                 end,
                 case rabbit_exchange:declare(ExchangeName,
                                              CheckedType,

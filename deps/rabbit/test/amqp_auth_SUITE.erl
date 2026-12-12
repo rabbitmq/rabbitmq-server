@@ -71,11 +71,13 @@ groups() ->
        declare_exchange_alternate_exchange_allowed,
        declare_exchange_alternate_exchange_read,
        declare_exchange_alternate_exchange_write,
+       declare_exchange_alternate_exchange_topic_exchange,
        delete_exchange,
        declare_queue,
        declare_queue_dlx_queue,
        declare_queue_dlx_exchange,
        declare_queue_dlx_routing_key,
+       declare_queue_dlx_topic_exchange,
        declare_queue_vhost_queue_limit,
        delete_queue,
        purge_queue,
@@ -83,6 +85,8 @@ groups() ->
        bind_queue_destination,
        bind_exchange_source,
        bind_exchange_destination,
+       bind_exchange_destination_topic_exchange,
+       bind_exchange_destination_topic_exchange_existing,
        bind_to_topic_exchange,
        unbind_queue_source,
        unbind_queue_target,
@@ -749,6 +753,101 @@ declare_queue_dlx_routing_key(Config) ->
                  rabbitmq_amqp_client:declare_queue(LinkPair2, QName, Args(<<"public.orders">>))),
     {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair2, QName),
     ok = close_connection_sync(Conn2).
+
+declare_queue_dlx_topic_exchange(Config) ->
+    QName = <<"orders-dead-letters">>,
+    Args = #{arguments => #{<<"x-dead-letter-exchange">> => {utf8, <<"amq.topic">>}}},
+    forward_to_topic_exchange(
+      Config,
+      fun(LinkPair) ->
+              ok_or_error(rabbitmq_amqp_client:declare_queue(LinkPair, QName, Args))
+      end,
+      fun(LinkPair) ->
+              {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QName)
+      end).
+
+declare_exchange_alternate_exchange_topic_exchange(Config) ->
+    XName = <<"orders-unrouted">>,
+    XProps = #{arguments => #{<<"alternate-exchange">> => {utf8, <<"amq.topic">>}}},
+    forward_to_topic_exchange(
+      Config,
+      fun(LinkPair) ->
+              rabbitmq_amqp_client:declare_exchange(LinkPair, XName, XProps)
+      end,
+      fun(LinkPair) ->
+              ok = rabbitmq_amqp_client:delete_exchange(LinkPair, XName)
+      end).
+
+bind_exchange_destination_topic_exchange(Config) ->
+    SrcXName = <<"orders-relay">>,
+    forward_to_topic_exchange(
+      Config,
+      fun(LinkPair) ->
+              ok = rabbitmq_amqp_client:declare_exchange(LinkPair, SrcXName, #{}),
+              rabbitmq_amqp_client:bind_exchange(
+                LinkPair, <<"amq.topic">>, SrcXName, <<"key">>, #{})
+      end,
+      fun(LinkPair) ->
+              ok = rabbitmq_amqp_client:delete_exchange(LinkPair, SrcXName)
+      end).
+
+bind_exchange_destination_topic_exchange_existing(Config) ->
+    SrcXName = <<"orders-relay-existing">>,
+    ok = rabbit_ct_broker_helpers:set_full_permissions(
+           Config, ?config(test_user, Config), ?config(test_vhost, Config)),
+    {Conn1, _, LinkPair1} = init_pair(Config),
+    ok = rabbitmq_amqp_client:declare_exchange(LinkPair1, SrcXName, #{}),
+    ok = rabbitmq_amqp_client:bind_exchange(LinkPair1, <<"amq.topic">>, SrcXName, <<"key">>, #{}),
+    ok = close_connection_sync(Conn1),
+
+    ok = set_topic_permissions(Config, <<"amq.topic">>, <<"^public\\..*$">>, <<"^$">>),
+    {Conn2, _, LinkPair2} = init_pair(Config),
+    ?assertEqual(ok, rabbitmq_amqp_client:bind_exchange(
+                       LinkPair2, <<"amq.topic">>, SrcXName, <<"key">>, #{})),
+    ok = close_connection_sync(Conn2),
+
+    {Conn3, _, LinkPair3} = init_pair(Config),
+    ExpectedErr = error_unauthorized(
+                    <<"write access to topic '#' in exchange 'amq.topic' "
+                      "in vhost 'test vhost' refused for user 'test user'">>),
+    ?assertEqual({error, {session_ended, ExpectedErr}},
+                 rabbitmq_amqp_client:bind_exchange(
+                   LinkPair3, <<"amq.topic">>, SrcXName, <<"public.orders">>, #{})),
+    ok = close_connection_sync(Conn3),
+
+    {Conn4, _, LinkPair4} = init_pair(Config),
+    ok = rabbitmq_amqp_client:delete_exchange(LinkPair4, SrcXName),
+    ok = close_connection_sync(Conn4).
+
+forward_to_topic_exchange(Config, Declare, Delete) ->
+    User = ?config(test_user, Config),
+    Vhost = ?config(test_vhost, Config),
+    ok = rabbit_ct_broker_helpers:set_full_permissions(Config, User, Vhost),
+    ok = set_topic_permissions(Config, <<"amq.topic">>, <<"^public\\..*$">>, <<"^$">>),
+    {Conn1, _, LinkPair1} = init_pair(Config),
+    ExpectedErr = error_unauthorized(
+                    <<"write access to topic '#' in exchange 'amq.topic' "
+                      "in vhost 'test vhost' refused for user 'test user'">>),
+    ?assertEqual({error, {session_ended, ExpectedErr}}, Declare(LinkPair1)),
+    ok = close_connection_sync(Conn1),
+
+    ok = set_topic_permissions(Config, <<"amq.topic">>, <<".*">>, <<"^$">>),
+    {Conn2, _, LinkPair2} = init_pair(Config),
+    ?assertEqual(ok, Declare(LinkPair2)),
+    Delete(LinkPair2),
+    ok = close_connection_sync(Conn2),
+
+    ok = rpc(Config, rabbit_auth_backend_internal, clear_topic_permissions,
+             [User, Vhost, <<"acting-user">>]),
+    {Conn3, _, LinkPair3} = init_pair(Config),
+    ?assertEqual(ok, Declare(LinkPair3)),
+    Delete(LinkPair3),
+    ok = close_connection_sync(Conn3).
+
+ok_or_error({ok, _}) ->
+    ok;
+ok_or_error(Other) ->
+    Other.
 
 declare_queue_vhost_queue_limit(Config) ->
     QName = <<"🍿"/utf8>>,

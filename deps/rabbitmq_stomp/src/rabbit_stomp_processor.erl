@@ -1976,7 +1976,23 @@ check_dead_letter_exchange_access(QName = #resource{virtual_host = VHost},
               [Type, ?HEADER_X_DEAD_LETTER_EXCHANGE]);
         DLX ->
             ok = check_resource_access(User, QName, read, AuthzCtx),
-            ok = check_resource_access(User, DLX, write, AuthzCtx)
+            ok = check_resource_access(User, DLX, write, AuthzCtx),
+            RoutingKeys = case rabbit_misc:table_lookup(Args, ?HEADER_X_DEAD_LETTER_ROUTING_KEY) of
+                              {longstr, RK} -> [RK];
+                              _ -> ?ANY_ROUTING_KEY_PROBES
+                          end,
+            check_write_permitted_on_routing_keys(DLX, RoutingKeys, User, AuthzCtx)
+    end.
+
+check_write_permitted_on_routing_keys(XName, RoutingKeys, User, AuthzCtx) ->
+    case rabbit_exchange:lookup(XName) of
+        {ok, X} ->
+            lists:foreach(
+              fun(RoutingKey) ->
+                      check_topic_authorisation(X, User, RoutingKey, AuthzCtx, write)
+              end, RoutingKeys);
+        {error, not_found} ->
+            ok
     end.
 
 check_resource_access(User, Resource, Perm, Context) ->

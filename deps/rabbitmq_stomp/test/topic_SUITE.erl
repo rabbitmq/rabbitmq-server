@@ -29,6 +29,8 @@ all() ->
 groups() ->
     Tests = [
         publish_topic_authorisation,
+        dead_letter_topic_authorisation,
+        dead_letter_routing_key_topic_authorisation,
         subscribe_topic_authorisation,
         publish_topic_authorisation_regex_not_injected,
         subscribe_topic_authorisation_username_with_wildcard_word,
@@ -78,6 +80,7 @@ end_per_testcase(_TestCase, Config) ->
     Channel = ?config(amqp_channel, Config),
     Client = ?config(stomp_client, Config),
     rabbit_stomp_client:disconnect(Client),
+    #'queue.delete_ok'{} = amqp_channel:call(Channel, #'queue.delete'{queue = <<"dlx.permitted">>}),
     amqp_channel:close(Channel),
     amqp_connection:close(Connection),
     end_per_testcase0(Config).
@@ -127,6 +130,37 @@ publish_topic_authorisation(Config) ->
     {ok, _Client2, Hdrs2, _} = stomp_receive(ClientFoo, 'ERROR'),
     <<"access_refused">> = maps:get(<<"message">>, Hdrs2),
     ok.
+
+dead_letter_topic_authorisation(Config) ->
+    ClientFoo = ?config(client_foo, Config),
+    DlxHeader = {<<"x-dead-letter-exchange">>, <<"amq.topic">>},
+
+    rabbit_stomp_client:send(
+      ClientFoo, 'SEND', [{<<"destination">>, <<"/queue/dlx.permitted">>},
+                          {<<"receipt">>, <<"r1">>},
+                          DlxHeader,
+                          {<<"x-dead-letter-routing-key">>, <<"user.AuthorisedTopic">>}],
+      ["hello"]),
+    {ok, _, _, _} = stomp_receive(ClientFoo, 'RECEIPT'),
+
+    assert_dead_letter_refused(Config, [DlxHeader]).
+
+dead_letter_routing_key_topic_authorisation(Config) ->
+    assert_dead_letter_refused(
+      Config, [{<<"x-dead-letter-exchange">>, <<"amq.topic">>},
+               {<<"x-dead-letter-routing-key">>, <<"user.RestrictedTopic">>}]).
+
+assert_dead_letter_refused(Config, Headers) ->
+    ClientFoo = ?config(client_foo, Config),
+    rabbit_stomp_client:send(
+      ClientFoo, 'SEND', [{<<"destination">>, <<"/queue/dlx.refused">>} | Headers],
+      ["hello"]),
+    {ok, _, Hdrs, _} = stomp_receive(ClientFoo, 'ERROR'),
+    ?assertEqual(<<"access_refused">>, maps:get(<<"message">>, Hdrs)),
+    ?assertEqual({error, not_found},
+                 rabbit_ct_broker_helpers:rpc(
+                   Config, 0, rabbit_amqqueue, lookup,
+                   [rabbit_misc:r(<<"/">>, queue, <<"dlx.refused">>)])).
 
 subscribe_topic_authorisation(Config) ->
     ClientFoo = ?config(client_foo, Config),
