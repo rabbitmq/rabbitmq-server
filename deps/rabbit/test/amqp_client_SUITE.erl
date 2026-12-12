@@ -115,6 +115,7 @@ groups() ->
        single_active_consumer_drain_quorum_queue,
        detach_requeues_one_session_classic_queue,
        detach_requeues_one_session_quorum_queue,
+       detach_receiver_during_quorum_queue_delete,
        detach_requeues_drop_head_classic_queue,
        resource_alarm_before_session_begin,
        resource_alarm_after_session_begin,
@@ -4486,6 +4487,62 @@ detach_requeues_drop_head_classic_queue(Config) ->
     {ok, #{message_count := 1}} = rabbitmq_amqp_client:delete_queue(LinkPair, QName1),
     {ok, #{message_count := 0}} = rabbitmq_amqp_client:delete_queue(LinkPair, QName2),
     ok = close(Init).
+
+%% https://github.com/rabbitmq/rabbitmq-server/issues/18709
+detach_receiver_during_quorum_queue_delete(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    {_, Session, LinkPair} = Init = init(Config),
+    {ok, _} = rabbitmq_amqp_client:declare_queue(
+                LinkPair, QName,
+                #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>}}}),
+    Address = rabbitmq_amqp_address:queue(QName),
+    {ok, Receiver} = amqp10_client:attach_receiver_link(
+                       Session, <<"receiver">>, Address, unsettled),
+    receive {amqp10_event, {link, Receiver, attached}} -> ok
+    after 30000 -> ct:fail("missing attached")
+    end,
+
+    Leader = rpc(Config, erlang, whereis, [ra_name(QName)]),
+    ok = rpc(Config, sys, suspend, [Leader]),
+    Self = self(),
+    spawn(fun() ->
+                  {_, _, DeleteLinkPair} = DeleteInit = init(Config),
+                  Res = rabbitmq_amqp_client:delete_queue(DeleteLinkPair, QName),
+                  ok = close(DeleteInit),
+                  Self ! {delete, Res}
+          end),
+    ?awaitMatch(true,
+                has_leader_call(Config, Leader,
+                                fun({'$ra_cluster', delete, _}) -> true;
+                                   (_) -> false
+                                end),
+                30000),
+    ok = amqp10_client:detach_link(Receiver),
+    ?awaitMatch(true,
+                has_leader_call(Config, Leader,
+                                fun({'$usr', {checkout, _, remove, _}, _}) -> true;
+                                   (_) -> false
+                                end),
+                30000),
+    ok = rpc(Config, sys, resume, [Leader]),
+
+    receive {delete, DeleteRes} -> ?assertMatch({ok, _}, DeleteRes)
+    after 30000 -> ct:fail(no_delete_reply)
+    end,
+    receive {amqp10_event, {link, Receiver, {detached, normal}}} -> ok
+    after 30000 -> ct:fail("missing detached")
+    end,
+    {ok, _} = rabbitmq_amqp_client:declare_queue(LinkPair, QName, #{}),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
+    ok = close(Init).
+
+has_leader_call(Config, Pid, IsCmd) ->
+    {messages, Msgs} = rpc(Config, erlang, process_info, [Pid, messages]),
+    lists:any(fun({'$gen_call', _, {leader_call, {command, _, Cmd}}}) ->
+                      IsCmd(Cmd);
+                 (_) ->
+                      false
+              end, Msgs).
 
 detach_requeues_two_connections_classic_queue(Config) ->
     detach_requeues_two_connections(<<"classic">>, Config).
