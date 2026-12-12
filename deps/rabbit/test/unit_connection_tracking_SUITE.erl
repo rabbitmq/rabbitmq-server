@@ -36,6 +36,7 @@ groups() ->
           direct_connection_registration,
           amqpl_connection_registration,
           amqp_connection_registration,
+          killed_connection_is_untracked,
           channel_tracking_event_churn,
           tracking_handlers_survive_errors,
           channels_shut_down_only_for_amqpl_connections,
@@ -228,6 +229,7 @@ amqp_connection_registration(Config) ->
 
 %% With `rabbit_event` suspended, only a synchronous registration tracks the connection.
 connection_registration(Config, Open, Close) ->
+    ?awaitMatch({0, 0, []}, tracked_connections(Config, <<"/">>, <<"guest">>), ?TIMEOUT),
     ok = rabbit_ct_broker_helpers:rpc(Config, 0, sys, suspend, [rabbit_event]),
     try
         Conn = Open(),
@@ -250,6 +252,17 @@ connection_registration(Config, Open, Close) ->
     after
         ok = rabbit_ct_broker_helpers:rpc(Config, 0, meck, unload, [Mod])
     end.
+
+killed_connection_is_untracked(Config) ->
+    ?awaitMatch({0, 0, []}, tracked_connections(Config, <<"/">>, <<"guest">>), ?TIMEOUT),
+    _Conn = rabbit_ct_client_helpers:open_unmanaged_connection(Config),
+    {1, 1, [#tracked_connection{pid = Pid}]} = tracked_connections(Config, <<"/">>, <<"guest">>),
+    true = rabbit_ct_broker_helpers:rpc(Config, 0, erlang, exit, [Pid, kill]),
+    ?awaitMatch({0, 0, []},
+                begin
+                    ok = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_connection_tracking, gc, []),
+                    tracked_connections(Config, <<"/">>, <<"guest">>)
+                end, ?TIMEOUT).
 
 channel_tracking_event_churn(Config) ->
     User = atom_to_binary(?FUNCTION_NAME),
