@@ -103,6 +103,10 @@ end_per_testcase(manage_super_stream_max_partitions_infinity = TestCase, Config)
                                       [rabbitmq_stream, max_super_stream_partitions,
                                        ?TEST_MAX_SUPER_STREAM_PARTITIONS]),
     rabbit_ct_helpers:testcase_finished(Config, TestCase);
+end_per_testcase(route_on_recent_history_exchange = TestCase, Config) ->
+    ok = rabbit_ct_broker_helpers:disable_plugin(Config, 0,
+                                                 "rabbitmq_recent_history_exchange"),
+    rabbit_ct_helpers:testcase_finished(Config, TestCase);
 end_per_testcase(Testcase, Config) ->
     rabbit_ct_helpers:testcase_finished(Config, Testcase).
 
@@ -461,8 +465,6 @@ route_on_recent_history_exchange(Config) ->
         amqp_channel:call(Ch, #'queue.bind'{queue = Q,
                                             exchange = X,
                                             routing_key = <<"key">>}),
-    amqp_channel:cast(Ch, #'basic.publish'{routing_key = Q},
-                      #amqp_msg{payload = <<"hello">>}),
     rabbit_ct_helpers:await_condition(
       fun() ->
               #'queue.declare_ok'{message_count = N} =
