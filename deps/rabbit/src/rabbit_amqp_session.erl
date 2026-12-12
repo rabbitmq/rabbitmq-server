@@ -4331,7 +4331,7 @@ info_incoming_links(Links) ->
 info_incoming_link(Handle, LinkName, SndSettleMode, TargetAddress,
                    MaxMessageSize, DeliveryCount, Credit, UnconfirmedMessages) ->
     [{handle, Handle},
-     {link_name, LinkName},
+     {link_name, rabbit_misc:utf8_safe(LinkName)},
      {snd_settle_mode, SndSettleMode},
      {target_address, TargetAddress},
      {max_message_size, MaxMessageSize},
@@ -4375,7 +4375,7 @@ info_outgoing_link(Handle, LinkName, SourceAddress, QueueNameBin, SendSettled,
                    MaxMessageSize, Filter, DeliveryCount, Credit,
                    ConsumerTimeout) ->
     [{handle, Handle},
-     {link_name, LinkName},
+     {link_name, rabbit_misc:utf8_safe(LinkName)},
      {source_address, SourceAddress},
      {queue_name, QueueNameBin},
      {send_settled, SendSettled},
