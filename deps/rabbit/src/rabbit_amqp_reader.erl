@@ -1227,6 +1227,9 @@ i(connected_at, #v1{connection = #v1_connection{connected_at = Val}}) ->
     Val;
 i(name, #v1{connection = #v1_connection{name = Val}}) ->
     Val;
+i(container_id, #v1{connection = #v1_connection{container_id = Val}})
+  when is_binary(Val) ->
+    rabbit_misc:utf8_safe(Val);
 i(container_id, #v1{connection = #v1_connection{container_id = Val}}) ->
     Val;
 i(vhost, #v1{connection = #v1_connection{vhost = Val}}) ->

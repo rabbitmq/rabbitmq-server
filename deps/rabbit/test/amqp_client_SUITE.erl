@@ -212,6 +212,7 @@ groups() ->
        x_cc_annotation_queue,
        x_cc_annotation_null,
        non_utf8_names,
+       non_utf8_container_id_and_link_name,
        binding_arguments_size_limit,
        queue_arguments_size_limit,
        exchange_arguments_size_limit,
@@ -8450,6 +8451,17 @@ non_utf8_names(Config) ->
     ?assertMatch(#{subject := <<"400">>}, amqp10_msg:properties(XResp)),
     ?assertEqual([], rpc(Config, rabbit_amqqueue, list, [])),
 
+    {ok, _} = rabbitmq_amqp_client:declare_queue(LinkPair, <<"q">>, #{}),
+    {ok, BResp} = management_request(
+                    LinkPair,
+                    #{subject => <<"POST">>, to => <<"/bindings">>},
+                    {map, [{{utf8, <<"source">>}, {utf8, <<"amq.direct">>}},
+                           {{utf8, <<"destination_queue">>}, {utf8, <<"q">>}},
+                           {{utf8, <<"binding_key">>}, {utf8, <<255>>}},
+                           {{utf8, <<"arguments">>}, {map, []}}]}),
+    ?assertMatch(#{subject := <<"400">>}, amqp10_msg:properties(BResp)),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, <<"q">>),
+
     ValidName = <<"é"/utf8>>,
     {ok, _} = rabbitmq_amqp_client:declare_queue(LinkPair, ValidName, #{}),
     ok = rabbitmq_amqp_client:declare_exchange(LinkPair, ValidName, #{}),
@@ -8468,6 +8480,28 @@ non_utf8_names(Config) ->
     ?assertEqual([], rpc(Config, rabbit_amqqueue, list, [])),
 
     ok = close({Connection, Session, LinkPair}).
+
+non_utf8_container_id_and_link_name(Config) ->
+    OpnConf = maps:put(container_id, <<255>>, connection_config(Config)),
+    {ok, Connection} = amqp10_client:open_connection(OpnConf),
+    {ok, Session} = amqp10_client:begin_session_sync(Connection),
+    {ok, Sender} = amqp10_client:attach_sender_link(Session, <<255>>, null),
+    receive {amqp10_event, {link, Sender, attached}} -> ok
+    after 30000 -> ct:fail({missing_event, ?LINE})
+    end,
+    ContainerIds = [Id || [{container_id, Id}] <- rpc(Config, rabbit_networking,
+                                                      connection_info_all, [[container_id]])],
+    ?assert(lists:any(fun(<<"Not UTF-8, base64 is: ", _/binary>>) -> true;
+                         (_) -> false
+                      end, ContainerIds)),
+    LinkNames = [proplists:get_value(link_name, Link)
+                 || Pid <- rpc(Config, rabbit_amqp_session, list_local, []),
+                    {ok, Infos} <- [rpc(Config, rabbit_amqp_session, info, [Pid])],
+                    Link <- proplists:get_value(incoming_links, Infos)],
+    ?assert(lists:any(fun(<<"Not UTF-8, base64 is: ", _/binary>>) -> true;
+                         (_) -> false
+                      end, LinkNames)),
+    ok = amqp10_client:close_connection(Connection).
 
 queue_args_of_size(Type, Size) ->
     args_of_size([{<<"x-queue-type">>, longstr, Type}], Size).
