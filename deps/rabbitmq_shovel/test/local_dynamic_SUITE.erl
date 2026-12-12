@@ -40,6 +40,9 @@ groups() ->
                   local_to_local_simple_uri,
                   local_to_local_counters,
                   local_to_local_alarms,
+                  amqp091_to_local_message_too_large,
+                  amqp091_to_local_message_too_large_after_delete_after,
+                  local_to_local_message_too_large,
                   delete_after_duration_validation,
                   security_validation,
                   delete_after_duration_autodeletes,
@@ -312,6 +315,62 @@ local_to_local_alarms(Config) ->
               amqp10_expect_count(Sess, DestAddress, 1000)
       end).
 
+amqp091_to_local_message_too_large(Config) ->
+    Src = ?config(srcq, Config),
+    Dest = ?config(destq, Config),
+    AtLimit = binary:copy(<<"a">>, 999),
+    with_amqp10_session(
+      Config,
+      fun (Sess) ->
+              declare_and_publish(Sess, Src, [binary:copy(<<"x">>, 2000), AtLimit]),
+              with_max_message_size(
+                Config, 1000,
+                fun() ->
+                        shovel_test_utils:set_param(
+                          Config, ?PARAM, shovel_def(<<"amqp091">>, Src, Dest)),
+                        Msg = amqp10_expect_one(Sess, rabbitmq_amqp_address:queue(Dest)),
+                        ?assertEqual(<<AtLimit/binary, "1">>, amqp10_msg:body_bin(Msg)),
+                        amqp10_expect_empty(Sess, rabbitmq_amqp_address:queue(Src))
+                end)
+      end).
+
+amqp091_to_local_message_too_large_after_delete_after(Config) ->
+    Src = ?config(srcq, Config),
+    Dest = ?config(destq, Config),
+    with_amqp10_session(
+      Config,
+      fun (Sess) ->
+              declare_and_publish(Sess, Src, [<<"small">>, binary:copy(<<"x">>, 2000)]),
+              with_max_message_size(
+                Config, 1000,
+                fun() ->
+                        shovel_test_utils:set_param_nowait(
+                          Config, ?PARAM, [{<<"src-delete-after">>, 1} |
+                                           shovel_def(<<"amqp091">>, Src, Dest)]),
+                        await_autodelete(Config, ?PARAM),
+                        Msg = amqp10_expect_one(Sess, rabbitmq_amqp_address:queue(Dest)),
+                        ?assertEqual(<<"small1">>, amqp10_msg:body_bin(Msg)),
+                        Large = amqp10_expect_one(Sess, rabbitmq_amqp_address:queue(Src)),
+                        ?assertEqual(2001, byte_size(amqp10_msg:body_bin(Large)))
+                end)
+      end).
+
+local_to_local_message_too_large(Config) ->
+    Src = ?config(srcq, Config),
+    Dest = ?config(destq, Config),
+    with_amqp10_session(
+      Config,
+      fun (Sess) ->
+              declare_and_publish(Sess, Src, [binary:copy(<<"x">>, 2000), <<"small">>]),
+              with_max_message_size(
+                Config, 1000,
+                fun() ->
+                        shovel_test_utils:set_param(
+                          Config, ?PARAM, shovel_def(<<"local">>, Src, Dest)),
+                        amqp10_expect_count(Sess, rabbitmq_amqp_address:queue(Dest), 2)
+                end)
+      end).
+
 delete_after_duration_validation(Config) ->
     Src = ?config(srcq, Config),
     Dest = ?config(destq, Config),
@@ -510,6 +569,31 @@ delete_queue(Name, VHost) ->
             {ok, _} = rabbit_amqqueue:delete(Q, false, false, <<"dummy">>);
         _ ->
             ok
+    end.
+
+declare_and_publish(Sess, QName, Payloads) ->
+    amqp10_declare_queue(Sess, QName, #{}),
+    Address = rabbitmq_amqp_address:queue(QName),
+    [amqp10_publish(Sess, Address, Payload, 1) || Payload <- Payloads],
+    ok.
+
+shovel_def(SrcProtocol, Src, Dest) ->
+    [{<<"src-protocol">>, SrcProtocol},
+     {<<"src-queue">>, Src},
+     {<<"src-predeclared">>, true},
+     {<<"dest-protocol">>, <<"local">>},
+     {<<"dest-queue">>, Dest}].
+
+with_max_message_size(Config, MaxMessageSize, Fun) ->
+    Default = rabbit_ct_broker_helpers:rpc(Config, 0, persistent_term, get,
+                                           [max_message_size]),
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, persistent_term, put,
+                                      [max_message_size, MaxMessageSize]),
+    try
+        Fun()
+    after
+        ok = rabbit_ct_broker_helpers:rpc(Config, 0, persistent_term, put,
+                                          [max_message_size, Default])
     end.
 
 get_global_counters(Config) ->
