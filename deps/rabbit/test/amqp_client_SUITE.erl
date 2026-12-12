@@ -193,6 +193,18 @@ groups() ->
        x_cc_annotation_exchange_routing_key_empty,
        x_cc_annotation_queue,
        x_cc_annotation_null,
+<<<<<<< HEAD
+=======
+       non_utf8_names,
+<<<<<<< HEAD
+=======
+       non_utf8_container_id_and_link_name,
+       binding_arguments_size_limit,
+       queue_arguments_size_limit,
+       exchange_arguments_size_limit,
+       consumer_arguments_size_limit,
+>>>>>>> f7641c3 (AMQP 1.0: handle non-UTF-8 binding keys, container ids and link names)
+>>>>>>> 91b0a98 (AMQP 1.0: handle non-UTF-8 binding keys, container ids and link names)
        bad_x_cc_annotation_exchange,
        decimal_types,
        consumer_timeout_quorum_queue_policy,
@@ -7497,6 +7509,103 @@ x_cc_annotation_queue(Config) ->
     ok = end_session_sync(Session),
     ok = close_connection_sync(Connection).
 
+<<<<<<< HEAD
+=======
+non_utf8_names(Config) ->
+    {Connection, Session, LinkPair} = init(Config),
+    {ok, QResp} = management_request(
+                    LinkPair,
+                    #{subject => <<"PUT">>, to => <<"/queues/%FF">>},
+                    {map, []}),
+    ?assertMatch(#{subject := <<"400">>}, amqp10_msg:properties(QResp)),
+    {ok, XResp} = management_request(
+                    LinkPair,
+                    #{subject => <<"PUT">>, to => <<"/exchanges/%FF">>},
+                    {map, [{{utf8, <<"type">>}, {utf8, <<"direct">>}}]}),
+    ?assertMatch(#{subject := <<"400">>}, amqp10_msg:properties(XResp)),
+    ?assertEqual([], rpc(Config, rabbit_amqqueue, list, [])),
+
+    {ok, _} = rabbitmq_amqp_client:declare_queue(LinkPair, <<"q">>, #{}),
+    {ok, BResp} = management_request(
+                    LinkPair,
+                    #{subject => <<"POST">>, to => <<"/bindings">>},
+                    {map, [{{utf8, <<"source">>}, {utf8, <<"amq.direct">>}},
+                           {{utf8, <<"destination_queue">>}, {utf8, <<"q">>}},
+                           {{utf8, <<"binding_key">>}, {utf8, <<255>>}},
+                           {{utf8, <<"arguments">>}, {map, []}}]}),
+    ?assertMatch(#{subject := <<"400">>}, amqp10_msg:properties(BResp)),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, <<"q">>),
+
+    ValidName = <<"é"/utf8>>,
+    {ok, _} = rabbitmq_amqp_client:declare_queue(LinkPair, ValidName, #{}),
+    ok = rabbitmq_amqp_client:declare_exchange(LinkPair, ValidName, #{}),
+    ok = rabbitmq_amqp_client:delete_exchange(LinkPair, ValidName),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, ValidName),
+
+    %% A queue that already exists with an invalid name can still be deleted.
+    QName = rabbit_misc:r(<<"/">>, queue, <<255>>),
+    {new, _} = rpc(Config, rabbit_amqqueue, declare,
+                   [QName, true, false, [], none, <<"acting-user">>]),
+    {ok, DResp} = management_request(
+                    LinkPair,
+                    #{subject => <<"DELETE">>, to => <<"/queues/%FF">>},
+                    null),
+    ?assertMatch(#{subject := <<"200">>}, amqp10_msg:properties(DResp)),
+    ?assertEqual([], rpc(Config, rabbit_amqqueue, list, [])),
+
+    ok = close({Connection, Session, LinkPair}).
+
+<<<<<<< HEAD
+=======
+non_utf8_container_id_and_link_name(Config) ->
+    OpnConf = maps:put(container_id, <<255>>, connection_config(Config)),
+    {ok, Connection} = amqp10_client:open_connection(OpnConf),
+    {ok, Session} = amqp10_client:begin_session_sync(Connection),
+    {ok, Sender} = amqp10_client:attach_sender_link(Session, <<255>>, null),
+    receive {amqp10_event, {link, Sender, attached}} -> ok
+    after 30000 -> ct:fail({missing_event, ?LINE})
+    end,
+    ContainerIds = [Id || [{container_id, Id}] <- rpc(Config, rabbit_networking,
+                                                      connection_info_all, [[container_id]])],
+    ?assert(lists:any(fun(<<"Not UTF-8, base64 is: ", _/binary>>) -> true;
+                         (_) -> false
+                      end, ContainerIds)),
+    LinkNames = [proplists:get_value(link_name, Link)
+                 || Pid <- rpc(Config, rabbit_amqp_session, list_local, []),
+                    {ok, Infos} <- [rpc(Config, rabbit_amqp_session, info, [Pid])],
+                    Link <- proplists:get_value(incoming_links, Infos)],
+    ?assert(lists:any(fun(<<"Not UTF-8, base64 is: ", _/binary>>) -> true;
+                         (_) -> false
+                      end, LinkNames)),
+    ok = amqp10_client:close_connection(Connection).
+
+queue_args_of_size(Type, Size) ->
+    args_of_size([{<<"x-queue-type">>, longstr, Type}], Size).
+
+args_of_size(Table0, Size) ->
+    Table = fun(Pad) -> Table0 ++ [{<<"x-pad">>, longstr, Pad}] end,
+    Overhead = iolist_size(rabbit_binary_generator:generate_table(Table(<<>>))),
+    Pad = binary:copy(<<"a">>, Size - Overhead),
+    Size = iolist_size(rabbit_binary_generator:generate_table(Table(Pad))),
+    maps:from_list([{K, {utf8, V}} || {K, longstr, V} <- Table(Pad)]).
+
+>>>>>>> f7641c3 (AMQP 1.0: handle non-UTF-8 binding keys, container ids and link names)
+management_request(#link_pair{outgoing_link = OutgoingLink,
+                              incoming_link = IncomingLink},
+                   Props, Body) ->
+    MessageId = rand:bytes(8),
+    Request0 = amqp10_msg:new(<<>>, #'v1_0.amqp_value'{content = Body}, true),
+    Request = amqp10_msg:set_properties(
+                Props#{message_id => {binary, MessageId},
+                       reply_to => <<"$me">>}, Request0),
+    ok = amqp10_client:flow_link_credit(IncomingLink, 1, never),
+    ok = amqp10_client:send_msg(OutgoingLink, Request),
+    receive {amqp10_msg, IncomingLink, Response} ->
+                {ok, Response}
+    after 9000 -> ct:fail({missing_response, ?LINE})
+    end.
+
+>>>>>>> 91b0a98 (AMQP 1.0: handle non-UTF-8 binding keys, container ids and link names)
 %% Test that x-cc routing keys work together with target address 'null'
 x_cc_annotation_null(Config) ->
     QName1 = <<"queue 1">>,
