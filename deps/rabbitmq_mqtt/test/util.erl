@@ -29,7 +29,8 @@
          await_exit/1,
          await_exit/2,
          non_clean_sess_opts/0,
-         enable_plugin/2
+         enable_plugin/2,
+         qos0_registry_enabled/1
         ]).
 
 all_connection_pids(Config) ->
@@ -206,7 +207,21 @@ start_client(ClientId, Config, Node, AdditionalOpts) ->
     {ok, C} = emqtt:start_link(Options),
     {C, Connect}.
 
+%% Suites that force feature flags on init leave `rabbitmq_5.0.0' disabled,
+%% which the QoS 0 registry needs. It can't be enabled in mixed-version clusters.
 enable_plugin(Config, Plugin) ->
     Nodes = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
     [rabbit_ct_broker_helpers:enable_plugin(Config, Node, Plugin)
-     || Node <- Nodes].
+     || Node <- Nodes],
+    case Plugin of
+        rabbitmq_mqtt ->
+            _ = rabbit_ct_broker_helpers:enable_feature_flag(Config, ?QOS0_REGISTRY_FEATURE_FLAG),
+            ok;
+        _ ->
+            ok
+    end.
+
+qos0_registry_enabled(Config) ->
+    rabbit_ct_broker_helpers:is_feature_flag_enabled(Config, ?QOS0_REGISTRY_FEATURE_FLAG) andalso
+    rabbit_ct_broker_helpers:rpc(Config, 0, application, get_env,
+                                 [?APP_NAME, qos0_registry, true]) =/= false.

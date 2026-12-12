@@ -240,6 +240,44 @@ end}.
 {mapping, "mqtt.mailbox_soft_limit", "rabbitmq_mqtt.mailbox_soft_limit",
     [{datatype, {integer, non_negative}}]}.
 
+%% Whether QoS 0 subscriptions of sessions with a Session Expiry Interval of 0
+%% are kept in memory in the QoS 0 registry, instead of as queue metadata
+%% records and bindings in the metadata store. Applies to connections that
+%% subscribe afterwards.
+%%
+%% {qos0_registry, true},
+{mapping, "mqtt.qos0_registry", "rabbitmq_mqtt.qos0_registry",
+    [{datatype, boolean}]}.
+
+%% QoS 0 messages from publishers on other nodes are delivered by a pool of
+%% relay processes on the subscribers' node. A relay process is overloaded when
+%% it estimates that the messages in its mailbox take longer than
+%% qos0_relay_max_wait_ms to deliver, or when its mailbox holds more than half
+%% of qos0_relay_mailbox_hard_limit messages. While overloaded, it drops the
+%% messages of publishers that took at least their fair share of its time in
+%% the last second, and keeps delivering the messages of the other publishers.
+%% Above ten times qos0_relay_max_wait_ms, it also drops the messages of
+%% publishers that are new in the last second. Above
+%% qos0_relay_mailbox_hard_limit messages in its mailbox, it drops all
+%% messages. 0 disables a limit.
+%%
+%% {qos0_relay_max_wait_ms, 1000},
+%% {qos0_relay_mailbox_hard_limit, 100000},
+{mapping, "mqtt.qos0_relay_max_wait_ms", "rabbitmq_mqtt.qos0_relay_max_wait_ms",
+    [{datatype, {integer, non_negative}}]}.
+
+{mapping, "mqtt.qos0_relay_mailbox_hard_limit", "rabbitmq_mqtt.qos0_relay_mailbox_hard_limit",
+    [{datatype, {integer, non_negative}}]}.
+
+%% Number of relay processes. Defaults to twice the number of schedulers.
+%%
+%% {qos0_relay_pool_size, 16},
+{mapping, "mqtt.qos0_relay_pool_size", "rabbitmq_mqtt.qos0_relay_pool_size",
+    [{datatype, {integer, positive}}, {validators, ["qos0_relay_pool_size"]}]}.
+
+{validator, "qos0_relay_pool_size", "must be at most 1024",
+ fun(N) -> N =< 1024 end}.
+
 %% Maximum packet size
 
 {mapping, "mqtt.max_packet_size_unauthenticated", "rabbitmq_mqtt.max_packet_size_unauthenticated", [
@@ -251,6 +289,26 @@ end}.
 ]}.
 
 {mapping, "mqtt.max_topic_filters_per_packet", "rabbitmq_mqtt.max_topic_filters_per_packet", [
+    {datatype, {integer, positive}}
+]}.
+
+%% Maximum number of subscriptions of a session. A SUBSCRIBE for another topic
+%% filter fails with reason code 0x97 (Quota exceeded) in MQTT 5.0, and with
+%% 0x80 (Failure) in MQTT 3.1 and 3.1.1. Not set by default, so the number of
+%% subscriptions isn't limited.
+%%
+%% {max_subscriptions_per_session, 1000},
+{mapping, "mqtt.max_subscriptions_per_session", "rabbitmq_mqtt.max_subscriptions_per_session", [
+    {datatype, {integer, positive}}
+]}.
+
+%% Maximum number of topic levels of a topic filter in a SUBSCRIBE. A topic
+%% filter with more levels, or longer than 255 bytes (253 bytes for Sparkplug
+%% topic filters with sparkplug = true), fails with reason code 0x8F (Topic
+%% Filter invalid) in MQTT 5.0, and with 0x80 (Failure) in MQTT 3.1 and 3.1.1.
+%%
+%% {max_topic_filter_levels, 32},
+{mapping, "mqtt.max_topic_filter_levels", "rabbitmq_mqtt.max_topic_filter_levels", [
     {datatype, {integer, positive}}
 ]}.
 

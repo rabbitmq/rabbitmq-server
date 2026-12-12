@@ -283,3 +283,10 @@
                          post_enable =>
                          {rabbit_khepri, queue_target_projection_v2_post_enable}}
      }}).
+
+-rabbit_feature_flag(
+   {'rabbitmq_5.0.0',
+    #{desc          => "Allows rolling upgrades to 5.0.x",
+      stability     => stable,
+      depends_on    => ['rabbitmq_4.4.0']
+     }}).

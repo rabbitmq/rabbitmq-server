@@ -96,6 +96,24 @@ Label `dead_letter_strategy` can have value
 * `at_most_once` if queue's configured dead-lettered-exchange exists, or
 * `at_least_once` if queue type is `rabbit_quorum_queue` with configured `dead-letter-exchange` and `dead-letter-strategy` set to `at-least-once` and `overflow` set to `reject-publish`.
 
+#### MQTT global counters
+
+These metrics are about MQTT QoS 0 subscriptions of sessions with a Session Expiry Interval of 0,
+which each node keeps in memory instead of as queues and bindings.
+
+| Metric                                                      | Description                                                                                                  |
+| ---                                                         | ---                                                                                                          |
+| rabbitmq_global_mqtt_qos0_relay_messages_dropped_total      | Total number of QoS 0 messages that overloaded relay processes dropped                                       |
+| rabbitmq_global_mqtt_qos0_relay_messages_received_total     | Total number of QoS 0 messages that relay processes received from other nodes                                |
+| rabbitmq_global_mqtt_qos0_subscriptions                     | Current number of QoS 0 subscriptions of sessions with a Session Expiry Interval of 0                        |
+
+These metrics have label `queue_type` set to `rabbit_mqtt_qos0_queue`.
+Metric `rabbitmq_global_mqtt_qos0_relay_messages_dropped_total` also has label `reason`, which can have value
+* `fair` if the relay process was overloaded and the publisher of the message took at least its fair share of the relay process's time, or
+* `hard_limit` if the mailbox of the relay process held more messages than `mqtt.qos0_relay_mailbox_hard_limit`
+
+Messages that relay processes drop are also counted in `rabbitmq_global_messages_dead_lettered_maxlen_total`.
+
 #### Stream global counters
 
 These metrics are specific to the stream protocol.

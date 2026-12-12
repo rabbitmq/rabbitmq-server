@@ -13,6 +13,7 @@
          boot_step/0,
          init/1,
          init/2,
+         new/2,
          overview/0,
          prometheus_format/0,
          increase_protocol_counter/3,
@@ -199,6 +200,13 @@ init(Labels = #{queue_type := QueueType, dead_letter_strategy := DLS}, DeadLette
     _ = seshat:new_group(?MODULE),
     Counters = seshat:new(?MODULE, Labels, DeadLetterCounters, Labels),
     persistent_term:put({?MODULE, QueueType, DLS}, Counters).
+
+%% Counters that a plugin defines itself, exported with the other global
+%% counters. The labels identify the counters and can't be empty.
+-spec new(seshat:labels_map(), [seshat:field_spec()]) -> counters:counters_ref().
+new(Labels, Fields) when map_size(Labels) > 0 ->
+    _ = seshat:new_group(?MODULE),
+    seshat:new(?MODULE, Labels, Fields, Labels).
 
 overview() ->
     seshat:counters(?MODULE).
