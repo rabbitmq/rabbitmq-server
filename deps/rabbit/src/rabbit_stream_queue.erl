@@ -98,10 +98,8 @@
                  last_consumed_offset :: non_neg_integer(),
                  log :: undefined | osiris_log:state(),
                  chunk_iterator :: undefined | osiris_log:chunk_iterator(),
-                 %% These messages were already read ahead from the Osiris log,
-                 %% were part of an uncompressed sub batch, and are buffered in
-                 %% reversed order until the consumer has more credits to consume them.
-                 buffer_msgs_rev = [] :: [rabbit_amqqueue:qmsg()],
+                 sub_batch :: undefined |
+                              {osiris:offset(), NumLeft :: non_neg_integer(), binary()},
                  filter :: rabbit_amqp_filter:expression(),
                  %% Number of consecutive messages for which the filter evaluated to false
                  unmatched = 0 :: non_neg_integer(),
@@ -1362,49 +1360,28 @@ stream_entries(QName, Name, CTag, LocalPid,
         false ->
             {Str0, []}
     end;
-stream_entries(QName, Name, CTag, LocalPid,
-               #stream{delivery_count = DC,
-                       credit = Credit,
-                       buffer_msgs_rev = Buf0,
-                       last_consumed_offset = LastOff} = Str0)
-  when Credit > 0 andalso Buf0 =/= [] ->
-    BufLen = length(Buf0),
-    case Credit =< BufLen of
-        true ->
-            %% Entire credit worth of messages can be served from the buffer.
-            {Buf, BufMsgsRev} = lists:split(BufLen - Credit, Buf0),
-            {Str0#stream{delivery_count = delivery_count_add(DC, Credit),
-                         credit = 0,
-                         buffer_msgs_rev = Buf,
-                         last_consumed_offset = LastOff + Credit},
-             lists:reverse(BufMsgsRev)};
-        false ->
-            Str = Str0#stream{delivery_count = delivery_count_add(DC, BufLen),
-                              credit = Credit - BufLen,
-                              buffer_msgs_rev = [],
-                              last_consumed_offset = LastOff + BufLen},
-            stream_entries(QName, Name, CTag, LocalPid, Str, Buf0)
-    end;
 stream_entries(QName, Name, CTag, LocalPid, Str) ->
     stream_entries(QName, Name, CTag, LocalPid, Str, []).
 
 stream_entries(_, _, _, _, #stream{credit = Credit} = Str, Acc)
   when Credit < 1 ->
     {Str, lists:reverse(Acc)};
+stream_entries(QName, _, CTag, _,
+               #stream{sub_batch = {_, _, _},
+                       unmatched = Unmatched} = Str, Acc)
+  when Unmatched > ?UNMATCHED_THRESHOLD ->
+    pause_filtering(QName, CTag, Str, Acc);
+stream_entries(QName, Name, CTag, LocalPid,
+               #stream{sub_batch = {Offset, NumLeft, Records}} = Str0, Acc0) ->
+    {Str, Acc} = parse_uncompressed_subbatch(Records, Offset, NumLeft, QName,
+                                             Name, LocalPid, Str0, Acc0),
+    stream_entries(QName, Name, CTag, LocalPid, Str, Acc);
 stream_entries(QName, Name, CTag, LocalPid,
                #stream{chunk_iterator = Iter0,
-                       delivery_count = DC,
-                       credit = Credit,
-                       start_offset = StartOffset,
-                       filter = Filter,
                        unmatched = Unmatched} = Str0, Acc0) ->
     case osiris_log:iterator_next(Iter0) of
         end_of_chunk when Unmatched > ?UNMATCHED_THRESHOLD ->
-            %% Pause filtering temporariliy for two reasons:
-            %% 1. Process Erlang messages in our mailbox to avoid blocking other links
-            %% 2. Send matched messages to the receiver as soon as possible
-            gen_server:cast(self(), queue_event(QName, {resume_filtering, CTag})),
-            {Str0#stream{filtering_paused = true}, lists:reverse(Acc0)};
+            pause_filtering(QName, CTag, Str0, Acc0);
         end_of_chunk ->
             case chunk_iterator(Str0, LocalPid, Iter0) of
                 {ok, Str} ->
@@ -1414,60 +1391,49 @@ stream_entries(QName, Name, CTag, LocalPid,
             end;
         {{Offset, Entry}, Iter} ->
             {Str, Acc} = case Entry of
-                             {batch, _NumRecords, 0, _Len, BatchedEntries} ->
-                                 {MsgsRev, NumMsgs, U} = parse_uncompressed_subbatch(
-                                                           BatchedEntries, Offset, StartOffset,
-                                                           QName, Name, LocalPid, Filter,
-                                                           {[], 0, Unmatched}),
-                                 case Credit >= NumMsgs of
-                                     true ->
-                                         {Str0#stream{chunk_iterator = Iter,
-                                                      delivery_count = delivery_count_add(DC, NumMsgs),
-                                                      credit = Credit - NumMsgs,
-                                                      last_consumed_offset = Offset + NumMsgs - 1,
-                                                      unmatched = U},
-                                          MsgsRev ++ Acc0};
-                                     false ->
-                                         %% Consumer doesn't have sufficient credit.
-                                         %% Buffer the remaining messages.
-                                         [] = Str0#stream.buffer_msgs_rev, % assertion
-                                         {Buf, MsgsRev1} = lists:split(NumMsgs - Credit, MsgsRev),
-                                         {Str0#stream{chunk_iterator = Iter,
-                                                      delivery_count = delivery_count_add(DC, Credit),
-                                                      credit = 0,
-                                                      buffer_msgs_rev = Buf,
-                                                      last_consumed_offset = Offset + Credit - 1,
-                                                      unmatched = U},
-                                          MsgsRev1 ++ Acc0}
-                                 end;
+                             {batch, NumRecords, 0, _Len, BatchedEntries} ->
+                                 {Str0#stream{chunk_iterator = Iter,
+                                              sub_batch = {Offset, NumRecords, BatchedEntries}},
+                                  Acc0};
                              {batch, _, _CompressionType, _, _} ->
                                  %% Skip compressed sub batch.
                                  %% It can only be consumed by Stream protocol clients.
                                  {Str0#stream{chunk_iterator = Iter}, Acc0};
                              _SimpleEntry ->
-                                 case Offset >= StartOffset of
-                                     true ->
-                                         case entry_to_msg(Entry, Offset, QName,
-                                                           Name, LocalPid, Filter) of
-                                             none ->
-                                                 {Str0#stream{chunk_iterator = Iter,
-                                                              last_consumed_offset = Offset,
-                                                              unmatched = Unmatched + 1},
-                                                  Acc0};
-                                             Msg ->
-                                                 {Str0#stream{chunk_iterator = Iter,
-                                                              delivery_count = delivery_count_add(DC, 1),
-                                                              credit = Credit - 1,
-                                                              last_consumed_offset = Offset,
-                                                              unmatched = 0},
-                                                  [Msg | Acc0]}
-                                         end;
-                                     false ->
-                                         {Str0#stream{chunk_iterator = Iter}, Acc0}
-                                 end
+                                 entry(Entry, Offset, QName, Name, LocalPid,
+                                       Str0#stream{chunk_iterator = Iter}, Acc0)
                          end,
             stream_entries(QName, Name, CTag, LocalPid, Str, Acc)
     end.
+
+entry(Entry, Offset, QName, Name, LocalPid,
+      #stream{delivery_count = DC,
+              credit = Credit,
+              start_offset = StartOffset,
+              filter = Filter,
+              unmatched = Unmatched} = Str, Acc)
+  when Offset >= StartOffset ->
+    case entry_to_msg(Entry, Offset, QName, Name, LocalPid, Filter) of
+        none ->
+            {Str#stream{last_consumed_offset = Offset,
+                        unmatched = Unmatched + 1},
+             Acc};
+        Msg ->
+            {Str#stream{delivery_count = delivery_count_add(DC, 1),
+                        credit = Credit - 1,
+                        last_consumed_offset = Offset,
+                        unmatched = 0},
+             [Msg | Acc]}
+    end;
+entry(_Entry, _Offset, _QName, _Name, _LocalPid, Str, Acc) ->
+    {Str, Acc}.
+
+%% Pause filtering temporarily for two reasons:
+%% 1. Process Erlang messages in our mailbox to avoid blocking other links
+%% 2. Send matched messages to the receiver as soon as possible
+pause_filtering(QName, CTag, Str, Acc) ->
+    gen_server:cast(self(), queue_event(QName, {resume_filtering, CTag})),
+    {Str#stream{filtering_paused = true}, lists:reverse(Acc)}.
 
 chunk_iterator(#stream{credit = Credit,
                        listening_offset = LOffs,
@@ -1490,28 +1456,27 @@ chunk_iterator(#stream{credit = Credit,
     end.
 
 %% Deliver each record of an uncompressed sub batch individually.
-parse_uncompressed_subbatch(
-  <<>>, _Offset, _StartOffset, _QName, _Name, _LocalPid, _Filter, Acc) ->
-    Acc;
+parse_uncompressed_subbatch(Records, Offset, NumLeft, _QName, _Name, _LocalPid,
+                            #stream{credit = Credit,
+                                    unmatched = Unmatched} = Str, Acc)
+  when NumLeft > 0 andalso
+       (Credit < 1 orelse Unmatched > ?UNMATCHED_THRESHOLD) ->
+    {Str#stream{sub_batch = {Offset, NumLeft, Records}}, Acc};
 parse_uncompressed_subbatch(
   <<0:1, %% simple entry
     Len:31/unsigned,
     Entry:Len/binary,
     Rem/binary>>,
-  Offset, StartOffset, QName, Name, LocalPid, Filter, Acc0 = {AccList, AccCount, Unmatched}) ->
-    Acc = case Offset >= StartOffset of
-              true ->
-                  case entry_to_msg(Entry, Offset, QName, Name, LocalPid, Filter) of
-                      none ->
-                          setelement(3, Acc0, Unmatched + 1);
-                      Msg ->
-                          {[Msg | AccList], AccCount + 1, 0}
-                  end;
-              false ->
-                  Acc0
-          end,
-    parse_uncompressed_subbatch(Rem, Offset + 1, StartOffset, QName,
-                                Name, LocalPid, Filter, Acc).
+  Offset, NumLeft, QName, Name, LocalPid, Str0, Acc0)
+  when NumLeft > 0 ->
+    {Str, Acc} = entry(Entry, Offset, QName, Name, LocalPid, Str0, Acc0),
+    parse_uncompressed_subbatch(Rem, Offset + 1, NumLeft - 1, QName, Name,
+                                LocalPid, Str, Acc);
+%% Osiris assigns offsets by the declared record count, so records beyond it
+%% and records with invalid framing are skipped.
+parse_uncompressed_subbatch(_Records, _Offset, _NumLeft, _QName, _Name, _LocalPid,
+                            Str, Acc) ->
+    {Str#stream{sub_batch = undefined}, Acc}.
 
 entry_to_msg(Entry, Offset, #resource{kind = queue, name = QName},
              Name, LocalPid, Filter) ->
