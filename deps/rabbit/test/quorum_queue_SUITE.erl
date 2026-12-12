@@ -202,6 +202,7 @@ all_tests() ->
      declare_invalid_arg_3,
      declare_invalid_consumer_timeout,
      declare_invalid_consumer_disconnected_timeout,
+     declare_invalid_acquired_limit,
      relaxed_argument_equivalence_checks_on_qq_redeclare,
      consume_invalid_arg_1,
      consume_invalid_arg_2,
@@ -248,6 +249,8 @@ all_tests() ->
      subscribe_redelivery_policy,
      delivery_limit_policy_update,
      subscribe_redelivery_limit_with_dead_letter,
+     acquired_limit_nack,
+     acquired_limit_policy,
      purge,
      consumer_metrics,
      invalid_policy,
@@ -268,6 +271,7 @@ all_tests() ->
      cancel_consumer_gh_12424,
      queue_declare_passive_consumer_count,
      cancel_and_consume_with_same_tag,
+     single_active_cancel_and_consume_with_same_tag,
      validate_messages_on_queue,
      amqpl_headers,
      priority_queue_fifo,
@@ -461,6 +465,9 @@ init_per_testcase(Testcase, Config) ->
         leader_health_check_node_without_replica when IsMixed ->
             {skip, "leader_health_check_node_without_replica isn't mixed "
              "versions compatible"};
+        single_active_cancel_and_consume_with_same_tag when IsMixed ->
+            {skip, "single_active_cancel_and_consume_with_same_tag needs "
+             "quorum queue machine version 10"};
         leadership_takeover when not SameKhepriMacVers ->
             {skip, "leadership_takeover will fail with a mix of Khepri state "
              "machine versions"};
@@ -665,6 +672,17 @@ declare_invalid_consumer_disconnected_timeout(Config) ->
        {{shutdown, {server_initiated_close, 406, _}}, _},
        declare(Ch, Q, [{<<"x-queue-type">>, longstr, <<"quorum">>},
                        {<<"x-consumer-disconnected-timeout">>, long, -1}])).
+
+declare_invalid_acquired_limit(Config) ->
+    check_quorum_queues_v10_compat(Config),
+    Server = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
+    Ch = rabbit_ct_client_helpers:open_channel(Config, Server),
+    Q = ?config(queue_name, Config),
+
+    ?assertExit(
+       {{shutdown, {server_initiated_close, 406, _}}, _},
+       declare(Ch, Q, [{<<"x-queue-type">>, longstr, <<"quorum">>},
+                       {<<"x-acquired-limit">>, long, -1}])).
 
 
 relaxed_argument_equivalence_checks_on_qq_redeclare(Config) ->
@@ -4016,6 +4034,7 @@ delete_member(Config) ->
     ?assertEqual({'queue.declare_ok', QQ, 0, 0},
                  declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>}])),
     ?awaitMatch(NServers, count_online_nodes(Server, <<"/">>, QQ), ?DEFAULT_AWAIT),
+    await_cluster_change_permitted(Server, QQ),
     ?assertEqual(ok,
                  rpc:call(Server, rabbit_queue_type_ra, delete_member,
                           [<<"/">>, QQ, Server])).
@@ -4028,6 +4047,7 @@ delete_member_not_a_member(Config) ->
     ?assertEqual({'queue.declare_ok', QQ, 0, 0},
                  declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>}])),
     ?awaitMatch(NServers, count_online_nodes(Server, <<"/">>, QQ), ?DEFAULT_AWAIT),
+    await_cluster_change_permitted(Server, QQ),
     ?assertEqual(ok,
                  rpc:call(Server, rabbit_queue_type_ra, delete_member,
                           [<<"/">>, QQ, Server])),
@@ -4053,6 +4073,7 @@ delete_member_member_already_deleted_(Config) ->
     ?assertEqual({'queue.declare_ok', QQ, 0, 0},
                  declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>}])),
     ?awaitMatch(NServers, count_online_nodes(Server, <<"/">>, QQ), ?DEFAULT_AWAIT),
+    await_cluster_change_permitted(Server, QQ),
     ServerId = {RaName, Server},
     ServerId2 = {RaName, Server2},
     %% use are APU directory to simulate situation where the ra:remove_server/2
@@ -4156,6 +4177,7 @@ delete_member_during_node_down(Config) ->
     ?assertEqual({'queue.declare_ok', QQ, 0, 0},
                  declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>}])),
     ?awaitMatch(2, count_online_nodes(Server, <<"/">>, QQ), ?DEFAULT_AWAIT),
+    await_cluster_change_permitted(Server, QQ),
     ?assertEqual(ok, rpc:call(Server, rabbit_quorum_queue, delete_member,
                               [<<"/">>, QQ, Remove])),
 
@@ -6003,6 +6025,82 @@ subscribe_redelivery_limit_with_dead_letter(Config) ->
     wait_for_messages(Config, [[QQ, <<"0">>, <<"0">>, <<"0">>]]),
     wait_for_messages(Config, [[DLX, <<"1">>, <<"1">>, <<"0">>]]).
 
+acquired_limit_nack(Config) ->
+    check_quorum_queues_v10_compat(Config),
+    [Server | _] = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+
+    Ch = rabbit_ct_client_helpers:open_channel(Config, Server),
+    QQ = ?config(queue_name, Config),
+    DLX = <<"acquired_limit_nack_dlx">>,
+    ?assertEqual({'queue.declare_ok', QQ, 0, 0},
+                 declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>},
+                                  {<<"x-delivery-limit">>, long, -1},
+                                  {<<"x-acquired-limit">>, long, 1},
+                                  {<<"x-dead-letter-exchange">>, longstr, <<>>},
+                                  {<<"x-dead-letter-routing-key">>, longstr, DLX}
+                                 ])),
+    ?assertEqual({'queue.declare_ok', DLX, 0, 0},
+                 declare(Ch, DLX, [{<<"x-queue-type">>, longstr, <<"quorum">>}])),
+
+    publish(Ch, QQ),
+    wait_for_messages(Config, [[QQ, <<"1">>, <<"1">>, <<"0">>]]),
+    {#'basic.get_ok'{delivery_tag = DTag1,
+                     redelivered = false}, _} = basic_get(Ch, QQ, false, 300),
+    amqp_channel:cast(Ch, #'basic.nack'{delivery_tag = DTag1,
+                                        requeue = true}),
+    {#'basic.get_ok'{delivery_tag = DTag2,
+                     redelivered = true}, _} = basic_get(Ch, QQ, false, 300),
+    amqp_channel:cast(Ch, #'basic.nack'{delivery_tag = DTag2,
+                                        requeue = true}),
+
+    wait_for_messages(Config, [[QQ, <<"0">>, <<"0">>, <<"0">>]]),
+    wait_for_messages(Config, [[DLX, <<"1">>, <<"1">>, <<"0">>]]),
+    {#'basic.get_ok'{}, #amqp_msg{props = #'P_basic'{headers = H}}} =
+        basic_get(Ch, DLX, true, 300),
+    ?assertEqual({<<"x-first-death-reason">>, longstr, <<"delivery_limit">>},
+                 rabbit_basic:header(<<"x-first-death-reason">>, H)).
+
+acquired_limit_policy(Config) ->
+    check_quorum_queues_v10_compat(Config),
+    [Server | _] = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+
+    Ch = rabbit_ct_client_helpers:open_channel(Config, Server),
+    QQ = ?config(queue_name, Config),
+    ?assertEqual({'queue.declare_ok', QQ, 0, 0},
+                 declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>},
+                                  {<<"x-acquired-limit">>, long, 5}])),
+    RaName = ra_name(QQ),
+    ?awaitMatch({ok, #{machine := #{config := #{acquired_limit := 5}}}, _},
+                rpc:call(Server, ra, member_overview, [RaName]),
+                ?DEFAULT_AWAIT),
+
+    PolicyName = <<"acquired-limit-test">>,
+    ok = rabbit_ct_broker_helpers:set_policy(
+           Config, 0, PolicyName, QQ, <<"queues">>,
+           [{<<"acquired-limit">>, 2}]),
+    ?awaitMatch({ok, #{machine := #{config := #{acquired_limit := 2}}}, _},
+                rpc:call(Server, ra, member_overview, [RaName]),
+                ?DEFAULT_AWAIT),
+
+    ok = rabbit_ct_broker_helpers:set_policy(
+           Config, 0, PolicyName, QQ, <<"queues">>,
+           [{<<"acquired-limit">>, 10}]),
+    ?awaitMatch({ok, #{machine := #{config := #{acquired_limit := 5}}}, _},
+                rpc:call(Server, ra, member_overview, [RaName]),
+                ?DEFAULT_AWAIT),
+
+    ok = rabbit_ct_broker_helpers:set_policy(
+           Config, 0, PolicyName, QQ, <<"queues">>,
+           [{<<"acquired-limit">>, 1}]),
+    ?awaitMatch({ok, #{machine := #{config := #{acquired_limit := 1}}}, _},
+                rpc:call(Server, ra, member_overview, [RaName]),
+                ?DEFAULT_AWAIT),
+
+    ok = rabbit_ct_broker_helpers:clear_policy(Config, 0, PolicyName),
+    ?awaitMatch({ok, #{machine := #{config := #{acquired_limit := 5}}}, _},
+                rpc:call(Server, ra, member_overview, [RaName]),
+                ?DEFAULT_AWAIT).
+
 consume_redelivery_count(Config) ->
     [Server | _] = Servers = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
 
@@ -7030,6 +7128,53 @@ cancel_and_consume_with_same_tag(Config) ->
 
     ok.
 
+single_active_cancel_and_consume_with_same_tag(Config) ->
+    QQ = ?config(queue_name, Config),
+    Server = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
+    ChA = rabbit_ct_client_helpers:open_channel(Config, Server),
+    ChB = rabbit_ct_client_helpers:open_channel(Config, Server),
+    Args = [{<<"x-queue-type">>, longstr, <<"quorum">>},
+            {<<"x-single-active-consumer">>, bool, true}],
+    ?assertEqual({'queue.declare_ok', QQ, 0, 0}, declare(ChA, QQ, Args)),
+    Priority = [{<<"x-priority">>, long, 10}],
+    ok = publish(ChA, QQ, <<"msg1">>),
+    ok = subscribe(ChA, QQ, false, <<"a">>, Priority),
+    DeliveryTag = receive
+                      {#'basic.deliver'{consumer_tag = <<"a">>,
+                                        delivery_tag = D},
+                       #amqp_msg{payload = <<"msg1">>}} ->
+                          D
+                  after ?TIMEOUT ->
+                            flush(100),
+                            ct:fail("basic.deliver timeout")
+                  end,
+    ok = subscribe(ChB, QQ, false, <<"b">>, []),
+    #'basic.cancel_ok'{} =
+        amqp_channel:call(ChA, #'basic.cancel'{consumer_tag = <<"a">>}),
+    ok = subscribe(ChA, QQ, false, <<"a">>, Priority),
+    ok = publish(ChA, QQ, <<"msg2">>),
+    receive
+        {#'basic.deliver'{consumer_tag = <<"a">>},
+         #amqp_msg{payload = <<"msg2">>}} ->
+            ok
+    after ?TIMEOUT ->
+              flush(100),
+              ct:fail("basic.deliver timeout 2")
+    end,
+    amqp_channel:cast(ChA, #'basic.ack'{delivery_tag = DeliveryTag}),
+    ok = rabbit_ct_client_helpers:close_channel(ChA),
+    receive
+        {#'basic.deliver'{consumer_tag = <<"b">>,
+                          delivery_tag = DeliveryTagB,
+                          redelivered = true},
+         #amqp_msg{payload = <<"msg2">>}} ->
+            amqp_channel:cast(ChB, #'basic.ack'{delivery_tag = DeliveryTagB})
+    after ?TIMEOUT ->
+              flush(100),
+              ct:fail("basic.deliver timeout 3")
+    end,
+    wait_for_messages(Config, [[QQ, <<"0">>, <<"0">>, <<"0">>]]).
+
 validate_messages_on_queue(Config) ->
     QQ = ?config(queue_name, Config),
     Server = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
@@ -7840,6 +7985,26 @@ count_online_nodes(Server, VHost, Q0) ->
     Info = rpc:call(Server, rabbit_quorum_queue, infos, [QNameRes, [online]]),
     length(proplists:get_value(online, Info, [])).
 
+%% A new leader rejects membership changes until it has committed an entry
+%% in its term.
+await_cluster_change_permitted(Server, QQ) ->
+    RaName = ra_name(QQ),
+    rabbit_ct_helpers:await_condition(
+      fun() ->
+              case rpc:call(Server, ra, members, [{RaName, Server}]) of
+                  {ok, _, {_, LeaderNode} = Leader} ->
+                      case rpc:call(LeaderNode, ra, member_overview, [Leader]) of
+                          {ok, #{leader_id := Leader,
+                                 cluster_change_permitted := true}, _} ->
+                              true;
+                          _ ->
+                              false
+                      end;
+                  _ ->
+                      false
+              end
+      end).
+
 %% Delayed retry tests
 
 delayed_retry_disabled(Config) ->
@@ -8416,6 +8581,9 @@ check_quorum_queues_v8_compat(Config) ->
 
 check_quorum_queues_v9_compat(Config) ->
     check_quorum_queues_vn_compat(9, Config).
+
+check_quorum_queues_v10_compat(Config) ->
+    check_quorum_queues_vn_compat(10, Config).
 
 min_mac_version(Config) ->
     Nodes = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),

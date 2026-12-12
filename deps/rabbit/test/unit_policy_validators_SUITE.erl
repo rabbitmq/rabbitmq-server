@@ -31,6 +31,7 @@ groups() ->
           max_length_bytes,
           max_in_memory_length,
           delivery_limit,
+          acquired_limit,
           classic_queue_lazy_mode,
           length_limit_overflow_mode,
           stream_max_segment_size_bytes,
@@ -103,6 +104,9 @@ max_in_memory_length(_Config) ->
 
 delivery_limit(_Config) ->
     requires_integer_value(<<"delivery-limit">>).
+
+acquired_limit(_Config) ->
+    requires_non_negative_integer_value(<<"acquired-limit">>).
 
 classic_queue_lazy_mode(_Config) ->
     test_valid_and_invalid_values(<<"queue-mode">>,

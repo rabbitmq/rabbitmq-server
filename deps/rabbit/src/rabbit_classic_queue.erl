@@ -61,7 +61,12 @@
          info/2,
          state_info/1,
          capabilities/0,
-         notify_decorators/1
+         notify_decorators/1,
+         discharge_txn/4,
+         prepare_txn/3,
+         txn_pending/2,
+         txn_info/2,
+         holds_txn_work/1
          ]).
 
 -export([delete_crashed/1,
@@ -71,6 +76,8 @@
 
 -export([confirm_to_sender/3,
          send_rejection/3,
+         send_txn_event/3,
+         resolve_txns/2,
          deliver_to_consumer/5,
          send_credit_reply/7]).
 
@@ -338,6 +345,10 @@ cancel(Q, Spec, State) ->
 -spec settle(rabbit_amqqueue:name(), rabbit_queue_type:settle_op(),
              rabbit_types:ctag(), [non_neg_integer()], state()) ->
     {state(), rabbit_queue_type:actions()}.
+settle(_QName, {txn, TxnId, Correlation, Op}, CTag, MsgIds, State = #?STATE{pid = Pid}) ->
+    Arg = {txn_settle, TxnId, Correlation, Op, CTag, MsgIds, self()},
+    delegate:invoke_no_result(Pid, {gen_server2, cast, [Arg]}),
+    {State, []};
 settle(QName, Op, CTag, MsgIds, State) ->
     case rabbit_feature_flags:is_enabled('rabbitmq_4.3.0') of
         true -> settle_43(QName, Op, CTag, MsgIds, State);
@@ -472,7 +483,12 @@ deliver(Qs0, Msg0, Options) ->
             ok;
         noflow -> ok
     end,
-    MMsg = {deliver, Delivery, false},
+    MMsg = case Options of
+               #{txn_id := TxnId} ->
+                   {txn_deliver, TxnId, Delivery};
+               _ ->
+                   {deliver, Delivery, false}
+           end,
     delegate:invoke_no_result(MPids, {gen_server2, cast, [MMsg]}),
     {Qs, []}.
 
@@ -643,7 +659,8 @@ capabilities() ->
                                <<"max-age">>, <<"stream-max-segment-size-bytes">>,
                                <<"initial-cluster-size">>,
                                %% Quorum policies
-                               <<"delivery-limit">>, <<"dead-letter-strategy">>,
+                               <<"delivery-limit">>, <<"acquired-limit">>,
+                               <<"dead-letter-strategy">>,
                                <<"max-in-memory-length">>, <<"max-in-memory-bytes">>, <<"target-group-size">>,
                                %% JMS policies
                                <<"selector-fields">>,
@@ -659,7 +676,8 @@ capabilities() ->
       rebalance_module => undefined,
       can_redeliver => false,
       is_replicable => false,
-      distribution_modes => [move]
+      distribution_modes => [move],
+      transactions => true
      }.
 
 notify_decorators(Q) when ?is_amqqueue(Q) ->
@@ -744,6 +762,89 @@ send_credit_reply(Pid, QName, Ctag, DeliveryCount, Credit, Avail, Drain) ->
                   {credit_reply, Ctag, DeliveryCount, Credit, Avail, Drain}
           end,
     send_queue_event(Pid, QName, Evt).
+
+send_txn_event(Pid, QName, Event) ->
+    send_queue_event(Pid, QName, Event).
+
+-spec discharge_txn(rabbit_amqqueue:name(), rabbit_txn_log:txn_id(),
+                    rabbit_queue_type:txn_outcome(), state()) ->
+    {state(), rabbit_queue_type:actions()}.
+discharge_txn(QName, TxnId, Outcome, State) ->
+    txn_cast(QName, {txn_discharge, TxnId, Outcome, self()},
+             {txn_discharged, QName, TxnId}, State).
+
+-spec prepare_txn(rabbit_amqqueue:name(), rabbit_txn_log:txn_id(), state()) ->
+    {state(), rabbit_queue_type:actions()}.
+prepare_txn(QName, TxnId, State) ->
+    txn_cast(QName, {txn_prepare, TxnId, self()}, {txn_prepared, QName, TxnId}, State).
+
+%% A prepared branch survives a restart of the queue process, so we send to
+%% the current process of the queue rather than to the one we last used.
+txn_cast(QName, Arg, DoneAction, State0) ->
+    case rabbit_amqqueue:lookup(QName) of
+        {ok, Q} ->
+            State = ensure_monitor(QName, State0#?STATE{pid = amqqueue:get_pid(Q)}),
+            delegate:invoke_no_result(State#?STATE.pid, {gen_server2, cast, [Arg]}),
+            {State, []};
+        {error, not_found} ->
+            {State0, [DoneAction]}
+    end.
+
+-spec holds_txn_work(amqqueue:amqqueue() | amqqueue:target()) -> boolean().
+holds_txn_work(Q) when ?is_amqqueue(Q) ->
+    not ?amqqueue_exclusive_owner_is(Q, none) orelse ?amqqueue_is_auto_delete(Q);
+holds_txn_work(Target) ->
+    case rabbit_amqqueue:lookup(amqqueue:get_name(Target)) of
+        {ok, Q} ->
+            holds_txn_work(Q);
+        {error, not_found} ->
+            %% The delivery reports the deleted queue.
+            true
+    end.
+
+-spec txn_pending(amqqueue:amqqueue(), rabbit_txn_log:txn_id()) ->
+    boolean() | {error, term()}.
+txn_pending(Q, TxnId) when ?is_amqqueue(Q) ->
+    Pid = amqqueue:get_pid(Q),
+    try delegate:invoke(Pid, {gen_server2, call, [{txn_pending, TxnId}, 5000]}) of
+        Pending when is_boolean(Pending) ->
+            Pending
+    catch
+        _:Reason ->
+            {error, Reason}
+    end.
+
+-spec txn_info(amqqueue:amqqueue(), rabbit_txn_log:txn_id()) ->
+    {ok, map()} | {error, term()}.
+txn_info(Q, TxnId) when ?is_amqqueue(Q) ->
+    Pid = amqqueue:get_pid(Q),
+    try delegate:invoke(Pid, {gen_server2, call, [{txn_info, TxnId}, 5000]}) of
+        Info when is_map(Info) ->
+            {ok, Info}
+    catch
+        _:Reason ->
+            {error, Reason}
+    end.
+
+%% Runs in a short-lived process that the queue monitors.
+-spec resolve_txns(pid(), [rabbit_txn_log:txn_id()]) -> ok.
+resolve_txns(QPid, TxnIds) ->
+    case rabbit_txn_coordinator:resolve(TxnIds) of
+        {ok, Resolutions} ->
+            maps:foreach(
+              fun(TxnId, committed) ->
+                      gen_server2:cast(QPid, {txn_resolved, TxnId, commit});
+                 (TxnId, unknown) ->
+                      gen_server2:cast(QPid, {txn_resolved, TxnId, abort});
+                 (TxnId, prepared) ->
+                      gen_server2:cast(QPid, {txn_resolved, TxnId, prepared});
+                 (_TxnId, _) ->
+                      %% The queue asks again on its next tick.
+                      ok
+              end, Resolutions);
+        {error, Reason} ->
+            ?LOG_DEBUG("failed to resolve transactions ~tp: ~tp", [TxnIds, Reason])
+    end.
 
 send_queue_event(Pid, QName, Event) ->
     gen_server:cast(Pid, {queue_event, QName, Event}).

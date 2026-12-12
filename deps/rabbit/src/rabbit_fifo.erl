@@ -13,7 +13,7 @@
 -compile(inline).
 -compile({no_auto_import, [apply/3]}).
 % elp:ignore W0048 (no_dialyzer_attribute)
--dialyzer({nowarn_function, convert_v8_to_v9/2}).
+-dialyzer({nowarn_function, convert_v9_to_v10/2}).
 % elp:ignore W0048 (no_dialyzer_attribute)
 -dialyzer(no_improper_lists).
 
@@ -128,6 +128,13 @@
          make_update_config/1,
          make_garbage_collection/0,
          make_delayed/1,
+         make_tx/2,
+         make_tx_discharge/2,
+         make_tx_prepare/1,
+         query_txn_pending/2,
+         query_txn_info/2,
+         is_enqueue/1,
+         txn_command/1,
 
          exec_read/3
 
@@ -182,6 +189,14 @@
 -type delayed_op() :: {retry, all | non_neg_integer()}
                     | {assign_deferred, consumer_key(), [binary()]}.
 -record(delayed_cmd, {op :: delayed_op()}).
+%% A transactional enqueue or settlement of AMQP 1.0 transactions, wrapping
+%% the unchanged command.
+-record(tx, {txn_id :: rabbit_txn_log:txn_id(),
+             cmd :: protocol()}).
+-record(tx_discharge, {txn_id :: rabbit_txn_log:txn_id(),
+                       outcome :: rabbit_queue_type:txn_outcome()}).
+%% Detaches the pending work of a prepared XA branch from its owner.
+-record(tx_prepare, {txn_id :: rabbit_txn_log:txn_id()}).
 
 -opaque protocol() ::
     #enqueue{} |
@@ -198,7 +213,10 @@
     #purge_nodes{} |
     #update_config{} |
     #garbage_collection{} |
-    #delayed_cmd{}.
+    #delayed_cmd{} |
+    #tx{} |
+    #tx_discharge{} |
+    #tx_prepare{}.
 
 -type command() :: protocol() |
                    rabbit_fifo_dlx:protocol() |
@@ -245,6 +263,7 @@ update_config(Conf, State) ->
                             DL
                     end,
 
+    AcquiredLimit = maps:get(acquired_limit, Conf, undefined),
     Expires = maps:get(expires, Conf, undefined),
     MsgTTL = maps:get(msg_ttl, Conf, undefined),
     ConsumerStrategy = case maps:get(single_active_consumer_on, Conf, false) of
@@ -271,6 +290,7 @@ update_config(Conf, State) ->
                                max_bytes = MaxBytes,
                                consumer_strategy = ConsumerStrategy,
                                delivery_limit = DeliveryLimit,
+                               acquired_limit = AcquiredLimit,
                                expires = Expires,
                                msg_ttl = MsgTTL,
                                consumer_disconnected_timeout = DisconnectedTimeout,
@@ -514,10 +534,11 @@ apply_(#{index := Idx} = Meta,
                       error ->
                           ConsumerId
                   end,
-    {Consumer, State1} = update_consumer(Meta, ConsumerKey, ConsumerId,
-                                         ConsumerMeta, Spec, Priority,
-                                         Timeout, State0),
+    {Consumer0, State1} = update_consumer(Meta, ConsumerKey, ConsumerId,
+                                          ConsumerMeta, Spec, Priority,
+                                          Timeout, State0),
     {State2, Effs} = activate_next_consumer(State1, []),
+    Consumer = maps:get(ConsumerKey, State2#?STATE.consumers, Consumer0),
 
     %% reply with a consumer infos
     Reply = {ok, consumer_info(ConsumerKey, Consumer, State2)},
@@ -640,14 +661,17 @@ apply_(#{system_time := Ts} = Meta,
 
     WaitingConsumers = update_waiting_consumer_status(Pid, State0,
                                                       suspected_down),
+    %% The owner may have committed before it got disconnected.
+    {State1, TxnEffects} = txn_owner_down(Pid, suspected_down,
+                                          State0#?STATE{enqueuers = Enqs,
+                                                        waiting_consumers = WaitingConsumers,
+                                                        consumers = Cons,
+                                                        last_active = Ts}),
     % Monitor the node so that we can "unsuspect" these processes when the node
     % comes back, then re-issue all monitors and discover the final fate of
     % these processes
-    Effects = [{monitor, node, Node} | Effects1],
-    checkout(Meta, State0, State0#?STATE{enqueuers = Enqs,
-                                         waiting_consumers = WaitingConsumers,
-                                         consumers = Cons,
-                                         last_active = Ts}, Effects);
+    Effects = [{monitor, node, Node} | TxnEffects ++ Effects1],
+    checkout(Meta, State0, State1, Effects);
 apply_(Meta, {timeout, {consumer_disconnected_timeout, CKey}},
        #?STATE{cfg = #cfg{consumer_strategy = competing},
                consumers = Consumers} = State0) ->
@@ -685,10 +709,13 @@ apply_(#{system_time := Ts} = Meta,
                consumers = Consumers} = State0) ->
 
     case find_consumer(CKey, Consumers) of
-        {_CKey, #consumer{status = {suspected_down, Status}} = Consumer} ->
+        {_CKey, #consumer{status = {suspected_down, Status}} = Consumer0} ->
             %% the consumer is still suspected and has timed out
             %% return all messages
-            {State1, Effects0} = return_all(Meta, State0, [], CKey,
+            %% A waiting consumer holds no messages, so the messages with a
+            %% pending settlement move into their transactions.
+            {Consumer, State01} = orphan_settling(CKey, Consumer0, false, State0),
+            {State1, Effects0} = return_all(Meta, State01, [], CKey,
                                             Consumer, false),
             {Waiting, State1b} =
                 case State1#?STATE.consumers of
@@ -758,9 +785,9 @@ apply_(Meta, {nodeup, Node}, #?STATE{consumers = Cons0,
                   Acc
           end, {State0, Effects0}, maps:iterator(Cons0, ordered)),
     Waiting = update_waiting_consumer_status(Node, State1, up),
-    State2 = State1#?STATE{enqueuers = Enqs1,
-                           waiting_consumers = Waiting},
-    {State, Effects} = activate_next_consumer(State2, Effects1),
+    {State2, TxnEffects} = txn_owners_up(Node, State1#?STATE{enqueuers = Enqs1,
+                                                             waiting_consumers = Waiting}),
+    {State, Effects} = activate_next_consumer(State2, TxnEffects ++ Effects1),
     checkout(Meta, State0, State, Effects);
 apply_(_, {nodedown, _Node}, State) ->
     {State, ok};
@@ -807,8 +834,10 @@ apply_(#{system_time := Ts} = Meta,
                   %% TODO: consumers with suspected_down status should not expire
                   %% messages as messages will be returned shortly anyway
                   %% or we could return expored messages but not change the status
-                  case maps:filter(fun (_, ?C_MSG(T, _)) ->
-                                           Ts >= T
+                  Settling = settling_msg_ids(CKey, S0),
+                  case maps:filter(fun (MsgId, ?C_MSG(T, _)) ->
+                                           Ts >= T andalso
+                                           not is_map_key(MsgId, Settling)
                                    end, Checked) of
                       M when map_size(M) == 0 ->
                           Acc;
@@ -824,7 +853,7 @@ apply_(#{system_time := Ts} = Meta,
                           E = [{send_msg, Pid,
                                 {released, QName, Tag, MsgIdsSorted, timeout},
                                 ra_event} | E0],
-                          return_multiple(Meta, CKey, Con, MsgIdsSorted, false,
+                          return_multiple(Meta, CKey, Con, MsgIdsSorted, true,
                                           #{}, E, S0)
                   end
           end, {State0, []}, maps:iterator(Cons0, ordered)),
@@ -865,15 +894,538 @@ apply_(#{system_time := Ts} = Meta,
                                               NextConsumerTimeout},
                                 Effects1}),
     checkout(Meta, State0, State, Effects);
+apply_(#{reply_mode := {notify, _Corr, Owner}} = Meta,
+       #tx{txn_id = TxnId,
+           cmd = #?ENQ_V2{seq = Seq, msg = RawMsg, size = Size}},
+       State) ->
+    apply_txn_enqueue(Meta, Owner, TxnId, Seq, RawMsg, Size, State);
+apply_(#{reply_mode := {notify, _Corr, Owner},
+         system_time := Ts},
+       #tx{txn_id = TxnId,
+           cmd = Cmd},
+       State)
+  when is_record(Cmd, settle) orelse
+       is_record(Cmd, return) orelse
+       is_record(Cmd, discard) orelse
+       is_record(Cmd, modify) ->
+    apply_txn_settlement(Owner, TxnId, Ts, Cmd, State);
+apply_(_Meta, #tx_prepare{txn_id = TxnId},
+       #?STATE{txns = #txns{by_owner = ByOwner0,
+                            owners = Owners0} = Txns} = State) ->
+    case Owners0 of
+        #{TxnId := Owner} when is_pid(Owner) ->
+            %% The pending work no longer belongs to the owner, which can start
+            %% a new transaction. It is resolved through the log only.
+            Key = {prepared, TxnId},
+            {Pending, ByOwner1} = maps:take(Owner, ByOwner0),
+            {State#?STATE{txns = Txns#txns{
+                                   by_owner = ByOwner1#{Key => Pending#pending_txn{
+                                                                 owner_status = prepared}},
+                                   owners = Owners0#{TxnId := Key}}},
+             ok, []};
+        _ ->
+            %% Nothing pending, or prepared before. Prepares are idempotent.
+            {State, ok, []}
+    end;
+apply_(#{system_time := Ts} = Meta,
+       #tx_discharge{txn_id = TxnId, outcome = Outcome},
+       #?STATE{txns = Txns0} = State0) ->
+    case take_pending_txn(TxnId, Txns0) of
+        {#pending_txn{enqueues = Enqueues,
+                      settlements = Settlements,
+                      owner_status = OwnerStatus,
+                      orphans = Orphans}, Txns1} ->
+            Txns = remove_settling(Settlements, Txns1),
+            State1 = State0#?STATE{txns = Txns},
+            {State2, Effects0} =
+            case Outcome of
+                commit ->
+                    %% Oldest first, so that the work is applied in the
+                    %% order in which it arrived.
+                    Acc0 = lists:foldr(fun(Cmd, Acc) ->
+                                               commit_settlement(Meta, Cmd, Acc)
+                                       end, {State1, []}, Settlements),
+                    {S1, E1} = lists:foldr(fun(Orphan, Acc) ->
+                                                   commit_orphan(Meta, Orphan, Acc)
+                                           end, Acc0, Orphans),
+                    {lists:foldr(fun(Enq, S) ->
+                                         commit_enqueue(Ts, Enq, S)
+                                 end, S1, Enqueues), lists:append(lists:reverse(E1))};
+                abort when OwnerStatus =:= prepared ->
+                    %% The session has forgotten the deliveries of a prepared
+                    %% branch, so the client cannot settle them again.
+                    %% We return the messages as failed deliveries, so that
+                    %% the redelivery is visible and the delivery limit applies.
+                    Returns = [make_failed_return(Cmd) || Cmd <- Settlements],
+                    Acc0 = lists:foldr(fun(Cmd, Acc) ->
+                                               commit_settlement(Meta, Cmd, Acc)
+                                       end, {State1, []}, Returns),
+                    {S1, E1} = lists:foldr(fun({_Kind, _DeliveryFailed, Msg}, Acc) ->
+                                                   return_orphan(Meta, Msg, true, #{}, Acc)
+                                           end, Acc0, Orphans),
+                    {lists:foldl(fun abort_enqueue/2, S1, Enqueues),
+                     lists:append(lists:reverse(E1))};
+                abort ->
+                    %% The messages with a pending settlement stay checked out.
+                    {S1, E1} = lists:foldr(fun(Orphan, Acc) ->
+                                                   abort_orphan(Meta, Orphan, Acc)
+                                           end, {State1, []}, Orphans),
+                    {lists:foldl(fun abort_enqueue/2, S1, Enqueues),
+                     disconnected_timers(Settlements, S1) ++
+                     lists:append(lists:reverse(E1))}
+            end,
+            {State, Effects} = case Settlements of
+                                   [] ->
+                                       {State2, Effects0};
+                                   _ ->
+                                       %% These messages can time out again.
+                                       reset_consumer_timeout(State2, Effects0)
+                               end,
+            checkout(Meta, State0, State, Effects);
+        error ->
+            %% Nothing pending, for example because the discharge was
+            %% applied before. Discharges are idempotent.
+            {State0, ok, []}
+    end;
+apply_(_Meta, #tx{}, State) ->
+    %% Transactional work needs an owner, which the notify reply mode provides.
+    {State, {txn_rejected, no_owner}, []};
 apply_(_Meta, Cmd, State) ->
     %% handle unhandled commands gracefully
     ?LOG_DEBUG("rabbit_fifo: unhandled command ~W", [Cmd, 10]),
     {State, ok, []}.
 
-next_consumer_timeout(#?STATE{consumers = Cons}) ->
-    maps:fold(fun (_, #consumer{checked_out = Ch}, Acc) ->
-                      Min = maps:fold(fun (_, ?C_MSG(T, _), A) ->
-                                              min(T, A)
+apply_txn_enqueue(#{index := Idx,
+                    system_time := Ts}, Owner, TxnId, Seq, RawMsg,
+                  {MetaSize, BodySize}, State0) ->
+    Size = MetaSize + BodySize,
+    %% Transactional and non-transactional enqueues share the sequence of
+    %% the owner, so that resends are deduplicated and gaps are detected.
+    case enqueue_seq(Owner, Seq, State0) of
+        {ok, State1, Effects} ->
+            case pending_txn(Owner, TxnId, Ts, State1) of
+                {ok, #pending_txn{owner_status = prepared}} ->
+                    {add_reclaimable(Size, State1), {txn_rejected, txn_conflict}, Effects};
+                {ok, #pending_txn{rejected = undefined} = Pending} ->
+                    case is_over_limit(State1) andalso
+                         State1#?STATE.cfg#cfg.overflow_strategy =:= reject_publish of
+                        true ->
+                            %% A committed enqueue cannot be refused, so the
+                            %% limit is checked before the provisional outcome.
+                            reject_txn(Owner, Pending, maxlen, Size, State1, Effects);
+                        false ->
+                            State2 = add_txn_enqueue(Owner, Pending,
+                                                     txn_enqueue(Idx, Size, RawMsg),
+                                                     State1),
+                            IngressByNode = State2#?STATE.ingress_bytes_by_node,
+                            State = State2#?STATE{
+                                      ingress_bytes_by_node =
+                                          bump_ingress(node_of(Owner), Size,
+                                                       IngressByNode)},
+                            {State, ok, Effects}
+                    end;
+                {ok, #pending_txn{rejected = Reason}} ->
+                    {add_reclaimable(Size, State1), {txn_rejected, Reason}, Effects};
+                {error, conflict} ->
+                    {add_reclaimable(Size, State1), {txn_rejected, txn_conflict}, Effects}
+            end;
+        {duplicate, State1, Effects} ->
+            %% A resend of an enqueue that was applied before.
+            Reply = case pending_txn(Owner, TxnId, Ts, State1) of
+                        {ok, #pending_txn{rejected = Reason}}
+                          when Reason =/= undefined ->
+                            {txn_rejected, Reason};
+                        {error, conflict} ->
+                            {txn_rejected, txn_conflict};
+                        _ ->
+                            ok
+                    end,
+            {add_reclaimable(Size, State1), Reply, Effects};
+        {out_of_sequence, State1, Effects} ->
+            {add_reclaimable(Size, State1), not_enqueued, Effects}
+    end.
+
+apply_txn_settlement(Owner, TxnId, Ts, Cmd0, State0) ->
+    case pending_txn(Owner, TxnId, Ts, State0) of
+        {ok, #pending_txn{rejected = undefined,
+                          settled = Settled0} = Pending} ->
+            {Key, MsgIds} = settlement_msg_ids(Cmd0),
+            case lists:all(fun(MsgId) -> is_map_key({Key, MsgId}, Settled0) end, MsgIds) of
+                true ->
+                    %% A resend of a settlement that we recorded before.
+                    {State0, ok, []};
+                false when Pending#pending_txn.owner_status =:= prepared ->
+                    {State0, {txn_rejected, txn_conflict}, []};
+                false ->
+                    apply_txn_settlement(Owner, Cmd0, Key, MsgIds, Pending, State0)
+            end;
+        {ok, #pending_txn{rejected = Reason}} ->
+            {State0, {txn_rejected, Reason}, []};
+        {error, conflict} ->
+            {State0, {txn_rejected, txn_conflict}, []}
+    end.
+
+apply_txn_settlement(Owner, Cmd0, Key, MsgIds,
+                     #pending_txn{settlements = Settlements,
+                                  settled = Settled0} = Pending, State0) ->
+    case checked_out_consumer(Cmd0, State0) of
+        {ok, ConsumerKey} ->
+            Cmd = set_settlement_key(Cmd0, ConsumerKey),
+            State1 = add_settling(ConsumerKey, MsgIds, Pending#pending_txn.txn_id, State0),
+            Settled = lists:foldl(fun(MsgId, S) -> S#{{Key, MsgId} => ok} end,
+                                  Settled0, MsgIds),
+            State = put_pending_txn(
+                      Owner, Pending#pending_txn{settlements = [Cmd | Settlements],
+                                                 settled = Settled},
+                      State1),
+            %% Resolution of pending work depends on the monitor of
+            %% the owner, which might not be an enqueuer.
+            {State, ok, [{monitor, process, Owner}]};
+        error ->
+            %% The settlement could not be applied at commit.
+            State = put_pending_txn(
+                      Owner, Pending#pending_txn{rejected = not_checked_out},
+                      State0),
+            {State, {txn_rejected, not_checked_out}, [{monitor, process, Owner}]}
+    end.
+
+%% Returns the actual consumer key if the messages are checked out to it.
+checked_out_consumer(Cmd, #?STATE{consumers = Consumers}) ->
+    {Key, MsgIds} = settlement_msg_ids(Cmd),
+    case find_consumer(Key, Consumers) of
+        {ConsumerKey, #consumer{checked_out = Checked}} ->
+            case lists:all(fun(MsgId) -> is_map_key(MsgId, Checked) end, MsgIds) of
+                true -> {ok, ConsumerKey};
+                false -> error
+            end;
+        _ ->
+            error
+    end.
+
+set_settlement_key(#settle{} = Cmd, Key) ->
+    Cmd#settle{consumer_key = Key};
+set_settlement_key(#return{} = Cmd, Key) ->
+    Cmd#return{consumer_key = Key};
+set_settlement_key(#discard{} = Cmd, Key) ->
+    Cmd#discard{consumer_key = Key};
+set_settlement_key(#modify{} = Cmd, Key) ->
+    Cmd#modify{consumer_key = Key}.
+
+settlement_kind(#settle{}) ->
+    complete;
+settlement_kind(#return{}) ->
+    requeue;
+settlement_kind(#discard{}) ->
+    discard;
+settlement_kind(#modify{delivery_failed = DelFailed,
+                        undeliverable_here = Undel,
+                        annotations = Anns}) ->
+    {modify, DelFailed, Undel, Anns}.
+
+add_settling(ConsumerKey, MsgIds, TxnId,
+             #?STATE{txns = #txns{settling = Settling0} = Txns} = State) ->
+    MsgIdTxns0 = maps:get(ConsumerKey, Settling0, #{}),
+    MsgIdTxns = lists:foldl(fun(MsgId, M) -> M#{MsgId => TxnId} end,
+                            MsgIdTxns0, MsgIds),
+    State#?STATE{txns = Txns#txns{settling = Settling0#{ConsumerKey => MsgIdTxns}}}.
+
+remove_settling(Settlements, #txns{settling = Settling0} = Txns) ->
+    Settling = lists:foldl(
+                 fun(Cmd, S) ->
+                         {ConsumerKey, MsgIds} = settlement_msg_ids(Cmd),
+                         case S of
+                             #{ConsumerKey := MsgIdOwners0} ->
+                                 case maps:without(MsgIds, MsgIdOwners0) of
+                                     MsgIdOwners when map_size(MsgIdOwners) =:= 0 ->
+                                         maps:remove(ConsumerKey, S);
+                                     MsgIdOwners ->
+                                         S#{ConsumerKey := MsgIdOwners}
+                                 end;
+                             _ ->
+                                 S
+                         end
+                 end, Settling0, Settlements),
+    Txns#txns{settling = Settling}.
+
+settling_msg_ids(ConsumerKey, #?STATE{txns = #txns{settling = Settling}}) ->
+    maps:get(ConsumerKey, Settling, #{}).
+
+%% The disconnected timeout of a suspected down consumer might already have
+%% returned its other messages but not those with a pending settlement.
+disconnected_timers(Settlements, #?STATE{cfg = #cfg{consumer_disconnected_timeout = Timeout},
+                                         consumers = Consumers}) ->
+    CKeys = lists:usort([element(1, settlement_msg_ids(Cmd)) || Cmd <- Settlements]),
+    [{timer, {consumer_disconnected_timeout, CKey}, Timeout}
+     || CKey0 <- CKeys,
+        {CKey, #consumer{status = {suspected_down, _}}} <- [find_consumer(CKey0, Consumers)]].
+
+%% A removed consumer's messages that have a pending settlement are not
+%% returned. They move into the pending transaction, which applies the
+%% settlement on commit and returns them as the removal would have on abort.
+orphan_settling(ConsumerKey, #consumer{checked_out = Checked0} = Con, DeliveryFailed,
+                #?STATE{txns = #txns{settling = Settling0,
+                                     by_owner = ByOwner0,
+                                     owners = Owners} = Txns} = State) ->
+    case maps:take(ConsumerKey, Settling0) of
+        {MsgIdTxns, Settling} ->
+            Keys = lists:usort([maps:get(TxnId, Owners) || TxnId <- maps:values(MsgIdTxns)]),
+            {Checked, ByOwner} =
+            lists:foldl(
+              fun(Key, {Ch0, BO0}) ->
+                      #{Key := #pending_txn{settlements = Settlements0,
+                                            orphans = Orphans0} = Pending} = BO0,
+                      {Mine, Settlements} =
+                      lists:partition(fun(Cmd) ->
+                                              element(1, settlement_msg_ids(Cmd)) =:= ConsumerKey
+                                      end, Settlements0),
+                      {Ch, Orphans} = lists:foldr(
+                                        fun(Cmd, Acc) ->
+                                                orphan_msgs(Cmd, DeliveryFailed, Acc)
+                                        end, {Ch0, Orphans0}, Mine),
+                      {Ch, BO0#{Key := Pending#pending_txn{settlements = Settlements,
+                                                           orphans = Orphans}}}
+              end, {Checked0, ByOwner0}, Keys),
+            {Con#consumer{checked_out = Checked},
+             State#?STATE{txns = Txns#txns{settling = Settling,
+                                           by_owner = ByOwner}}};
+        error ->
+            {Con, State}
+    end.
+
+orphan_msgs(Cmd, DeliveryFailed, {Checked0, Orphans0}) ->
+    {_Key, MsgIds} = settlement_msg_ids(Cmd),
+    Kind = settlement_kind(Cmd),
+    lists:foldl(fun(MsgId, {Checked, Orphans} = Acc) ->
+                        case maps:take(MsgId, Checked) of
+                            {?C_MSG(Msg), Checked1} ->
+                                {Checked1, [{Kind, DeliveryFailed, Msg} | Orphans]};
+                            error ->
+                                Acc
+                        end
+                end, {Checked0, Orphans0}, MsgIds).
+
+%% Applies the settlement of an orphaned message on commit.
+commit_orphan(_Meta, {complete, _, Msg}, {State, Effects}) ->
+    {drop_checked_out(Msg, State), Effects};
+commit_orphan(Meta, {requeue, _, Msg}, Acc) ->
+    return_orphan(Meta, Msg, false, #{}, Acc);
+commit_orphan(_Meta, {discard, _, Msg}, Acc) ->
+    discard_orphan(Msg, true, #{}, Acc);
+commit_orphan(Meta, {{modify, DelFailed, false, Anns}, _, Msg}, Acc) ->
+    return_orphan(Meta, Msg, DelFailed, Anns, Acc);
+commit_orphan(_Meta, {{modify, DelFailed, true, Anns}, _, Msg}, Acc) ->
+    discard_orphan(Msg, DelFailed, Anns, Acc).
+
+%% Returns an orphaned message on abort, as the removal of its consumer would have.
+abort_orphan(Meta, {_Kind, DeliveryFailed, Msg}, Acc) ->
+    return_orphan(Meta, Msg, DeliveryFailed, #{}, Acc).
+
+%% Like complete/6 for a message that is no longer checked out to a consumer.
+drop_checked_out(Msg, #?STATE{msg_bytes_checkout = BytesCheckout,
+                              reclaimable_bytes = ReclBytes,
+                              messages_total = Tot} = State) ->
+    Size = get_header(size, get_msg_header(Msg)),
+    State#?STATE{msg_bytes_checkout = BytesCheckout - Size,
+                 reclaimable_bytes = ReclBytes + Size + ?ENQ_OVERHEAD_B,
+                 messages_total = Tot - 1}.
+
+%% Like discard/7 for a message that is no longer checked out to a consumer.
+discard_orphan(Msg0, DelFailed, Anns,
+               {#?STATE{cfg = #cfg{dead_letter_handler = DLH},
+                        reclaimable_bytes = ReclBytes,
+                        dlx = DlxState0} = State0, Effects0}) ->
+    Msg = incr_msg_headers(Msg0, DelFailed, Anns),
+    {DlxState, RetainedBytes, Effects} =
+        discard_or_dead_letter([Msg], rejected, DLH, DlxState0),
+    State = State0#?STATE{dlx = DlxState,
+                          reclaimable_bytes = ReclBytes - RetainedBytes},
+    {drop_checked_out(Msg, State), [Effects | Effects0]}.
+
+%% Like return_one/8 for a message that is no longer checked out to a consumer.
+return_orphan(#{system_time := Ts}, Msg0, DeliveryFailed, Anns,
+              {#?STATE{returns = Returns,
+                       delayed = Delayed,
+                       dlx = DlxState0,
+                       reclaimable_bytes = ReclaimableBytes0,
+                       last_command_time = LastTs,
+                       cfg = #cfg{delayed_retry = DelayedRetry,
+                                  dead_letter_handler = DLH} = Cfg} = State0,
+               Effects0}) ->
+    MonotonicTs = max(LastTs, Ts),
+    Msg = incr_msg_headers(Msg0, DeliveryFailed, Anns),
+    Header = get_msg_header(Msg),
+    case is_limit_exceeded(Header, Cfg) of
+        true ->
+            {DlxState, RetainedBytes, DlxEffects} =
+                discard_or_dead_letter([Msg], delivery_limit, DLH, DlxState0),
+            State = State0#?STATE{dlx = DlxState,
+                                  reclaimable_bytes =
+                                      ReclaimableBytes0 - RetainedBytes},
+            {drop_checked_out(Msg, State), [DlxEffects | Effects0]};
+        false ->
+            State = case should_delay(DeliveryFailed, DelayedRetry,
+                                      MonotonicTs, Header, Anns) of
+                        {true, ReadyAt, DeferralToken} ->
+                            Idx = get_msg_idx(Msg),
+                            State0#?STATE{delayed = delayed_in(ReadyAt, Idx, Msg,
+                                                               DeferralToken, Delayed)};
+                        false ->
+                            State0#?STATE{returns = lqueue:in(Msg, Returns)}
+                    end,
+            {add_bytes_return(Header, State), Effects0}
+    end.
+
+make_failed_return(Cmd) ->
+    {Key, MsgIds} = settlement_msg_ids(Cmd),
+    make_modify(Key, MsgIds, true, false, #{}).
+
+settlement_msg_ids(#settle{consumer_key = Key, msg_ids = MsgIds}) ->
+    {Key, MsgIds};
+settlement_msg_ids(#return{consumer_key = Key, msg_ids = MsgIds}) ->
+    {Key, MsgIds};
+settlement_msg_ids(#discard{consumer_key = Key, msg_ids = MsgIds}) ->
+    {Key, MsgIds};
+settlement_msg_ids(#modify{consumer_key = Key, msg_ids = MsgIds}) ->
+    {Key, MsgIds}.
+
+%% Messages that are no longer checked out are skipped, as for any settlement.
+commit_settlement(Meta, Cmd, {State0, Effects0}) ->
+    case apply_(Meta, Cmd, State0) of
+        {State, _Reply} ->
+            {State, Effects0};
+        {State, _Reply, Effects} ->
+            {State, [Effects | Effects0]}
+    end.
+
+enqueue_seq(From, Seq, #?STATE{enqueuers = Enqs0} = State0) ->
+    case Enqs0 of
+        #{From := #enqueuer{next_seqno = Seq} = Enq} ->
+            {ok, State0#?STATE{enqueuers = Enqs0#{From := Enq#enqueuer{next_seqno = Seq + 1}}}, []};
+        #{From := #enqueuer{next_seqno = Next}}
+          when Seq > Next ->
+            {out_of_sequence, State0, []};
+        #{From := #enqueuer{}} ->
+            {duplicate, State0, []};
+        _ ->
+            %% Resolution of pending work depends on this monitor.
+            State1 = State0#?STATE{enqueuers = Enqs0#{From => #enqueuer{}}},
+            {Res, State, Effects} = enqueue_seq(From, Seq, State1),
+            {Res, State, [{monitor, process, From} | Effects]}
+    end.
+
+%% Returns the pending transaction of Owner, creating it if needed.
+%% An owner holds at most one unprepared transaction.
+pending_txn(Owner, TxnId, Ts, #?STATE{txns = #txns{by_owner = ByOwner}}) ->
+    case ByOwner of
+        #{{prepared, TxnId} := Pending} ->
+            {ok, Pending};
+        #{Owner := #pending_txn{txn_id = TxnId} = Pending} ->
+            {ok, Pending};
+        #{Owner := #pending_txn{}} ->
+            {error, conflict};
+        _ ->
+            {ok, #pending_txn{txn_id = TxnId,
+                              started_at = Ts}}
+    end.
+
+put_pending_txn(Owner, #pending_txn{txn_id = TxnId} = Pending,
+                #?STATE{txns = #txns{by_owner = ByOwner,
+                                     owners = Owners} = Txns} = State) ->
+    State#?STATE{txns = Txns#txns{by_owner = ByOwner#{Owner => Pending},
+                                  owners = Owners#{TxnId => Owner}}}.
+
+add_txn_enqueue(Owner, #pending_txn{enqueues = Enqs,
+                                    num_enqueues = Num,
+                                    enqueue_bytes = Bytes} = Pending0,
+                {_, Size, _, _, _, _} = Enq,
+                #?STATE{txns = Txns0} = State0) ->
+    Pending = Pending0#pending_txn{enqueues = [Enq | Enqs],
+                                   num_enqueues = Num + 1,
+                                   enqueue_bytes = Bytes + Size},
+    #txns{num_enqueues = TotalNum,
+          enqueue_bytes = TotalBytes} = Txns0,
+    State = State0#?STATE{txns = Txns0#txns{num_enqueues = TotalNum + 1,
+                                            enqueue_bytes = TotalBytes + Size}},
+    put_pending_txn(Owner, Pending, State).
+
+reject_txn(Owner, Pending, Reason, Size, State0, Effects) ->
+    State = put_pending_txn(Owner, Pending#pending_txn{rejected = Reason}, State0),
+    {add_reclaimable(Size, State), {txn_rejected, Reason}, Effects}.
+
+take_pending_txn(TxnId, #txns{by_owner = ByOwner0,
+                              owners = Owners0,
+                              num_enqueues = TotalNum,
+                              enqueue_bytes = TotalBytes} = Txns) ->
+    case maps:take(TxnId, Owners0) of
+        {Owner, Owners} ->
+            {#pending_txn{num_enqueues = Num,
+                          enqueue_bytes = Bytes} = Pending, ByOwner} =
+                maps:take(Owner, ByOwner0),
+            {Pending, Txns#txns{by_owner = ByOwner,
+                                owners = Owners,
+                                num_enqueues = TotalNum - Num,
+                                enqueue_bytes = TotalBytes - Bytes}};
+        error ->
+            error
+    end.
+
+%% Takes what the message needs when it becomes ready at commit.
+txn_enqueue(Idx, Size, RawMsg) ->
+    case mc:is(RawMsg) of
+        true ->
+            {Idx, Size, mc:ttl(RawMsg),
+             mc:get_annotation(delivery_count, RawMsg),
+             msg_priority(RawMsg),
+             mc:get_annotation(?ANN_DELIVERY_TIME, RawMsg)};
+        false ->
+            {Idx, Size, undefined, undefined, ?DEFAULT_PRIORITY, undefined}
+    end.
+
+%% The message becomes available now, so TTL and the delivery time are
+%% evaluated with the time of the commit.
+commit_enqueue(Ts, {Idx, Size, Ttl, DeliveryCount, Priority, DeliveryTime},
+               #?STATE{cfg = #cfg{msg_ttl = QueueTtl},
+                       messages = Messages,
+                       delayed = Delayed,
+                       msg_bytes_enqueue = BytesEnqueued,
+                       messages_total = Total,
+                       txns = Txns} = State) ->
+    Header0 = update_expiry_header(Ts, min(QueueTtl, Ttl), Size),
+    Header = case DeliveryCount of
+                 undefined ->
+                     Header0;
+                 _ ->
+                     update_header(delivery_count, fun(_) -> DeliveryCount end,
+                                   DeliveryCount, Header0)
+             end,
+    Msg = make_msg(Idx, Header),
+    State1 = State#?STATE{msg_bytes_enqueue = BytesEnqueued + Size,
+                          messages_total = Total + 1},
+    case DeliveryTime of
+        _ when is_integer(DeliveryTime) andalso
+               DeliveryTime > Ts ->
+            State1#?STATE{delayed = delayed_in(DeliveryTime, Idx, Msg,
+                                               undefined, Delayed)};
+        _ ->
+            State1#?STATE{messages = rabbit_fifo_pq:in(Priority, Msg, Messages),
+                          txns = Txns#txns{unsorted_pq = true}}
+    end.
+
+abort_enqueue({_Idx, Size, _, _, _, _}, State) ->
+    add_reclaimable(Size, State).
+
+add_reclaimable(Size, #?STATE{reclaimable_bytes = ReclaimableBytes} = State) ->
+    State#?STATE{reclaimable_bytes = ReclaimableBytes + Size + ?ENQ_OVERHEAD_B}.
+
+next_consumer_timeout(#?STATE{consumers = Cons} = State) ->
+    maps:fold(fun (CKey, #consumer{checked_out = Ch}, Acc) ->
+                      %% Messages with a pending settlement do not time out.
+                      Settling = settling_msg_ids(CKey, State),
+                      Min = maps:fold(fun (MsgId, ?C_MSG(T, _), A)
+                                            when not is_map_key(MsgId, Settling) ->
+                                              min(T, A);
+                                          (_, _, A) ->
+                                              A
                                       end, infinity, Ch),
                       min(Min, Acc)
               end, infinity, Cons).
@@ -882,16 +1434,72 @@ next_consumer_timeout(#?STATE{consumers = Cons}) ->
 -spec live_indexes(state()) -> {ra_seq, ra_seq:state()}.
 live_indexes(#?STATE{cfg = #cfg{},
                      returns = Returns,
-                     messages = Messages,
+                     messages = Messages0,
                      consumers = Consumers,
                      delayed = Delayed,
-                     dlx = DLX}) ->
-    ExtraBuckets = prepare_extra_buckets(Returns, Consumers, Delayed, DLX),
+                     dlx = DLX,
+                     txns = Txns}) ->
+    ExtraBuckets0 = prepare_extra_buckets(Returns, Consumers, Delayed, DLX),
+    %% Bucket 37 holds the message bodies of pending transactions.
+    ExtraBuckets1 = case txn_indexes(Txns) of
+                        [] ->
+                            ExtraBuckets0;
+                        TxnIdxs ->
+                            ExtraBuckets0#{37 => sorted_index_bucket(TxnIdxs)}
+                    end,
+    %% The merge requires each bucket to be sorted by Raft index. A commit
+    %% appends messages whose Raft indexes are lower than those of messages
+    %% that were enqueued in the meantime, so the priority queue buckets
+    %% need sorting until they have been empty once.
+    {Messages, ExtraBuckets} =
+        case Txns of
+            #txns{unsorted_pq = true} ->
+                case rabbit_fifo_pq:indexes(Messages0) of
+                    [] ->
+                        {Messages0, ExtraBuckets1};
+                    PqIdxs ->
+                        %% Bucket 38 holds all messages of the priority queue.
+                        {rabbit_fifo_pq:new(),
+                         ExtraBuckets1#{38 => sorted_index_bucket(PqIdxs)}}
+                end;
+            _ ->
+                {Messages0, ExtraBuckets1}
+        end,
     Seq = rabbit_fifo_pq:fold_by_index(fun build_ra_seq/2,
                                        {[], undefined, undefined},
                                        Messages,
                                        ExtraBuckets),
     {ra_seq, finalize_ra_seq(Seq)}.
+
+num_txn_retirements(#txns{by_owner = ByOwner}) ->
+    maps:fold(fun(_Owner, #pending_txn{settlements = Settlements,
+                                       orphans = Orphans}, Acc0) ->
+                      lists:foldl(fun(Cmd, Acc) ->
+                                          {_Key, MsgIds} = settlement_msg_ids(Cmd),
+                                          Acc + length(MsgIds)
+                                  end, Acc0 + length(Orphans), Settlements)
+              end, 0, ByOwner).
+
+%% The Raft indexes of the message bodies that pending transactions hold.
+txn_indexes(#txns{by_owner = ByOwner})
+  when map_size(ByOwner) =:= 0 ->
+    [];
+txn_indexes(#txns{by_owner = ByOwner}) ->
+    maps:fold(fun(_Owner, #pending_txn{enqueues = Enqs,
+                                       orphans = Orphans}, Acc0) ->
+                      Acc = lists:foldl(fun({Idx, _, _, _, _, _}, A) ->
+                                                [Idx | A]
+                                        end, Acc0, Enqs),
+                      lists:foldl(fun({_, _, Msg}, A) ->
+                                          [get_msg_idx(Msg) | A]
+                                  end, Acc, Orphans)
+              end, [], ByOwner).
+
+%% A Raft index is also a valid packed message without a body size, so a
+%% list of indexes can be used as a bucket.
+sorted_index_bucket(Idxs) ->
+    Sorted = lists:sort(Idxs),
+    {length(Sorted), [], Sorted}.
 
 %% Prepare extra buckets for fold_by_index (keys > 31 to avoid priority
 %% collision)
@@ -1052,34 +1660,11 @@ credit_reply_resend_effect(#?STATE{waiting_consumers = Waiting,
               Acc
       end, [], maps:merge(Consumers, maps:from_list(Waiting))).
 
-convert_v8_to_v9(#{} = _Meta, StateV8) ->
-    %% v9 added the ingress_bytes_by_node and claimed_consumers fields;
-    %% no v8 consumer can hold a deferred claim, as claiming is new in v9
-    V9State0 = erlang:append_element(
-                 erlang:append_element(StateV8, #{}),
-                 #{}),
-
-    %% v8's #delayed.deferred map stored a single delayed_key() per token
-    %% v9 allows a single token to address multiple messages.
-    #?STATE{delayed = V8Delayed} = V9State0,
-    #delayed{deferred = DeferredV8} = V8Delayed,
-    V9Deferred = maps:map(fun(_Token, Key) -> [Key] end, DeferredV8),
-    V9Delayed = V8Delayed#delayed{deferred = V9Deferred},
-    V9State1 = V9State0#?STATE{delayed = V9Delayed},
-
-    %% v9 added #consumer.deferred_claims, so every consumer record carried
-    %% over needs widening
-    #?STATE{consumers = Cons0, waiting_consumers = Waiting0} = V9State1,
-    Cons = maps:map(fun(_ConsumerKey, C) -> convert_v8_consumer(C) end, Cons0),
-    Waiting = [{ConsumerKey, convert_v8_consumer(C)}
-               || {ConsumerKey, C} <- Waiting0],
-    V9State1#?STATE{consumers = Cons, waiting_consumers = Waiting}.
-
-%% Widen a v8 #consumer{} tuple in place: the field v9 adds is at the end of
-%% the record, so every pre-existing field keeps its index. No v8 consumer
-%% can hold deferral claims, as claiming is new in v9.
-convert_v8_consumer(ConV8) ->
-    erlang:append_element(ConV8, #{}).
+convert_v9_to_v10(#{} = _Meta, StateV9) ->
+    %% Version 10 added the txns field, and `acquired_limit' in place of an
+    %% unused `cfg' field.
+    #?STATE{cfg = Cfg} = State = erlang:append_element(StateV9, #txns{}),
+    State#?STATE{cfg = Cfg#cfg{acquired_limit = undefined}}.
 
 purge_node(Meta, Node, State, Effects) ->
     lists:foldl(fun(Pid, {S0, E0}) ->
@@ -1090,10 +1675,12 @@ purge_node(Meta, Node, State, Effects) ->
 
 %% any downs that are not noconnection
 handle_down(Meta, Pid, #?STATE{consumers = Cons0,
-                               enqueuers = Enqs0} = State0) ->
+                               enqueuers = Enqs0} = State00) ->
+    {State0, TxnEffects} = txn_owner_down(Pid, down, State00),
     % Remove any enqueuer for the down pid
     State1 = State0#?STATE{enqueuers = maps:remove(Pid, Enqs0)},
-    {Effects1, State2} = handle_waiting_consumer_down(Pid, State1),
+    {Effects0, State2} = handle_waiting_consumer_down(Pid, State1),
+    Effects1 = TxnEffects ++ Effects0,
     % return checked out messages to main queue
     % Find the consumers for the down pid
     DownConsumers = maps:filter(fun(_CKey, ?CONSUMER_PID(P)) ->
@@ -1170,16 +1757,26 @@ state_enter(leader,
                     waiting_consumers = WaitingConsumers,
                     cfg = #cfg{resource = QRes,
                                dead_letter_handler = DLH},
-                    dlx = DlxState}) ->
-    % return effects to monitor all current consumers and enqueuers
+                    dlx = DlxState,
+                    txns = #txns{by_owner = TxnOwners}}) ->
+    % return effects to monitor all current consumers and enqueuers,
+    % and the owners of pending transactions
     Pids = lists:usort(maps:keys(Enqs)
                        ++ [P || ?CONSUMER_PID(P) <- maps:values(Cons)]
-                       ++ [P || {_, ?CONSUMER_PID(P)} <- WaitingConsumers]),
+                       ++ [P || {_, ?CONSUMER_PID(P)} <- WaitingConsumers]
+                       ++ [P || P <- maps:keys(TxnOwners), is_pid(P)]),
     Mons = [{monitor, process, P} || P <- Pids],
     Nots = [{send_msg, P, leader_change, ra_event} || P <- Pids],
     NodeMons = lists:usort([{monitor, node, node(P)} || P <- Pids]),
     NotifyDecs = notify_decorators_startup(QRes),
-    Effects = Mons ++ Nots ++ NodeMons ++ [NotifyDecs],
+    %% A previous leader might not have resolved these yet.
+    TxnEffects = case [TxnId || _ := #pending_txn{txn_id = TxnId,
+                                                  owner_status = Status} <- TxnOwners,
+                                Status =/= up] of
+                     [] -> [];
+                     TxnIds -> [{aux, {resolve_txns, TxnIds}}]
+                 end,
+    Effects = Mons ++ Nots ++ NodeMons ++ [NotifyDecs | TxnEffects],
 
     case DLH of
         at_least_once ->
@@ -1214,12 +1811,79 @@ state_enter(_, #?STATE{cfg = #cfg{dead_letter_handler = DLH,
     [].
 
 -spec tick(non_neg_integer(), state()) -> ra_machine:effects().
-tick(Ts, #?STATE{cfg = #cfg{resource = QName}} = State) ->
+tick(Ts, #?STATE{cfg = #cfg{resource = QName},
+                  txns = Txns} = State) ->
     case is_expired(Ts, State) of
         true ->
             [{mod_call, rabbit_quorum_queue, spawn_deleter, [QName]}];
         false ->
-            [{aux, {handle_tick, [QName, overview(State), all_nodes(State)]}}]
+            [{aux, {handle_tick, [QName, overview(State), all_nodes(State)]}}
+             | txn_resolve_effects(Ts, Txns)]
+    end.
+
+%% We ask the coordinator about the transactions whose owner has had a down,
+%% because the coordinator might not have processed its own down for the owner
+%% when we last asked. We also ask about the transactions that are older than
+%% the transaction timeout, because the coordinator might have aborted them
+%% while their owner is alive.
+txn_resolve_effects(_Ts, #txns{by_owner = ByOwner})
+  when map_size(ByOwner) =:= 0 ->
+    [];
+txn_resolve_effects(Ts, #txns{by_owner = ByOwner}) ->
+    Timeout = rabbit_txn_coordinator:timeout(),
+    Open = [TxnId || _ := #pending_txn{txn_id = TxnId,
+                                       owner_status = Status,
+                                       started_at = StartedAt} <- ByOwner,
+                     Status =/= prepared andalso
+                     (Status =/= up orelse Ts - StartedAt >= Timeout)],
+    Prepared = [TxnId || _ := #pending_txn{txn_id = TxnId,
+                                           owner_status = prepared} <- ByOwner],
+    [{aux, {resolve_txns, Open, Prepared}} || Open =/= [] orelse Prepared =/= []].
+
+txn_owner_down(Pid, Status, #?STATE{txns = #txns{by_owner = ByOwner} = Txns} = State) ->
+    case ByOwner of
+        #{Pid := #pending_txn{txn_id = TxnId} = Pending} ->
+            {State#?STATE{txns = Txns#txns{by_owner = ByOwner#{Pid := Pending#pending_txn{
+                                                                           owner_status = Status}}}},
+             [{aux, {resolve_txns, [TxnId]}}]};
+        _ ->
+            {State, []}
+    end.
+
+%% We monitor the owners on the node again, which gives us
+%% a real down if they have exited.
+txn_owners_up(Node, #?STATE{txns = #txns{by_owner = ByOwner0} = Txns} = State) ->
+    {ByOwner, Effects} =
+    maps:fold(fun(Pid, #pending_txn{owner_status = suspected_down} = Pending, {B, E})
+                    when node(Pid) =:= Node ->
+                      {B#{Pid := Pending#pending_txn{owner_status = up}},
+                       [{monitor, process, Pid} | E]};
+                 (_, _, Acc) ->
+                      Acc
+              end, {ByOwner0, []}, ByOwner0),
+    {State#?STATE{txns = Txns#txns{by_owner = ByOwner}}, Effects}.
+
+%% Must be run as a consistent query: a lagging member might not have
+%% applied the transactional work yet.
+-spec query_txn_pending(rabbit_txn_log:txn_id(), state()) -> boolean().
+query_txn_pending(TxnId, #?STATE{txns = #txns{owners = Owners}}) ->
+    is_map_key(TxnId, Owners).
+
+%% Must be run as a consistent query, as query_txn_pending/2.
+-spec query_txn_info(rabbit_txn_log:txn_id(), state()) -> map().
+query_txn_info(TxnId, #?STATE{txns = #txns{owners = Owners, by_owner = ByOwner}}) ->
+    case Owners of
+        #{TxnId := Owner} ->
+            #pending_txn{num_enqueues = NumEnqueues,
+                         enqueue_bytes = EnqueueBytes,
+                         settled = Settled} = maps:get(Owner, ByOwner),
+            #{held => true,
+              prepared => not is_pid(Owner),
+              enqueues => NumEnqueues,
+              enqueue_bytes => EnqueueBytes,
+              settlements => map_size(Settled)};
+        _ ->
+            #{held => false}
     end.
 
 -spec overview(state()) -> map().
@@ -1245,6 +1909,7 @@ overview(#?STATE{consumers = Cons,
              expires => Cfg#cfg.expires,
              msg_ttl => Cfg#cfg.msg_ttl,
              delivery_limit => Cfg#cfg.delivery_limit,
+             acquired_limit => Cfg#cfg.acquired_limit,
              consumer_disconnected_timeout => Cfg#cfg.consumer_disconnected_timeout,
              delayed_retry => Cfg#cfg.delayed_retry},
     SacOverview = case active_consumer(Cons) of
@@ -1285,10 +1950,14 @@ overview(#?STATE{consumers = Cons,
                  enqueue_message_bytes => EnqueueBytes,
                  checkout_message_bytes => CheckoutBytes,
                  reclaimable_bytes_count => ReclaimableBytes,
-                 smallest_raft_index => smallest_raft_index(State),
+                 %% The tick computes the overview, so an estimate has to do.
+                 smallest_raft_index => smallest_raft_index(estimate, State),
                  num_active_priorities => NumActivePriorities,
                  messages_by_priority => Detail,
-                 ingress_bytes_by_node => State#?STATE.ingress_bytes_by_node
+                 ingress_bytes_by_node => State#?STATE.ingress_bytes_by_node,
+                 num_pending_txns => map_size(State#?STATE.txns#txns.by_owner),
+                 num_pending_txn_posts => State#?STATE.txns#txns.num_enqueues,
+                 num_pending_txn_retirements => num_txn_retirements(State#?STATE.txns)
                  },
     DlxOverview = dlx_overview(DlxState),
     maps:merge(maps:merge(Overview, DlxOverview), SacOverview).
@@ -1309,7 +1978,7 @@ get_checked_out(CKey, From, To, #?STATE{consumers = Consumers}) ->
     end.
 
 -spec version() -> pos_integer().
-version() -> 9.
+version() -> 10.
 
 which_module(0) -> rabbit_fifo_v0;
 which_module(1) -> rabbit_fifo_v1;
@@ -1320,7 +1989,8 @@ which_module(5) -> rabbit_fifo_v7;
 which_module(6) -> rabbit_fifo_v7;
 which_module(7) -> rabbit_fifo_v7;
 which_module(8) -> rabbit_fifo_v8;
-which_module(9) -> ?MODULE.
+which_module(9) -> rabbit_fifo_v9;
+which_module(10) -> ?MODULE.
 
 -define(AUX, aux_v5).
 -define(DEFAULT_INGRESS_DECAY_MS, 60_000).
@@ -1490,7 +2160,8 @@ handle_aux(_RaftState, cast, {#return{msg_ids = MsgIds,
                                       consumer_key = Key} = Ret, Corr, Pid},
            Aux0, RaAux0) ->
     case ra_aux:machine_state(RaAux0) of
-        #?STATE{cfg = #cfg{delivery_limit = undefined},
+        #?STATE{cfg = #cfg{delivery_limit = undefined,
+                           acquired_limit = undefined},
                 consumers = Consumers} ->
             case find_consumer(Key, Consumers) of
                 {ConsumerKey, #consumer{checked_out = Checked}} ->
@@ -1517,7 +2188,8 @@ handle_aux(_RaftState, cast, {#return{msg_ids = MsgIds,
                     {no_reply, Aux0, RaAux0}
             end;
         _ ->
-            %% for returns with a delivery limit set we can just return as before
+            %% for returns with a delivery or acquired limit set we can just
+            %% return as before
             {no_reply, Aux0, RaAux0, [{append, Ret, {notify, Corr, Pid}}]}
     end;
 
@@ -1572,6 +2244,15 @@ handle_aux(_, _, {get_checked_out, ConsumerKey, MsgIds}, Aux0, RaAux0) ->
         _ ->
             {reply, {error, consumer_not_found}, Aux0, RaAux0}
     end;
+handle_aux(RaState, Type, {resolve_txns, TxnIds}, Aux, RaAux) ->
+    handle_aux(RaState, Type, {resolve_txns, TxnIds, []}, Aux, RaAux);
+handle_aux(leader, _, {resolve_txns, Open, Prepared},
+           #?AUX{name = Name, cache = Cache} = Aux, RaAux) ->
+    {no_reply, Aux#?AUX{cache = rabbit_txn_resolver:resolve({Name, node()}, ?MODULE,
+                                                         Open, Prepared, Cache)},
+     RaAux};
+handle_aux(_RaState, _, {resolve_txns, _Open, _Prepared}, Aux, RaAux) ->
+    {no_reply, Aux, RaAux};
 handle_aux(_RaState, cast, tick, #?AUX{name = _Name} = State0,
            RaAux) ->
     Aux = eval_gc(RaAux, ra_aux:machine_state(RaAux), State0),
@@ -1902,8 +2583,17 @@ cancel_consumer(Meta, ConsumerKey,
     %% single active consumer on, consumers are waiting
     case Cons0 of
         #{ConsumerKey := #consumer{status = _}} ->
-            % The active consumer is to be removed
-            cancel_consumer0(Meta, ConsumerKey, State0,
+            % The active consumer is to be removed. A cancelled consumer
+            % that consumes again also has a waiting entry under its key.
+            State1 = case lists:keytake(ConsumerKey, 1, Waiting0) of
+                         {value, {_, Con}, Waiting} ->
+                             S = release_deferred_claims(ConsumerKey, Con,
+                                                         State0),
+                             S#?STATE{waiting_consumers = Waiting};
+                         false ->
+                             State0
+                     end,
+            cancel_consumer0(Meta, ConsumerKey, State1,
                              Effects0, Reason);
         _ ->
             % The cancelled consumer is not active or cancelled
@@ -1992,22 +2682,9 @@ activate_next_consumer(#?STATE{consumers = Cons0,
         end,
 
     case {active_consumer(Cons0), NextConsumer} of
-        {undefined, {NextCKey, #consumer{cfg = NextCCfg} = NextC}} ->
+        {undefined, {NextCKey, NextC}} ->
             Remaining = tl(Waiting0),
-            %% TODO: can this happen?
-            Consumer = case maps:get(NextCKey, Cons0, undefined) of
-                           undefined ->
-                               NextC;
-                           Existing ->
-                               %% there was an exisiting non-active consumer
-                               %% just update the existing cancelled consumer
-                               %% with the new config, keeping any claims
-                               %% held by the waiting entry
-                               #consumer{deferred_claims = NextClaims} = NextC,
-                               add_deferred_claims(
-                                 NextClaims,
-                                 Existing#consumer{cfg = NextCCfg})
-                       end,
+            Consumer = revive_consumer(NextCKey, NextC, Cons0),
             #?STATE{service_queue = ServiceQueue} = State0,
             ServiceQueue1 = maybe_queue_consumer(NextCKey,
                                                  Consumer,
@@ -2021,12 +2698,13 @@ activate_next_consumer(#?STATE{consumers = Cons0,
             {State, Effects};
         {{ActiveCKey, #consumer{cfg = #consumer_cfg{priority = ActivePriority},
                                 checked_out = ActiveChecked} = Active},
-         {NextCKey, ?CONSUMER_PRIORITY(WaitingPriority) = Consumer}}
+         {NextCKey, ?CONSUMER_PRIORITY(WaitingPriority) = NextC}}
           when WaitingPriority > ActivePriority andalso
                map_size(ActiveChecked) == 0 ->
             Remaining = tl(Waiting0),
             %% the next consumer is a higher priority and should take over
             %% and this consumer does not have any pending messages
+            Consumer = revive_consumer(NextCKey, NextC, Cons0),
             #?STATE{service_queue = ServiceQueue} = State0,
             ServiceQueue1 = maybe_queue_consumer(NextCKey,
                                                  Consumer,
@@ -2056,6 +2734,36 @@ activate_next_consumer(#?STATE{consumers = Cons0,
         _ ->
             %% no activation
             {State0, Effects0}
+    end.
+
+%% A cancelled consumer that consumes again while another consumer is
+%% active waits under the same key. Its cancelled entry holds the
+%% pending messages, so it is updated from the waiting entry, not replaced.
+revive_consumer(ConsumerKey,
+                #consumer{cfg = #consumer_cfg{credit_mode = Mode} = Cfg,
+                          status = Status,
+                          credit = Credit0,
+                          delivery_count = DeliveryCount,
+                          drain = Drain,
+                          deferred_claims = Claims} = Waiting,
+                Consumers) ->
+    case Consumers of
+        #{ConsumerKey := #consumer{checked_out = Checked} = Cancelled} ->
+            Credit = case Mode of
+                         {simple_prefetch, _} ->
+                             max(0, Credit0 - map_size(Checked));
+                         _ ->
+                             Credit0
+                     end,
+            Consumer = Cancelled#consumer{cfg = Cfg,
+                                          status = Status,
+                                          credit = Credit,
+                                          delivery_count = DeliveryCount,
+                                          drain = Drain,
+                                          timed_out_msg_ids = []},
+            add_deferred_claims(Claims, Consumer);
+        #{} ->
+            Waiting
     end.
 
 active_consumer({CKey, #consumer{status = Status} = Consumer, _I})
@@ -2096,8 +2804,13 @@ maybe_return_all(#{system_time := Ts} = Meta, ConsumerKey,
                                  status = cancelled},
                S0), Effects0};
         _ ->
-            {S1, Effects} = return_all(Meta, S0, Effects0, ConsumerKey,
-                                       Consumer, Reason == down),
+            {Consumer1, S01} = orphan_settling(ConsumerKey, Consumer,
+                                               Reason == down, S0),
+            %% Stop `update_or_remove_con/4` moving a `quiescing` consumer to
+            %% the waiting consumers.
+            {S1, Effects} = return_all(Meta, S01, Effects0, ConsumerKey,
+                                       Consumer1#consumer{status = cancelled},
+                                       Reason == down),
             case S1#?STATE.consumers of
                 #{ConsumerKey := _} ->
                     S2 = release_deferred_claims(ConsumerKey, Consumer, S1),
@@ -2348,15 +3061,18 @@ return(Meta, ConsumerKey, Consumer0,
     {State3, Effects2} = activate_next_consumer({State2, Effects1}),
     checkout(Meta, State0, State3, Effects2).
 
-return_multiple(Meta, ConsumerKey, #consumer{checked_out = Checked} = Consumer,
+return_multiple(Meta, ConsumerKey, Consumer,
                 MsgIds, IncrDelCount, Anns, Effects0,
                 #?STATE{consumers = Consumers} = State0) ->
     State1 = State0#?STATE{consumers = Consumers#{ConsumerKey => Consumer}},
     {State, Effects} =
         lists:foldl(
           fun(MsgId, Acc = {S0, E0}) ->
-                  case Checked of
-                      #{MsgId := CMsg} ->
+                  %% `MsgIds` can repeat an id and returning the last
+                  %% pending message removes a cancelled consumer.
+                  case S0#?STATE.consumers of
+                      #{ConsumerKey :=
+                            #consumer{checked_out = #{MsgId := CMsg}}} ->
                           return_one(Meta, MsgId, CMsg, IncrDelCount, Anns,
                                      S0, E0, ConsumerKey);
                       #{} ->
@@ -2540,9 +3256,8 @@ return_one(#{system_time := Ts} = Meta, MsgId,
                    dlx = DlxState0,
                    reclaimable_bytes = ReclaimableBytes0,
                    last_command_time = LastTs,
-                   cfg = #cfg{delivery_limit = DeliveryLimit,
-                              delayed_retry = DelayedRetry,
-                              dead_letter_handler = DLH}} = State0,
+                   cfg = #cfg{delayed_retry = DelayedRetry,
+                              dead_letter_handler = DLH} = Cfg} = State0,
            Effects0, ConsumerKey) ->
     %% Use monotonic timestamp to prevent message reordering due to
     %% non-monotonic Ra timestamps.
@@ -2551,10 +3266,8 @@ return_one(#{system_time := Ts} = Meta, MsgId,
     Msg = incr_msg_headers(Msg0, DeliveryFailed, Anns),
     Header = get_msg_header(Msg),
 
-    case get_header(delivery_count, Header) of
-        DeliveryCount
-          when is_integer(DeliveryCount) andalso
-               DeliveryCount > DeliveryLimit ->
+    case is_limit_exceeded(Header, Cfg) of
+        true ->
             {DlxState, RetainedBytes, DlxEffects} =
                 discard_or_dead_letter([Msg], delivery_limit, DLH, DlxState0),
             %% subtract retained bytes as complete/6 will add them on irrespective
@@ -2566,7 +3279,7 @@ return_one(#{system_time := Ts} = Meta, MsgId,
             {State, Effects} = complete(Meta, ConsumerKey, [MsgId],
                                         Con0, State1, Effects0),
             {State, Effects ++ DlxEffects};
-        _ ->
+        false ->
             Checked = maps:remove(MsgId, Checked0),
             Con = Con0#consumer{checked_out = Checked,
                                 credit = increase_credit(Con0, 1)},
@@ -2583,6 +3296,14 @@ return_one(#{system_time := Ts} = Meta, MsgId,
             State = update_or_remove_con(Meta, ConsumerKey, Con, State1),
             {add_bytes_return(Header, State), Effects0}
     end.
+
+is_limit_exceeded(Header, #cfg{delivery_limit = DeliveryLimit,
+                               acquired_limit = AcquiredLimit}) ->
+    is_count_over(get_header(delivery_count, Header), DeliveryLimit) orelse
+    is_count_over(get_header(acquired_count, Header), AcquiredLimit).
+
+is_count_over(Count, Limit) ->
+    is_integer(Count) andalso is_integer(Limit) andalso Count > Limit.
 
 get_delivery_time(Ts, Msg) ->
     case mc:is(Msg) of
@@ -2642,12 +3363,23 @@ calculate_ready_at(Ts, Min, Max, Header) ->
     Ts + Delay.
 
 return_all(Meta, #?STATE{consumers = Cons} = State0, Effects0, ConsumerKey,
-           #consumer{checked_out = Checked} = Con, DeliveryFailed) ->
+           #consumer{checked_out = Checked0} = Con, DeliveryFailed) ->
     State = State0#?STATE{consumers = Cons#{ConsumerKey => Con}},
+    %% Messages with a pending settlement are not returned implicitly.
+    Checked = maps:without(maps:keys(settling_msg_ids(ConsumerKey, State0)), Checked0),
     maps:fold(fun (MsgId, CMsg, {S, E}) ->
                       return_one(Meta, MsgId, CMsg, DeliveryFailed, #{},
                                  S, E, ConsumerKey)
               end, {State, Effects0}, maps:iterator(Checked, ordered)).
+
+reset_consumer_timeout(State, Effects) ->
+    case next_consumer_timeout(State) of
+        infinity ->
+            {State#?STATE{next_consumer_timeout = infinity}, Effects};
+        Timeout ->
+            {State#?STATE{next_consumer_timeout = Timeout},
+             [{timer, evaluate_consumer_timeout, Timeout, {abs, true}} | Effects]}
+    end.
 
 checkout(Meta, OldState, State, Effects) ->
     checkout(Meta, OldState, State, Effects, ok).
@@ -2669,7 +3401,18 @@ checkout(#{index := Index} = Meta,
                            dlx = DlxState},
     Effects2 = DlxDeliveryEffects ++ Effects1,
     {State, Effects} = evaluate_limit(Index, OldState, State2, Effects2),
-    {State, Reply, Effects}.
+    {maybe_clear_unsorted_pq(State), Reply, Effects}.
+
+maybe_clear_unsorted_pq(#?STATE{txns = #txns{unsorted_pq = true} = Txns,
+                                messages = Messages} = State) ->
+    case rabbit_fifo_pq:len(Messages) of
+        0 ->
+            State#?STATE{txns = Txns#txns{unsorted_pq = false}};
+        _ ->
+            State
+    end;
+maybe_clear_unsorted_pq(State) ->
+    State.
 
 checkout0(Meta, {success, ConsumerKey, MsgId,
                  Msg, ExpiredMsg, State, Effects},
@@ -3288,8 +4031,8 @@ checkout_one(#{system_time := Ts} = Meta, ExpiredMsg0, InitState0, Effects0) ->
                                                   BytesEnqueue - Size,
                                               next_consumer_timeout =
                                                   min(Timeout, NextConTimeout)},
-                            State = update_or_remove_con(Meta, ConsumerKey,
-                                                         Con, State1),
+                            State = update_or_remove_popped_con(
+                                      Meta, ConsumerKey, Con, State1),
                             {success, ConsumerKey, Next, Msg, ExpiredMsg,
                              State, Effects1}
                     end;
@@ -3519,6 +4262,21 @@ update_or_remove_con(_Meta, ConsumerKey,
                  service_queue = maybe_queue_consumer(ConsumerKey, Con,
                                                       ServiceQueue)}.
 
+%% The consumer was just taken out of the service queue, so it is put back
+%% without the linear `priority_queue:member/2` check.
+update_or_remove_popped_con(_Meta, ConsumerKey,
+                            #consumer{cfg = #consumer_cfg{lifetime = auto,
+                                                          priority = P},
+                                      status = up,
+                                      credit = Credit} = Con,
+                            #?STATE{consumers = Cons,
+                                    service_queue = ServiceQueue} = State)
+  when Credit > 0 ->
+    State#?STATE{consumers = maps:put(ConsumerKey, Con, Cons),
+                 service_queue = priority_queue:in(ConsumerKey, P, ServiceQueue)};
+update_or_remove_popped_con(Meta, ConsumerKey, Con, State) ->
+    update_or_remove_con(Meta, ConsumerKey, Con, State).
+
 maybe_queue_consumer(Key, #consumer{credit = Credit,
                                     status = up,
                                     cfg = #consumer_cfg{priority = P}},
@@ -3583,6 +4341,14 @@ update_consumer(Meta, ConsumerKey, {Tag, Pid}, ConsumerMeta,
             %% add as a new waiting consumer
             Credit = included_credit(Mode),
             DeliveryCount = initial_delivery_count(Mode),
+            %% The pending messages of a cancelled consumer under this key
+            %% can still be settled, so their ids must not be used again.
+            NextMsgId = case Cons0 of
+                            #{ConsumerKey := #consumer{next_msg_id = Id}} ->
+                                Id;
+                            #{} ->
+                                0
+                        end,
             Consumer = #consumer{cfg = #consumer_cfg{tag = Tag,
                                                      pid = Pid,
                                                      lifetime = Life,
@@ -3590,6 +4356,7 @@ update_consumer(Meta, ConsumerKey, {Tag, Pid}, ConsumerMeta,
                                                      priority = Priority,
                                                      credit_mode = Mode,
                                                      timeout = Timeout},
+                                 next_msg_id = NextMsgId,
                                  credit = Credit,
                                  delivery_count = DeliveryCount},
             Waiting = add_waiting({ConsumerKey, Consumer}, Waiting0),
@@ -3633,7 +4400,8 @@ merge_consumer(_Meta, #consumer{cfg = CCfg, checked_out = Checked} = Consumer,
                                               credit_mode = Mode,
                                               lifetime = Life},
                       status = up,
-                      credit = NewCredit}.
+                      credit = NewCredit,
+                      timed_out_msg_ids = []}.
 
 included_credit({simple_prefetch, Credit}) ->
     Credit;
@@ -3751,8 +4519,19 @@ is_over_limit(#?STATE{cfg = #cfg{max_length = MaxLength,
                        msg_bytes_enqueue = BytesEnq,
                        dlx = DlxState} = State) ->
     {NumDlx, BytesDlx} = dlx_stat(DlxState),
-    (messages_ready_plus_delayed(State) + NumDlx > MaxLength) orelse
-    (BytesEnq + BytesDlx > MaxBytes).
+    {NumTxn, BytesTxn} = txn_reserved(State),
+    (messages_ready_plus_delayed(State) + NumDlx + NumTxn > MaxLength) orelse
+    (BytesEnq + BytesDlx + BytesTxn > MaxBytes).
+
+%% With reject-publish, pending transactional enqueues count towards the
+%% limits, because their commit cannot be refused. With drop-head, they do
+%% not, because uncommitted work must not drop ready messages.
+txn_reserved(#?STATE{cfg = #cfg{overflow_strategy = reject_publish},
+                     txns = #txns{num_enqueues = Num,
+                                  enqueue_bytes = Bytes}}) ->
+    {Num, Bytes};
+txn_reserved(_) ->
+    {0, 0}.
 
 is_below_soft_limit(#?STATE{cfg = #cfg{max_length = undefined,
                                         max_bytes = undefined}}) ->
@@ -3762,8 +4541,9 @@ is_below_soft_limit(#?STATE{cfg = #cfg{max_length = MaxLength,
                              msg_bytes_enqueue = BytesEnq,
                              dlx = DlxState} = State) ->
     {NumDlx, BytesDlx} = dlx_stat(DlxState),
-    is_below(MaxLength, messages_ready_plus_delayed(State) + NumDlx) andalso
-    is_below(MaxBytes, BytesEnq + BytesDlx).
+    {NumTxn, BytesTxn} = txn_reserved(State),
+    is_below(MaxLength, messages_ready_plus_delayed(State) + NumDlx + NumTxn) andalso
+    is_below(MaxBytes, BytesEnq + BytesDlx + BytesTxn).
 
 is_below(undefined, _Num) ->
     true;
@@ -3859,6 +4639,45 @@ make_delayed({retry, Mode} = Op) when Mode =:= all orelse
 make_delayed({assign_deferred, _ConsumerKey, Tokens} = Op) when is_list(Tokens) ->
     #delayed_cmd{op = Op}.
 
+%% Wraps an enqueue or a settlement as transactional work.
+-spec make_tx(rabbit_txn_log:txn_id(), protocol()) -> protocol().
+make_tx(TxnId, Cmd)
+  when is_binary(TxnId) andalso
+       (is_record(Cmd, ?ENQ_V2) orelse
+        is_record(Cmd, settle) orelse
+        is_record(Cmd, return) orelse
+        is_record(Cmd, discard) orelse
+        is_record(Cmd, modify)) ->
+    #tx{txn_id = TxnId, cmd = Cmd}.
+
+-spec make_tx_discharge(rabbit_txn_log:txn_id(), rabbit_queue_type:txn_outcome()) -> protocol().
+make_tx_discharge(TxnId, Outcome)
+  when is_binary(TxnId) andalso
+       (Outcome =:= commit orelse Outcome =:= abort) ->
+    #tx_discharge{txn_id = TxnId, outcome = Outcome}.
+
+-spec make_tx_prepare(rabbit_txn_log:txn_id()) -> protocol().
+make_tx_prepare(TxnId) when is_binary(TxnId) ->
+    #tx_prepare{txn_id = TxnId}.
+
+-spec is_enqueue(protocol()) -> boolean().
+is_enqueue(Cmd) ->
+    is_record(Cmd, ?ENQ_V2) orelse
+    is_record(Cmd, enqueue).
+
+-spec txn_command(protocol()) ->
+    {enqueue | settle | discharge | prepare, rabbit_txn_log:txn_id()} | undefined.
+txn_command(#tx{txn_id = TxnId, cmd = #?ENQ_V2{}}) ->
+    {enqueue, TxnId};
+txn_command(#tx{txn_id = TxnId}) ->
+    {settle, TxnId};
+txn_command(#tx_discharge{txn_id = TxnId}) ->
+    {discharge, TxnId};
+txn_command(#tx_prepare{txn_id = TxnId}) ->
+    {prepare, TxnId};
+txn_command(_) ->
+    undefined.
+
 add_bytes_drop(Header,
                #?STATE{msg_bytes_enqueue = Enqueue} = State) ->
     Size = get_header(size, Header),
@@ -3952,10 +4771,14 @@ suspected_pids_for(Node, #?STATE{consumers = Cons0,
                    (_, Acc) -> Acc
                 end, Enqs, WaitingConsumers0).
 
+%% A pending transaction, which can be a prepared XA branch, keeps the queue
+%% in use.
 is_expired(Ts, #?STATE{cfg = #cfg{expires = Expires},
                        last_active = LastActive,
-                       consumers = Consumers})
-  when is_number(LastActive) andalso is_number(Expires) ->
+                       consumers = Consumers,
+                       txns = #txns{by_owner = ByOwner}})
+  when is_number(LastActive) andalso is_number(Expires) andalso
+       map_size(ByOwner) =:= 0 ->
     %% TODO: should it be active consumers?
     Active = maps:filter(fun (_, #consumer{status = {suspected_down, _}}) ->
                                  false;
@@ -4035,15 +4858,32 @@ convert(Meta, 6, To, State) ->
 convert(Meta, 7, To, State) ->
     convert(Meta, 8, To, rabbit_fifo_v8:convert_v7_to_v8(Meta, State));
 convert(Meta, 8, To, State) ->
-    convert(Meta, 9, To, convert_v8_to_v9(Meta, State)).
+    convert(Meta, 9, To, rabbit_fifo_v9:convert_v8_to_v9(Meta, State));
+convert(Meta, 9, To, State) ->
+    convert(Meta, 10, To, convert_v9_to_v10(Meta, State)).
 
-smallest_raft_index(#?STATE{messages = Messages,
+smallest_raft_index(State) ->
+    smallest_raft_index(exact, State).
+
+%% While a commit has put messages into the priority queue out of order,
+%% the estimate might be higher than the smallest index, because the exact
+%% value needs all indexes of the priority queue.
+smallest_raft_index(Precision,
+                    #?STATE{messages = Messages,
                             returns = Returns,
                             consumers = Consumers,
                             delayed = #delayed{tree = Tree},
                             dlx = #?DLX{consumer = DlxConsumer,
-                                        discards = Discards}}) ->
-    Min0 = rabbit_fifo_pq:get_lowest_index(Messages),
+                                        discards = Discards},
+                            txns = Txns}) ->
+    %% undefined sorts after every index.
+    MinPq = case Txns of
+                #txns{unsorted_pq = true} when Precision =:= exact ->
+                    lists:min([undefined | rabbit_fifo_pq:indexes(Messages)]);
+                _ ->
+                    rabbit_fifo_pq:get_lowest_index(Messages)
+            end,
+    Min0 = lists:min([MinPq | txn_indexes(Txns)]),
     Min1 = lqueue:fold(fun (Msg, Acc) ->
                                min(get_msg_idx(Msg), Acc)
                        end, Min0, Returns),
@@ -4120,7 +4960,10 @@ get_msg_from_cmd(#?ENQ_V2{msg = M}) ->
 get_msg_from_cmd(#enqueue{msg = M}) ->
     M;
 get_msg_from_cmd(#requeue{msg = M}) ->
-    M.
+    M;
+get_msg_from_cmd(#tx{cmd = Cmd}) ->
+    %% A committed transactional enqueue keeps the Raft index of its command.
+    get_msg_from_cmd(Cmd).
 
 initial_delivery_count({credited, Count}) ->
     Count;
@@ -4318,15 +5161,17 @@ discard(Meta, MsgIds, ConsumerKey,
                 dlx = DlxState0} = State0) ->
     %% We publish to dead-letter exchange in the same order
     %% as messages got rejected by the client.
-    DiscardMsgs = lists:filtermap(
-                    fun(Id) ->
-                            case maps:get(Id, Checked, undefined) of
-                                undefined ->
-                                    false;
-                                ?C_MSG(Msg0) ->
-                                    {true, incr_msg_headers(Msg0, DelFailed, Anns)}
-                            end
-                    end, MsgIds),
+    {DiscardMsgsRev, _} =
+        lists:foldl(
+          fun(Id, {Acc, Ch0}) ->
+                  case maps:take(Id, Ch0) of
+                      {?C_MSG(Msg0), Ch} ->
+                          {[incr_msg_headers(Msg0, DelFailed, Anns) | Acc], Ch};
+                      error ->
+                          {Acc, Ch0}
+                  end
+          end, {[], Checked}, MsgIds),
+    DiscardMsgs = lists:reverse(DiscardMsgsRev),
     {DlxState, RetainedBytes, Effects} =
         discard_or_dead_letter(DiscardMsgs, rejected, DLH, DlxState0),
     State = State0#?STATE{dlx = DlxState,
@@ -4411,7 +5256,12 @@ exec_read(Flru0, ReadPlan, Msgs) ->
             {lists:map(fun ({MsgId, Msg}) ->
                                Idx = get_msg_idx(Msg),
                                Header = get_msg_header(Msg),
-                               Cmd = maps:get(Idx, Entries),
+                               Cmd = case Entries of
+                                         #{Idx := C} ->
+                                             C;
+                                         #{} ->
+                                             missing_log_entries(Msgs, Entries)
+                                     end,
                                {MsgId, {Header, get_msg_from_cmd(Cmd)}}
                        end, Msgs), Flru}
     catch exit:{missing_key, _}
@@ -4423,6 +5273,21 @@ exec_read(Flru0, ReadPlan, Msgs) ->
               %% retry without segment cache
               exec_read(undefined, ReadPlan, Msgs)
     end.
+
+%% Ra returns fewer entries than requested when it has lost some locally.
+-spec log_read_failed([ra:index()], list(), list()) -> no_return().
+log_read_failed(Idxs, Log, _Stack) when length(Log) < length(Idxs) ->
+    erlang:error({missing_log_entries,
+                  #{requested => Idxs, read => length(Log)}});
+log_read_failed(_Idxs, _Log, Stack) ->
+    erlang:raise(error, function_clause, Stack).
+
+-spec missing_log_entries([{msg_id(), msg()}], map()) -> no_return().
+missing_log_entries(Msgs, Entries) ->
+    erlang:error({missing_log_entries,
+                  #{missing => [Idx || {_, Msg} <- Msgs,
+                                       Idx <- [get_msg_idx(Msg)],
+                                       not is_map_key(Idx, Entries)]}}).
 
 maps_ordered_keys(Map) ->
     lists:sort(maps:keys(Map)).
@@ -4451,6 +5316,13 @@ estimate_reclaimable_size(#purge_nodes{}) ->
     64;
 estimate_reclaimable_size(#requeue{}) ->
     0;
+estimate_reclaimable_size(#tx{cmd = Cmd}) ->
+    %% A transactional enqueue holds the message body.
+    estimate_reclaimable_size(Cmd);
+estimate_reclaimable_size(#tx_discharge{}) ->
+    64;
+estimate_reclaimable_size(#tx_prepare{}) ->
+    64;
 estimate_reclaimable_size(#enqueue{}) ->
     0;
 estimate_reclaimable_size({nodeup, _}) ->
@@ -4683,7 +5555,10 @@ discard_or_dead_letter(Msgs0, Reason, {at_most_once, {Mod, Fun, Args}}, State) -
     %% reading from disk inside the qq process
     Effect = {log, Idxs,
               fun (Log) ->
-                      Lookup = maps:from_list(lists:zip(Idxs, Log)),
+                      Lookup = try maps:from_list(lists:zip(Idxs, Log))
+                               catch error:function_clause:Stack ->
+                                         log_read_failed(Idxs, Log, Stack)
+                               end,
                       Msgs = [begin
                                   Idx = get_msg_idx(Msg),
                                   Hdr = get_msg_header(Msg),
@@ -4758,11 +5633,14 @@ dlx_delivery_effects(CPid, Msgs0) ->
     {RaftIdxs, RsnIds} = lists:unzip(Msgs1),
     [{log, RaftIdxs,
       fun(Log) ->
-              Msgs = lists:zipwith(
-                       fun (Cmd, {Reason, H, MsgId}) ->
-                               {MsgId, {Reason,
-                                        annotate_msg(H, rabbit_fifo:get_msg_from_cmd(Cmd))}}
-                       end, Log, RsnIds),
+              Msgs = try lists:zipwith(
+                           fun (Cmd, {Reason, H, MsgId}) ->
+                                   {MsgId, {Reason,
+                                            annotate_msg(H, rabbit_fifo:get_msg_from_cmd(Cmd))}}
+                           end, Log, RsnIds)
+                     catch error:function_clause:Stack ->
+                               log_read_failed(RaftIdxs, Log, Stack)
+                     end,
               [{send_msg, CPid, {dlx_event, self(), {dlx_delivery, Msgs}}, [cast]}]
       end}].
 

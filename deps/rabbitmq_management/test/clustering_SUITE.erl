@@ -184,9 +184,15 @@ qq_replicas_grow(Config) ->
     Body = [{strategy, <<"all">>},
             {queue_pattern, <<"qq.24">>},
             {vhost_pattern, <<".*">>}],
-    http_post(Config, "/queues/quorum/replicas/on/" ++ Nodename1 ++ "/grow",
-              Body, ?NO_CONTENT),
-    ?awaitMatch(#{members := [_, _]}, http_get(Config, "/queues/%2F/qq.24"), 30000),
+    %% Grow skips the queue while it elects a new leader after the
+    %% replica deletion.
+    ?awaitMatch(#{members := [_, _]},
+                begin
+                    http_post(Config,
+                              "/queues/quorum/replicas/on/" ++ Nodename1 ++ "/grow",
+                              Body, ?NO_CONTENT),
+                    http_get(Config, "/queues/%2F/qq.24")
+                end, 30000, 500),
 
     http_delete(Config, "/queues/%2F/qq.24", ?NO_CONTENT),
 

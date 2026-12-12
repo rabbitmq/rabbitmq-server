@@ -47,6 +47,28 @@
   </div>
 </div>
 
+<% if (!disable_stats && queue.num_pending_txns !== undefined) { %>
+<div class="section">
+  <h2>Transactions</h2>
+  <div class="hider updatable">
+    <table class="facts">
+      <tr>
+        <th>Pending transactions <span class="help" id="queue-pending-transactions"></span></th>
+        <td class="r"><%= fmt_num_thousands(queue.num_pending_txns) %></td>
+      </tr>
+      <tr>
+        <th>Pending posts <span class="help" id="queue-pending-posts"></span></th>
+        <td class="r"><%= fmt_num_thousands(queue.num_pending_txn_posts) %></td>
+      </tr>
+      <tr>
+        <th>Pending retirements <span class="help" id="queue-pending-retirements"></span></th>
+        <td class="r"><%= fmt_num_thousands(queue.num_pending_txn_retirements) %></td>
+      </tr>
+    </table>
+  </div>
+</div>
+<% } %>
+
 <% if (rates_mode == 'detailed') { %>
 <div class="section-hidden">
 <h2>Message rates breakdown</h2>

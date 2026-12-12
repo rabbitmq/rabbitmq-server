@@ -8759,11 +8759,16 @@ consumer_timeout(Config, QName, LinkProperties) ->
     %% Our consumer's timeout state should now be cleared in the queue
     %% so that we should receive more messages.
     ok = amqp10_client:flow_link_credit(Receiver, 3, never),
+    %% QQ machine version 9 does not count a consumer timeout as a failed delivery.
+    DelCount = case lists:min(rabbit_ct_broker_helpers:rpc_all(
+                                Config, rabbit_fifo, version, [])) of
+                   V when V >= 10 -> 1;
+                   _ -> 0
+               end,
     %% We expect that RabbitMQ requeues and redelivers in the correct order.
     receive {amqp10_msg, Receiver, M1Redelivered} ->
                 ?assertEqual([<<"msg1">>], amqp10_msg:body(M1Redelivered)),
-                %% Timed out messages should not count as failure
-                ?assertMatch(#{delivery_count := 0,
+                ?assertMatch(#{delivery_count := DelCount,
                                first_acquirer := false},
                              amqp10_msg:headers(M1Redelivered)),
                 ?assertMatch(#{<<"x-acquired-count">> := 1},
@@ -8773,7 +8778,7 @@ consumer_timeout(Config, QName, LinkProperties) ->
     end,
     receive {amqp10_msg, Receiver, M2Redelivered} ->
                 ?assertEqual([<<"msg2">>], amqp10_msg:body(M2Redelivered)),
-                ?assertMatch(#{delivery_count := 0,
+                ?assertMatch(#{delivery_count := DelCount,
                                first_acquirer := false},
                              amqp10_msg:headers(M2Redelivered)),
                 ?assertMatch(#{<<"x-acquired-count">> := 1},
