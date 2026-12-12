@@ -526,6 +526,7 @@ connection_created(#state{proc_state = ProcState}) ->
              {user, rabbit_stomp_processor:info(user, ProcState)},
              {vhost, rabbit_stomp_processor:info(vhost, ProcState)},
              {node, node()},
+             {client_properties, rabbit_stomp_processor:info(client_properties, ProcState)},
              {connected_at, rabbit_stomp_processor:info(connected_at, ProcState)}],
     rabbit_stomp_processor:connection_created(ProcState, Infos).
 
