@@ -535,6 +535,7 @@ handle_dest({{'DOWN', #resource{kind = queue,
 handle_dest(clear_permission_cache, State) ->
     _TRef = erlang:send_after(?PERMISSION_CACHE_TTL, self(), clear_permission_cache),
     erase(local_shovel_permission_cache),
+    erase(local_shovel_topic_permission_cache),
     State;
 handle_dest({conserve_resources, Alarm, Conserve}, #{dest := #{alarms := Alarms0} = Dest} = State0) ->
     Alarms = case Conserve of
@@ -854,25 +855,31 @@ check_queue(QName, _QArgs, VHost, User) ->
 %% consume and the delivery. The result is cached because the destination
 %% check runs for every forwarded message.
 check_resource_access(User = #user{username = Username}, Resource, Permission) ->
-    Cache = case get(local_shovel_permission_cache) of
+    with_permission_cache(
+      local_shovel_permission_cache, {Resource, Permission}, Username,
+      fun() ->
+              rabbit_access_control:check_resource_access(
+                User, Resource, Permission, #{})
+      end).
+
+with_permission_cache(CacheName, Key, Username, CheckFun) ->
+    Cache = case get(CacheName) of
                 undefined -> [];
                 C         -> C
             end,
-    Key = {Resource, Permission},
     case lists:member(Key, Cache) of
         true ->
             ok;
         false ->
             try
-                ok = rabbit_access_control:check_resource_access(
-                       User, Resource, Permission, #{}),
+                ok = CheckFun(),
                 CacheTail = lists:sublist(Cache, ?MAX_PERMISSION_CACHE_SIZE - 1),
-                put(local_shovel_permission_cache, [Key | CacheTail]),
+                put(CacheName, [Key | CacheTail]),
                 ok
             catch
-                exit:#amqp_error{name = access_refused} ->
-                    ?LOG_ERROR("Local shovel user ~ts was refused ~ts access to ~ts",
-                               [Username, Permission, rabbit_misc:rs(Resource)]),
+                exit:#amqp_error{name = access_refused, explanation = Msg} ->
+                    ?LOG_ERROR("Local shovel user ~ts was refused access: ~ts",
+                               [Username, Msg]),
                     exit({shutdown, {access_refused, Username}})
             end
     end.
@@ -956,7 +963,39 @@ route(Msg, #{current := #{vhost := VHost, user := User}}) ->
     ExchangeName = rabbit_misc:r(VHost, exchange, mc:exchange(Msg)),
     ok = check_resource_access(User, ExchangeName, write),
     Exchange = rabbit_exchange:lookup_or_die(ExchangeName),
+    ok = check_internal_exchange(User, Exchange),
+    ok = check_topic_access(User, Exchange, mc:routing_keys(Msg)),
     rabbit_exchange:route(Exchange, Msg, #{return_binding_keys => true}).
+
+check_internal_exchange(#user{username = Username}, #exchange{name = XName,
+                                                              internal = true}) ->
+    ?LOG_ERROR("Local shovel user ~ts cannot publish to internal ~ts",
+               [Username, rabbit_misc:rs(XName)]),
+    exit({shutdown, {access_refused, Username}});
+check_internal_exchange(_User, _Exchange) ->
+    ok.
+
+check_topic_access(User = #user{username = Username},
+                   #exchange{type = topic,
+                             name = XName = #resource{virtual_host = VHost}},
+                   RoutingKeys) ->
+    Resource = XName#resource{kind = topic},
+    VariableMap = #{<<"vhost">> => VHost,
+                    <<"username">> => Username},
+    lists:foreach(
+      fun(RoutingKey) ->
+              with_permission_cache(
+                local_shovel_topic_permission_cache,
+                {Resource, RoutingKey, write}, Username,
+                fun() ->
+                        rabbit_access_control:check_topic_access(
+                          User, Resource, write,
+                          #{routing_key => RoutingKey,
+                            variable_map => VariableMap})
+                end)
+      end, RoutingKeys);
+check_topic_access(_User, _Exchange, _RoutingKeys) ->
+    ok.
 
 sent_delivery(#{source := #{delivery_count := DeliveryCount0,
                             credit := Credit0} = Src
