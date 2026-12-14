@@ -353,16 +353,9 @@ route(RoutingKey, VirtualHost, SuperStream) ->
     ExchangeName = rabbit_misc:r(VirtualHost, exchange, SuperStream),
     try
         Exchange = rabbit_exchange:lookup_or_die(ExchangeName),
-<<<<<<< HEAD
-        Content = #content{properties = #'P_basic'{}},
-        {ok, DummyMsg} = mc_amqpl:message(ExchangeName,
-                                          RoutingKey,
-                                          Content),
-=======
         DummyMsg = mc:init(mc_amqp, ?DUMMY_AMQP_VALUE_NULL,
                            #{?ANN_EXCHANGE => ExchangeName#resource.name,
                              ?ANN_ROUTING_KEYS => [RoutingKey]}),
->>>>>>> 4d370d7 (Stream: use an AMQP 1.0 dummy message for the route command)
         case rabbit_exchange:route(Exchange, DummyMsg) of
             [] ->
                 {ok, no_route};
