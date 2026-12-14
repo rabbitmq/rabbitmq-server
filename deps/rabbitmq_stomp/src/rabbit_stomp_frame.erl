@@ -174,7 +174,13 @@ parse_body2(Content, Frame, Chunks, {done, Pos}) ->
     {ok, Frame#stomp_frame{body_iolist = Body}, Rest}.
 
 finalize_chunk(<<>>,  Chunks) -> Chunks;
-finalize_chunk(Chunk, Chunks) -> [Chunk | Chunks].
+finalize_chunk(Chunk, Chunks) -> [detach(Chunk) | Chunks].
+
+detach(Bin) ->
+    case binary:referenced_byte_size(Bin) > 2 * byte_size(Bin) of
+        true  -> binary:copy(Bin);
+        false -> Bin
+    end.
 
 default_value({ok, Value}, _DefaultValue) -> Value;
 default_value(not_found,    DefaultValue) -> DefaultValue.
