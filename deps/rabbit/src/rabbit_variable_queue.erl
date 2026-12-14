@@ -656,11 +656,17 @@ requeue(AckTags, DelFailed, #vqstate { q_head     = QHead0,
 ackfold(MsgFun, Acc, State, AckTags, DelFailed) ->
     {AccN, StateN} =
         lists:foldl(fun(SeqId, {Acc0, State0}) ->
-                            MsgStatus = lookup_pending_ack(SeqId, State0),
-                            {Msg0, State1} = read_msg(MsgStatus, State0),
-                            State2 = maybe_inc_delivery_count(SeqId, DelFailed, State1),
-                            Msg = annotate_delivery_count(MsgStatus#msg_status.seq_id, Msg0, State2),
-                            {MsgFun(Msg, SeqId, Acc0), State2}
+                            %% Tags that are no longer pending are skipped, for example
+                            %% after a consumer was removed and its deliveries were requeued.
+                            case lookup_pending_ack(SeqId, State0) of
+                                none ->
+                                    {Acc0, State0};
+                                MsgStatus ->
+                                    {Msg0, State1} = read_msg(MsgStatus, State0),
+                                    State2 = maybe_inc_delivery_count(SeqId, DelFailed, State1),
+                                    Msg = annotate_delivery_count(MsgStatus#msg_status.seq_id, Msg0, State2),
+                                    {MsgFun(Msg, SeqId, Acc0), State2}
+                            end
                     end, {Acc, State}, AckTags),
     {AccN, a(StateN)}.
 
@@ -1692,7 +1698,7 @@ record_pending_ack(#msg_status { seq_id = SeqId } = MsgStatus,
 lookup_pending_ack(SeqId, #vqstate { ram_pending_ack  = RPA,
                                      disk_pending_ack = DPA}) ->
     case maps:get(SeqId, RPA, none) of
-        none -> maps:get(SeqId, DPA);
+        none -> maps:get(SeqId, DPA, none);
         V    -> V
     end.
 
