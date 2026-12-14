@@ -23,6 +23,7 @@ all() ->
         stats_are_not_leaked,
         stats,
         heartbeat,
+        invalid_heartbeat,
         login_timeout,
         credential_expires,
         authenticated_username_used_after_login,
@@ -186,6 +187,21 @@ heartbeat(Config) ->
                                                   [connection_metrics, Pid]),
     5 = proplists:get_value(timeout, Props),
     rabbit_stomp_client:disconnect(Client),
+    ok.
+
+invalid_heartbeat(Config) ->
+    StompPort = get_stomp_port(Config),
+    [begin
+         {ok, Sock} = gen_tcp:connect(localhost, StompPort, [{active, false}, binary]),
+         Client = {Sock, []},
+         rabbit_stomp_client:send(Client, 'CONNECT',
+                                  [{<<"accept-version">>, <<"1.2">>},
+                                   {<<"login">>, <<"guest">>},
+                                   {<<"passcode">>, <<"guest">>},
+                                   {<<"heart-beat">>, Value}]),
+         {#stomp_frame{command = 'ERROR'}, _} = rabbit_stomp_client:recv(Client),
+         gen_tcp:close(Sock)
+     end || Value <- [<<"5000">>, <<"1,2,3">>, <<"a,b">>, <<>>, <<"5000,">>, <<" 1,1">>]],
     ok.
 
 login_timeout(Config) ->

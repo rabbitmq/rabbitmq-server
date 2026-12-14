@@ -239,7 +239,7 @@ websocket_handle(_Frame, State) ->
     {ok, State}.
 
 websocket_info({send, Msg}, State=#state{frame_type=FrameType}) ->
-    {reply, {FrameType, Msg}, State};
+    {reply, outgoing_frame(FrameType, Msg), State};
 
 websocket_info({conserve_resources, Source, Conserve},
                State = #state{blocked_by = BlockedBy0}) ->
@@ -412,6 +412,15 @@ filter_stomp_protocols(Protocols) ->
         Protocols))).
 
 %%----------------------------------------------------------------------------
+
+outgoing_frame(text, Msg) ->
+    Bin = iolist_to_binary(Msg),
+    case rabbit_binary_parser:validate_utf8(Bin) of
+        ok    -> {text, Bin};
+        error -> {binary, Bin}
+    end;
+outgoing_frame(FrameType, Msg) ->
+    {FrameType, Msg}.
 
 handle_data(Data, State0) ->
     case handle_data1(Data, State0) of

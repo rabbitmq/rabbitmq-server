@@ -266,7 +266,12 @@ create_message_id(ConsumerTag, SessionId, DeliveryTag) ->
                       integer_to_binary(DeliveryTag)]).
 
 trim_headers(Frame = #stomp_frame{headers = Hdrs}) ->
-    Frame#stomp_frame{headers = maps:map(fun(_K, V) -> string:trim(V, leading) end, Hdrs)}.
+    Frame#stomp_frame{headers = maps:map(fun(_K, V) -> trim_leading(V) end, Hdrs)}.
+
+trim_leading(<<C, Rest/binary>>) when C =:= $\s; C =:= $\t; C >= 16#0a, C =< 16#0d ->
+    trim_leading(Rest);
+trim_leading(V) ->
+    V.
 
 internal_tag(Base) ->
     <<?INTERNAL_TAG_PREFIX, Base/binary>>.

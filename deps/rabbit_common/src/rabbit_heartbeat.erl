@@ -74,14 +74,14 @@ start_heartbeat_sender(Sock, TimeoutSec, SendFun, Identity) ->
     %% the 'div 2' is there so that we don't end up waiting for nearly
     %% 2 * TimeoutSec before sending a heartbeat in the boundary case
     %% where the last message was sent just after a heartbeat.
-    heartbeater({Sock, TimeoutSec * 1000 div 2, send_oct, 0,
+    heartbeater({Sock, min(TimeoutSec * 1000 div 2, ?MAX_WAIT), send_oct, 0,
                  fun () -> SendFun(), continue end}, Identity).
 
 start_heartbeat_receiver(Sock, TimeoutSec, ReceiveFun, Identity) ->
     %% we check for incoming data every interval, and time out after
     %% two checks with no change. As a result we will time out between
     %% 2 and 3 intervals after the last data has been received.
-    heartbeater({Sock, TimeoutSec * 1000, recv_oct, 1,
+    heartbeater({Sock, min(TimeoutSec * 1000, ?MAX_WAIT), recv_oct, 1,
                  fun () -> ReceiveFun(), stop end}, Identity).
 
 pause_monitor({_Sender,     none}) -> ok;
