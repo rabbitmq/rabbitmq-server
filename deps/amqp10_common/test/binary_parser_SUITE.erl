@@ -30,6 +30,7 @@ all_tests() ->
      array_element_widths,
      array_compound_elements_parsed_in_place,
      unsupported_type,
+     char_range,
      server_mode_symbolic_body_descriptors,
      server_mode_body_descriptor_prefix_collision,
      validate_valid_messages,
@@ -298,6 +299,25 @@ innermost_binary({map, [{_Key, Val}]}) -> innermost_binary(Val).
 
 unnest_arrays({array, array, [Elem]}, Depth) -> unnest_arrays(Elem, Depth + 1);
 unnest_arrays(Innermost, Depth) -> {Depth, Innermost}.
+
+char_range(_Config) ->
+    Max = {char, 16#10ffff},
+    MaxBin = iolist_to_binary(amqp10_binary_generator:generate(Max)),
+    ?assertEqual({Max, 5}, amqp10_binary_parser:parse(MaxBin)),
+
+    TooLarge = <<16#73, 16#110000:32>>,
+    Expected = {invalid_char_value, 16#110000},
+    ?assertThrow(Expected, amqp10_binary_parser:parse(TooLarge)),
+    ?assertThrow(Expected, amqp10_binary_parser:parse_many(TooLarge, [])),
+
+    Pairs = <<16#a3, 6, "x-mark", TooLarge/binary>>,
+    Annotations = <<16#c1, (byte_size(Pairs) + 1), 2, Pairs/binary>>,
+    Section = <<0, 16#53, 16#72, Annotations/binary>>,
+    ?assertThrow(Expected, amqp10_binary_parser:parse_many(Section, [])),
+    ?assertThrow(Expected, amqp10_binary_parser:parse_many(Section, [{server_mode, true}])),
+
+    Array = <<16#e0, 6, 1, 16#73, 16#110000:32>>,
+    ?assertThrow(Expected, amqp10_binary_parser:parse(Array)).
 
 unsupported_type(_Config) ->
     UnsupportedType = 16#02,
