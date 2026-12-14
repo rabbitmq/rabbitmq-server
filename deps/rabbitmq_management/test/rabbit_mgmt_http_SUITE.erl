@@ -184,6 +184,7 @@ all_tests() -> [
     permissions_administrator_test,
     permissions_vhost_test,
     permissions_vhost_existence_disclosure_test,
+    permissions_vhost_listing_test,
     permissions_amqp_test,
     permissions_queue_delete_test,
     permissions_connection_channel_consumer_test,
@@ -423,6 +424,11 @@ end_per_testcase0(permissions_vhost_existence_disclosure_test, Config) ->
     rabbit_ct_broker_helpers:delete_vhost(Config, <<"nfd_vhost">>),
     rabbit_ct_broker_helpers:delete_user(Config, <<"nfd_user">>),
     rabbit_ct_broker_helpers:delete_user(Config, <<"nfd_policy_user">>),
+    Config;
+end_per_testcase0(permissions_vhost_listing_test, Config) ->
+    rabbit_ct_broker_helpers:delete_vhost(Config, <<"lst_vhost1">>),
+    rabbit_ct_broker_helpers:delete_vhost(Config, <<"lst_vhost2">>),
+    rabbit_ct_broker_helpers:delete_user(Config, <<"lst_user">>),
     Config;
 end_per_testcase0(config_environment_test, Config) ->
     rpc(Config, application, unset_env, [rabbit, config_environment_test_env]),
@@ -2064,6 +2070,40 @@ permissions_vhost_existence_disclosure_test(Config) ->
     http_delete(Config, "/users/nfd_policy_user", {group, '2xx'}),
     passed.
 
+permissions_vhost_listing_test(Config) ->
+    PermArgs = [{configure, <<".*">>}, {write, <<".*">>}, {read, <<".*">>}],
+    http_put(Config, "/users/lst_user", [{password, <<"lst_user">>},
+                                         {tags, <<"management">>}], {group, '2xx'}),
+    http_put(Config, "/vhosts/lst_vhost1", none, {group, '2xx'}),
+    http_put(Config, "/vhosts/lst_vhost2", none, {group, '2xx'}),
+    http_put(Config, "/permissions/lst_vhost1/lst_user", PermArgs, {group, '2xx'}),
+    http_put(Config, "/queues/lst_vhost1/lst_queue", #{durable => true},
+             "lst_user", "lst_user", {group, '2xx'}),
+    Listings = [{"/bindings", rabbit_binding, list, []},
+                {"/exchanges", rabbit_exchange, info_all, []},
+                {"/queues", rabbit_amqqueue, list_all, []},
+                {"/queues?disable_stats=true&enable_queue_totals=true",
+                 rabbit_amqqueue, collect_info_all, ['_']},
+                {"/users/lst_user/queues", rabbit_amqqueue, list_all, []}],
+    Mods = lists:usort([M || {_, M, _, _} <- Listings]),
+    [ok = rpc(Config, meck, new, [M, [passthrough, no_link]]) || M <- Mods],
+    try
+        [begin
+             ok = rpc(Config, meck, reset, [Mods]),
+             http_get(Config, Path, "lst_user", "lst_user", ?OK),
+             Reads = [rpc(Config, meck, num_calls, [M, F, [V | Args]])
+                      || V <- [<<"lst_vhost1">>, <<"lst_vhost2">>]],
+             ?assertEqual({Path, [1, 0]}, {Path, Reads})
+         end || {Path, M, F, Args} <- Listings],
+        assert_list([#{name => <<"lst_queue">>}],
+                    http_get(Config, "/users/lst_user/queues", "lst_user", "lst_user", ?OK)),
+        ok = rpc(Config, ?MODULE, clear_permissions_on_read,
+                 [rabbit_exchange, info_all, <<"lst_user">>]),
+        ?assertEqual([], http_get(Config, "/exchanges", "lst_user", "lst_user", ?OK))
+    after
+        [rpc(Config, meck, unload, [M]) || M <- Mods]
+    end.
+
 permissions_amqp_test(Config) ->
     %% Just test that it works at all, not that it works in all possible cases.
     QArgs = #{durable => true},
@@ -2255,6 +2295,14 @@ connection_channel_name_reuse_test(Config) ->
     close_connection(AdmConn),
     http_delete(Config, "/users/user", {group, '2xx'}),
     passed.
+
+clear_permissions_on_read(Mod, Fun, Username) ->
+    meck:expect(Mod, Fun,
+                fun(VHost) ->
+                        rabbit_auth_backend_internal:clear_permissions(
+                          Username, VHost, <<"acting-user">>),
+                        meck:passthrough([VHost])
+                end).
 
 reuse_name_with_stats_disabled(Name) ->
     meck:expect(rabbit_mgmt_db, get_connection, 1,

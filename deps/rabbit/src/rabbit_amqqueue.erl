@@ -1457,21 +1457,10 @@ list_down(VHostPath, NodesRunning) ->
     case rabbit_vhost:exists(VHostPath) of
         false -> [];
         true  ->
-            Alive = sets:from_list([amqqueue:get_name(Q) ||
-                                    Q <- list(VHostPath, NodesRunning)],
-                                   [{version, 2}]),
-            rabbit_db_queue:filter_all_durable(
-              fun (Q) ->
-                      N = amqqueue:get_name(Q),
-                      Pid = amqqueue:get_pid(Q),
-                      St = amqqueue:get_state(Q),
-                      amqqueue:get_vhost(Q) =:= VHostPath
-                          andalso
-                            ((St =:= stopped andalso
-                              not is_local_to_node_set(Pid, NodesRunning))
-                             orelse
-                               (not sets:is_element(N, Alive)))
-              end)
+            [Q || Q <- rabbit_db_queue:get_all(VHostPath),
+                  amqqueue:is_durable(Q),
+                  amqqueue:get_state(Q) =:= stopped,
+                  not is_local_to_node_set(amqqueue:get_pid(Q), NodesRunning)]
     end.
 
 count(VHost) ->
