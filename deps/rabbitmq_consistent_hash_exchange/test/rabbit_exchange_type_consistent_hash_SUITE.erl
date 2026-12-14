@@ -12,6 +12,7 @@
 -include("rabbitmq_consistent_hash_exchange.hrl").
 -include_lib("common_test/include/ct.hrl").
 -include_lib("amqp_client/include/amqp_client.hrl").
+-include_lib("amqp10_common/include/amqp10_framing.hrl").
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("rabbitmq_ct_helpers/include/rabbit_assert.hrl").
 
@@ -44,7 +45,8 @@ routing_tests() ->
      correlation_id_hashing_test,
      timestamp_hashing_test,
      other_routing_test,
-     amqp_dead_letter
+     amqp_dead_letter,
+     amqp_message_id_of_other_type
     ].
 
 hash_ring_management_tests() ->
@@ -281,6 +283,57 @@ amqp_dead_letter(Config) ->
     {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QQ),
     {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, Stream1),
     {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, Stream2),
+    ok = rabbitmq_amqp_client:detach_management_link_pair_sync(LinkPair),
+    ok = amqp10_client:end_session(Session),
+    ok = amqp10_client:close_connection(Connection).
+
+amqp_message_id_of_other_type(Config) ->
+    XName = <<"consistent hash exchange">>,
+    QName = <<"my queue">>,
+
+    Host = ?config(rmq_hostname, Config),
+    Port = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_amqp),
+    OpnConf = #{address => Host,
+                port => Port,
+                container_id => <<"my container">>,
+                sasl => {plain, <<"guest">>, <<"guest">>}},
+    {ok, Connection} = amqp10_client:open_connection(OpnConf),
+    {ok, Session} = amqp10_client:begin_session_sync(Connection),
+    {ok, LinkPair} = rabbitmq_amqp_client:attach_management_link_pair_sync(
+                       Session, <<"my link pair">>),
+
+    ok = rabbitmq_amqp_client:declare_exchange(
+           LinkPair, XName, #{type => <<"x-consistent-hash">>,
+                              arguments => #{<<"hash-property">> => {utf8, <<"message_id">>}}}),
+    {ok, _} = rabbitmq_amqp_client:declare_queue(LinkPair, QName, #{}),
+    ok = rabbitmq_amqp_client:bind_queue(LinkPair, QName, XName, <<"1">>, #{}),
+
+    {ok, Sender} = amqp10_client:attach_sender_link(
+                     Session, <<"sender">>, rabbitmq_amqp_address:exchange(XName)),
+    receive {amqp10_event, {link, Sender, credited}} -> ok
+    after 5000 -> ct:fail({missing_event, ?LINE})
+    end,
+    {ok, Receiver} = amqp10_client:attach_receiver_link(
+                       Session, <<"receiver">>, rabbitmq_amqp_address:queue(QName), settled),
+
+    Msg = amqp10_msg:from_amqp_records(
+            [#'v1_0.transfer'{delivery_tag = {binary, <<"tag">>},
+                              settled = false,
+                              message_format = {uint, 0}},
+             #'v1_0.properties'{message_id = {boolean, true}},
+             #'v1_0.data'{content = <<"payload">>}]),
+    ok = amqp10_client:send_msg(Sender, Msg),
+    ok = wait_for_accepts(1),
+
+    ok = amqp10_client:flow_link_credit(Receiver, 1, never),
+    receive {amqp10_msg, Receiver, _} -> ok
+    after 5000 -> ct:fail({missing_msg, ?LINE})
+    end,
+
+    ok = amqp10_client:detach_link(Receiver),
+    ok = amqp10_client:detach_link(Sender),
+    ok = rabbitmq_amqp_client:delete_exchange(LinkPair, XName),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
     ok = rabbitmq_amqp_client:detach_management_link_pair_sync(LinkPair),
     ok = amqp10_client:end_session(Session),
     ok = amqp10_client:close_connection(Connection).
