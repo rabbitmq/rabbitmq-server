@@ -1642,7 +1642,8 @@ handle_frame_pre_auth(Transport,
                                          socket = S,
                                          proxy_socket = ProxySock,
                                          ranch_ref = RanchRef,
-                                         transport = TransportLayer} =
+                                         transport = TransportLayer,
+                                         connection_step = tuned} =
                           Connection,
                       #stream_connection_state{data = CoreState0} = State,
                       {request, CorrelationId, {open, VirtualHost}}) ->
