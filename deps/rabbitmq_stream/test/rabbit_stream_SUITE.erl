@@ -85,6 +85,7 @@ groups() ->
        store_offset_requires_read_access,
        metadata_requires_read_or_write_access,
        route_partitions_require_read_or_write_access,
+       route_to_recent_history_exchange,
        offset_lag_calculation,
        test_super_stream_duplicate_partitions,
        authentication_error_should_close_with_delay,
@@ -1799,6 +1800,53 @@ metadata_requires_read_or_write_access(Config) ->
     C9 = test_delete_stream(T, S, Stream1, C8, false),
     C10 = test_delete_stream(T, S, Stream2, C9, false),
     test_close(T, S, C10),
+    closed = wait_for_socket_close(T, S, 10),
+    ok.
+
+route_to_recent_history_exchange(Config) ->
+    {ok, _} = application:ensure_all_started(amqp10_client),
+    XName = atom_to_binary(?FUNCTION_NAME),
+    QName = XName,
+
+    T = gen_tcp,
+    {S, C0} = connect_and_authenticate(T, Config),
+    ok = T:send(S, request({route, <<"rk">>, XName})),
+    {Cmd0, C1} = receive_commands(T, S, C0),
+    ?assertMatch({response, 1, {route, ?RESPONSE_CODE_STREAM_DOES_NOT_EXIST, _}}, Cmd0),
+
+    Host = rabbit_ct_helpers:get_config(Config, rmq_hostname),
+    Port = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_amqp),
+    {ok, Connection} = amqp10_client:open_connection(
+                         #{address => Host,
+                           port => Port,
+                           container_id => <<"route test">>,
+                           sasl => {plain, <<"guest">>, <<"guest">>}}),
+    {ok, Session} = amqp10_client:begin_session_sync(Connection),
+    {ok, LinkPair} = rabbitmq_amqp_client:attach_management_link_pair_sync(
+                       Session, <<"mgmt">>),
+    ok = rabbitmq_amqp_client:declare_exchange(
+           LinkPair, XName, #{type => <<"x-recent-history">>}),
+
+    ok = T:send(S, request({route, <<"rk">>, XName})),
+    {Cmd1, C2} = receive_commands(T, S, C1),
+    ?assertMatch({response, 1, {route, ?RESPONSE_CODE_OK, []}}, Cmd1),
+
+    {ok, _} = rabbitmq_amqp_client:declare_queue(
+                LinkPair, QName,
+                #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>}}}),
+    ok = rabbitmq_amqp_client:bind_queue(LinkPair, QName, XName, <<"rk">>, #{}),
+
+    {ok, Receiver} = amqp10_client:attach_receiver_link(
+                       Session, <<"receiver">>, <<"/queues/", QName/binary>>,
+                       settled),
+    {ok, Msg} = amqp10_client:get_msg(Receiver, 5000),
+    ?assertEqual(#'v1_0.amqp_value'{content = null}, amqp10_msg:body(Msg)),
+
+    {ok, #{message_count := 0}} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
+    ok = rabbitmq_amqp_client:delete_exchange(LinkPair, XName),
+    ok = rabbitmq_amqp_client:detach_management_link_pair_sync(LinkPair),
+    ok = amqp10_client:close_connection(Connection),
+    test_close(T, S, C2),
     closed = wait_for_socket_close(T, S, 10),
     ok.
 
