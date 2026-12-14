@@ -611,7 +611,10 @@ make_conn_and_chan(URIs, ShovelName) ->
 
 do_make_conn_and_chan(URIs, ShovelName) ->
     URI = lists:nth(rand:uniform(length(URIs)), URIs),
-    {ok, AmqpParam} = amqp_uri:parse(URI),
+    AmqpParam = case amqp_uri:parse(URI) of
+                    {ok, Params}             -> Params;
+                    {error, {ParseError, _}} -> throw({error, ParseError, URI})
+                end,
     ConnName = get_connection_name(ShovelName),
     case amqp_connection:start(AmqpParam, ConnName) of
         {ok, Conn} ->
