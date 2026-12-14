@@ -187,12 +187,20 @@ connect1(User = #user{username = Username}, VHost, Pid, Infos) ->
             AuthzContext = proplists:get_value(variable_map, Infos, #{}),
             try rabbit_access_control:check_vhost_access(User, VHost,
                                                {ip, PeerHost}, AuthzContext) of
-                ok -> ok = pg_local:join(rabbit_direct, Pid),
-                      rabbit_core_metrics:connection_created(Pid, Infos),
-                      rabbit_event:notify(connection_created, Infos),
-                      _ = rabbit_alarm:register(
-                            Pid, {?MODULE, conserve_resources, []}),
-                      {ok, {User, rabbit_reader:server_properties(rabbit_framing_amqp_0_9_1)}}
+                ok ->
+                    case rabbit_connection_tracking:connection_created(Infos) of
+                        ok ->
+                            ok = pg_local:join(rabbit_direct, Pid),
+                            _ = rabbit_alarm:register(
+                                  Pid, {?MODULE, conserve_resources, []}),
+                            {ok, {User, rabbit_reader:server_properties(rabbit_framing_amqp_0_9_1)}};
+                        {error, Reason} ->
+                            ?LOG_ERROR(
+                                "Error on direct client connection ~tp~n"
+                                "connection could not be registered for tracking: ~tp",
+                                [Pid, Reason]),
+                            {error, {internal_error, Reason}}
+                    end
             catch
                 exit:#amqp_error{name = Reason = not_allowed} ->
                     {error, Reason}
