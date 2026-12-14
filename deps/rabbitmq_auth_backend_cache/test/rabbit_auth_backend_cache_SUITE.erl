@@ -19,6 +19,8 @@ all() ->
     cache_expiration,
     cache_expiration_topic,
     cache_hit_across_reconnections,
+    deleted_user_is_not_served_from_cache,
+    cleared_permissions_are_not_served_from_cache,
     expiry_timestamp_delegation,
     cache_entries_do_not_outlive_credentials,
     expiry_timestamp_of_different_authn_backend
@@ -88,7 +90,7 @@ end_per_testcase(TestCase, Config) when TestCase == access_response;
     ]),
     Config;
 end_per_testcase(cache_expiration, Config) ->
-    rabbit_ct_broker_helpers:add_user(Config, <<"guest">>),
+    rabbit_ct_broker_helpers:change_password(Config, <<"guest">>, <<"guest">>),
     rabbit_ct_broker_helpers:set_full_permissions(Config, <<"/">>),
     Config;
 end_per_testcase(TestCase, Config)
@@ -114,6 +116,40 @@ end_per_testcase(cache_entries_do_not_outlive_credentials, Config) ->
     Config;
 end_per_testcase(_TestCase, Config) ->
     Config.
+
+deleted_user_is_not_served_from_cache(Config) ->
+    User = <<"cached-then-deleted">>,
+    AuthProps = [{password, <<"secret">>}],
+    ok = rabbit_ct_broker_helpers:add_user(Config, User, <<"secret">>),
+    {ok, _} = rpc(Config, rabbit_auth_backend_cache, user_login_authentication,
+                  [User, AuthProps]),
+    ok = rabbit_ct_broker_helpers:delete_user(Config, User),
+    ok = rabbit_ct_helpers:await_condition(
+           fun() ->
+                   case rpc(Config, rabbit_auth_backend_cache,
+                            user_login_authentication, [User, AuthProps]) of
+                       {refused, _, _} -> true;
+                       _ -> false
+                   end
+           end).
+
+cleared_permissions_are_not_served_from_cache(Config) ->
+    User = <<"cached-then-unauthorized">>,
+    VHost = <<"/">>,
+    ok = rabbit_ct_broker_helpers:add_user(Config, User, <<"secret">>),
+    ok = rabbit_ct_broker_helpers:set_full_permissions(Config, User, VHost),
+    {ok, Auth} = rpc(Config, rabbit_auth_backend_cache, user_login_authentication,
+                     [User, [{password, <<"secret">>}]]),
+    true = rpc(Config, rabbit_auth_backend_cache, check_vhost_access,
+               [Auth, VHost, undefined]),
+    ok = rpc(Config, rabbit_auth_backend_internal, clear_permissions,
+             [User, VHost, <<"acting-user">>]),
+    ok = rabbit_ct_helpers:await_condition(
+           fun() ->
+                   false =:= rpc(Config, rabbit_auth_backend_cache,
+                                 check_vhost_access, [Auth, VHost, undefined])
+           end),
+    ok = rabbit_ct_broker_helpers:delete_user(Config, User).
 
 authentication_response(Config) ->
     {ok, AuthRespOk} = rpc(Config,rabbit_auth_backend_internal, user_login_authentication, [<<"guest">>, [{password, <<"guest">>}]]),
@@ -179,7 +215,7 @@ cache_expiration(Config) ->
     true = rpc(Config,rabbit_auth_backend_internal, check_resource_access, [Auth, AvailableResource, configure, #{}]),
     true = rpc(Config,rabbit_auth_backend_cache, check_resource_access, [Auth, AvailableResource, configure, #{}]),
 
-    rpc(Config,rabbit_auth_backend_internal, delete_user, [<<"guest">>, <<"acting-user">>]),
+    rpc(Config,rabbit_db_user, clear_user_permissions, [<<"guest">>, <<"/">>]),
 
     false = rpc(Config,rabbit_auth_backend_internal, check_vhost_access, [Auth, AvailableVhost, undefined]),
     true = rpc(Config,rabbit_auth_backend_cache, check_vhost_access, [Auth, AvailableVhost, undefined]),
@@ -209,9 +245,11 @@ cache_expiration_topic(Config) ->
     true = rpc(Config,rabbit_auth_backend_internal, check_topic_access, [Auth, TopicResource, write, RestrictedTopicContext]),
     true = rpc(Config,rabbit_auth_backend_cache, check_topic_access, [Auth, TopicResource, write, RestrictedTopicContext]),
 
-    ok = rpc(Config, rabbit_auth_backend_internal, set_topic_permissions, [
-        <<"guest">>, <<"/">>, <<"amq.topic">>, <<"^a">>, <<"^b">>, <<"acting-user">>
-    ]),
+    TopicPermission = {topic_permission,
+                       {topic_permission_key,
+                        {user_vhost, <<"guest">>, <<"/">>}, <<"amq.topic">>},
+                       {permission, undefined, <<"^a">>, <<"^b">>}},
+    ok = rpc(Config, rabbit_db_user, set_topic_permissions, [TopicPermission]),
 
     false = rpc(Config,rabbit_auth_backend_internal, check_topic_access, [Auth, TopicResource, write, RestrictedTopicContext]),
     true = rpc(Config,rabbit_auth_backend_cache, check_topic_access, [Auth, TopicResource, write, RestrictedTopicContext]),
