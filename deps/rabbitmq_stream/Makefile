@@ -24,7 +24,11 @@ endef
 
 LOCAL_DEPS = ssl
 DEPS = rabbit rabbitmq_stream_common osiris ranch
+<<<<<<< HEAD
 TEST_DEPS = rabbitmq_ct_helpers rabbitmq_ct_client_helpers amqp_client amqp10_client
+=======
+TEST_DEPS = rabbitmq_ct_helpers rabbitmq_ct_client_helpers amqp_client amqp10_client rabbitmq_amqp_client rabbitmq_recent_history_exchange
+>>>>>>> 4d370d7 (Stream: use an AMQP 1.0 dummy message for the route command)
 
 PLT_APPS += rabbitmq_cli $(ELIXIR_ERL_EBIN) ssl
 

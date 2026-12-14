@@ -20,8 +20,12 @@
 -include_lib("rabbit_common/include/rabbit.hrl").
 -include_lib("rabbit/include/amqqueue.hrl").
 -include_lib("rabbit/include/rabbit_stream_queue.hrl").
+-include_lib("rabbit/include/mc.hrl").
 -include_lib("rabbitmq_stream/src/rabbit_stream_utils.hrl").
 -include_lib("kernel/include/logger.hrl").
+
+%% An encoded `amqp-value` section holding `null`.
+-define(DUMMY_AMQP_VALUE_NULL, <<16#00, 16#53, 16#77, 16#40>>).
 
 %% API
 -export([create/4,
@@ -349,10 +353,16 @@ route(RoutingKey, VirtualHost, SuperStream) ->
     ExchangeName = rabbit_misc:r(VirtualHost, exchange, SuperStream),
     try
         Exchange = rabbit_exchange:lookup_or_die(ExchangeName),
+<<<<<<< HEAD
         Content = #content{properties = #'P_basic'{}},
         {ok, DummyMsg} = mc_amqpl:message(ExchangeName,
                                           RoutingKey,
                                           Content),
+=======
+        DummyMsg = mc:init(mc_amqp, ?DUMMY_AMQP_VALUE_NULL,
+                           #{?ANN_EXCHANGE => ExchangeName#resource.name,
+                             ?ANN_ROUTING_KEYS => [RoutingKey]}),
+>>>>>>> 4d370d7 (Stream: use an AMQP 1.0 dummy message for the route command)
         case rabbit_exchange:route(Exchange, DummyMsg) of
             [] ->
                 {ok, no_route};
