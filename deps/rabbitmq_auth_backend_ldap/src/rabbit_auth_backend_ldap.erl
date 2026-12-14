@@ -495,7 +495,11 @@ safe_eval(_F, _,          {error, _})                     -> false;
 safe_eval(F,  V1,         V2)                             -> F(V1, V2).
 
 do_match(S1, S2) ->
-    R = rabbit_re:matches(S1, S2),
+    R = case rabbit_re:run(S1, S2, [report_errors, {capture, none}]) of
+            match          -> true;
+            nomatch        -> false;
+            {error, _} = E -> E
+        end,
     log_match(S1, S2, R),
     R.
 
@@ -507,28 +511,18 @@ do_match_multi(S1, []) ->
     log_match(S1, [], R),
     R;
 do_match_multi(S1 = [H1|_], [H2|Tail]) when is_list(H2) and not is_list(H1) ->
-    case rabbit_re:matches(S1, H2) of
-        true ->
-            R = true,
-            log_match(S1, H2, R),
-            R;
-        false ->
-            log_match(S1,H2, false),
-            do_match_multi(S1, Tail)
+    case do_match(S1, H2) of
+        false       -> do_match_multi(S1, Tail);
+        TrueOrError -> TrueOrError
     end;
 do_match_multi([], S2) ->
     R = false,
     log_match([], S2, R),
     R;
 do_match_multi([H1|Tail], S2 = [H2|_] ) when is_list(H1) and not is_list(H2) ->
-    case rabbit_re:matches(H1, S2) of
-        true ->
-            R = true,
-            log_match(H1, S2, R),
-            R;
-        false ->
-            log_match(H1, S2, false),
-            do_match_multi(Tail, S2)
+    case do_match(H1, S2) of
+        false       -> do_match_multi(Tail, S2);
+        TrueOrError -> TrueOrError
     end;
 do_match_multi([H1|_],[H2|_]) when is_list(H1) and is_list(H2) ->
     false; %% Unsupported combination
@@ -536,9 +530,9 @@ do_match_multi(S1, S2) ->
     do_match(S1, S2).
 
 log_match(String, RE, Result) ->
-    ?L1("evaluated match \"~ts\" against RE \"~ts\": ~ts",
+    ?L1("evaluated match \"~ts\" against RE \"~ts\": ~tP",
         [format_multi_attr(String),
-         format_multi_attr(RE), Result]).
+         format_multi_attr(RE), Result, ?FORMAT_DEPTH_LIMIT]).
 
 object_exists(DN, Filter, LDAP) ->
     case search(LDAP,
