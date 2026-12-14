@@ -1652,11 +1652,7 @@ handle_frame_pre_auth(Transport,
                                          socket = S,
                                          proxy_socket = ProxySock,
                                          ranch_ref = RanchRef,
-<<<<<<< HEAD
-                                         transport = TransportLayer} =
-=======
                                          connection_step = tuned} =
->>>>>>> 04f5afb (Stream: register the connection for tracking before the open response)
                           Connection,
                       State,
                       {request, CorrelationId, {open, VirtualHost}}) ->

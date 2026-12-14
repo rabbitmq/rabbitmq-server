@@ -76,11 +76,8 @@ groups() ->
        vhost_connection_limit,
        user_connection_limit,
        node_connection_limit,
-<<<<<<< HEAD
-=======
        open_must_follow_tune,
        connection_registration,
->>>>>>> 04f5afb (Stream: register the connection for tracking before the open response)
        connection_should_be_closed_on_token_expiry,
        connection_should_be_closed_if_token_expired_at_open,
        connection_should_be_closed_if_token_expired_at_update_secret,
@@ -1426,8 +1423,6 @@ node_connection_limit(Config) ->
     closed = wait_for_socket_close(T, S1, 10),
     ok.
 
-<<<<<<< HEAD
-=======
 open_must_follow_tune(Config) ->
     ?awaitMatch(0, count_connections_per_vhost(Config), 30000),
     T = gen_tcp,
@@ -1503,7 +1498,6 @@ connection_registration(Config) ->
         ok = rpc(Config, 0, meck, unload, [Mod])
     end.
 
->>>>>>> 04f5afb (Stream: register the connection for tracking before the open response)
 count_connections_per_vhost(Config)  ->
     rabbit_ct_broker_helpers:rpc(
       Config, 0,
