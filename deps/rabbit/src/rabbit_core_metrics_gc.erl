@@ -53,6 +53,7 @@ start_timer(#state{interval = Interval} = St) ->
     St#state{timer = TRef}.
 
 gc_connections() ->
+    rabbit_connection_tracking:gc(),
     gc_process(connection_created),
     gc_process(connection_metrics),
     gc_process(connection_coarse_metrics).

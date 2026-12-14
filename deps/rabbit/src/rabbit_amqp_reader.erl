@@ -655,10 +655,15 @@ handle_connection_frame(
                [HostnameVal, Vhost, IdleTimeout]), 
 
             Infos = infos(?CONNECTION_EVENT_KEYS, State),
-            ok = rabbit_core_metrics:connection_created(
-                   proplists:get_value(pid, Infos),
-                   Infos),
-            ok = rabbit_event:notify(connection_created, Infos),
+            case rabbit_connection_tracking:connection_created(Infos) of
+                ok ->
+                    ok;
+                {error, Reason} ->
+                    ?LOG_ERROR("Could not register AMQP 1.0 connection ~ts for tracking: ~tp",
+                               [ConnectionName, Reason]),
+                    protocol_error(?V_1_0_AMQP_ERROR_INTERNAL_ERROR,
+                                   "AMQP 1.0 connection could not be registered", [])
+            end,
             ok = maybe_emit_stats(State),
             ok = register_connection(self()),
 
