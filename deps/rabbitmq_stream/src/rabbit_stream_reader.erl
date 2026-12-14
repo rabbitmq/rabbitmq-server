@@ -1654,7 +1654,6 @@ handle_frame_pre_auth(Transport,
                                          socket = S,
                                          proxy_socket = ProxySock,
                                          ranch_ref = RanchRef,
-                                         transport = TransportLayer,
                                          connection_step = tuned} =
                           Connection,
                       State,

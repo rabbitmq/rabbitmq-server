@@ -592,12 +592,16 @@ handle_connection_frame(
        "AMQP 1.0 connection.open frame: hostname = ~ts, extracted vhost = ~ts, idle-time-out = ~p",
        [HostnameVal, Vhost, IdleTimeout]),
 
-<<<<<<< HEAD
     Infos = infos(?CONNECTION_EVENT_KEYS, State),
-    ok = rabbit_core_metrics:connection_created(
-           proplists:get_value(pid, Infos),
-           Infos),
-    ok = rabbit_event:notify(connection_created, Infos),
+    case rabbit_connection_tracking:connection_created(Infos) of
+        ok ->
+            ok;
+        {error, Reason} ->
+            ?LOG_ERROR("Could not register AMQP 1.0 connection ~ts for tracking: ~tp",
+                       [ConnectionName, Reason]),
+            protocol_error(?V_1_0_AMQP_ERROR_INTERNAL_ERROR,
+                           "AMQP 1.0 connection could not be registered", [])
+    end,
     ok = maybe_emit_stats(State),
     ok = rabbit_amqp1_0:register_connection(self()),
     Caps = [%% https://docs.oasis-open.org/amqp/linkpair/v1.0/cs01/linkpair-v1.0-cs01.html#_Toc51331306
@@ -614,32 +618,6 @@ handle_connection_frame(
               properties = server_properties()},
     ok = send_on_channel0(State, Open, amqp10_framing),
     State;
-=======
-            Infos = infos(?CONNECTION_EVENT_KEYS, State),
-            case rabbit_connection_tracking:connection_created(Infos) of
-                ok ->
-                    ok;
-                {error, Reason} ->
-                    ?LOG_ERROR("Could not register AMQP 1.0 connection ~ts for tracking: ~tp",
-                               [ConnectionName, Reason]),
-                    protocol_error(?V_1_0_AMQP_ERROR_INTERNAL_ERROR,
-                                   "AMQP 1.0 connection could not be registered", [])
-            end,
-            ok = maybe_emit_stats(State),
-            ok = register_connection(self()),
-
-            Open = #'v1_0.open'{
-                      channel_max = {ushort, EffectiveChannelMax},
-                      max_frame_size = {uint, IncomingMaxFrameSize},
-                      %% "the value in idle-time-out SHOULD be half the peer's actual timeout threshold" [2.4.5]
-                      idle_time_out = {uint, ReceiveTimeoutMillis div 2},
-                      container_id = {utf8, rabbit_nodes:cluster_name()},
-                      offered_capabilities = amqp10_util:capabilities_from_list(OfferedCaps),
-                      properties = {map, Props}},
-            ok = send_on_channel0(State, Open, amqp10_framing),
-            State
-    end;
->>>>>>> cb909b4 (AMQP 1.0: register the connection for tracking before sending open)
 handle_connection_frame(#'v1_0.close'{}, State0) ->
     State = State0#v1{connection_state = closing},
     close(undefined, State).

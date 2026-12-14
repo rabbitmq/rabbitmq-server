@@ -176,13 +176,6 @@ dest_endpoint(#{dest := #{module := Mod}} = State) ->
 forward(Tag, Msg, #{dest := #{module := Mod}} = State) ->
     Mod:forward(Tag, Msg, State).
 
-%% As in the destination modules, deliveries past the autodelete budget are
-%% left to be requeued.
-discard(_Tag, #{source := #{remaining_unacked := 0}} = State) ->
-    State;
-discard(Tag, State) ->
-    decr_remaining(1, decr_remaining_unacked(reject(Tag, State))).
-
 -spec ack(tag(), boolean(), state()) -> state().
 ack(Tag, Multi, #{source := #{module := Mod}} = State) ->
     Mod:ack(Tag, Multi, State).
