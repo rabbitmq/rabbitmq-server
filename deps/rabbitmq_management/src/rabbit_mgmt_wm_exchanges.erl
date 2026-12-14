@@ -29,15 +29,11 @@ content_types_provided(ReqData, Context) ->
    {rabbit_mgmt_util:responder_map(to_json), ReqData, Context}.
 
 resource_exists(ReqData, Context) ->
-    {case exchanges0(ReqData) of
-         vhost_not_found -> false;
-         _               -> true
-     end, ReqData, Context}.
+    {rabbit_mgmt_util:vhost(ReqData) =/= not_found, ReqData, Context}.
 
 to_json(ReqData, Context) ->
     try
-        Basic = rabbit_mgmt_util:filter_vhost(basic(ReqData), ReqData,
-                                              Context),
+        Basic = basic(ReqData, Context),
         Data = rabbit_mgmt_util:augment_resources(Basic, ?DEFAULT_SORT,
                                                   ?BASIC_COLUMNS, ReqData,
                                                   Context, fun augment/2),
@@ -71,3 +67,7 @@ basic(ReqData) ->
 
 exchanges0(ReqData) ->
     rabbit_mgmt_util:all_or_one_vhost(ReqData, fun rabbit_exchange:info_all/1).
+
+basic(ReqData, Context) ->
+    [rabbit_mgmt_format:exchange(X) ||
+        X <- rabbit_mgmt_util:all_or_one_vhost(ReqData, Context, fun rabbit_exchange:info_all/1)].

@@ -24,7 +24,7 @@
 -export([decode_json/1, with_decode/4, with_ids/4, not_found/3, not_authorised/3]).
 -export([with_channel/4, with_channel/5]).
 -export([props_to_method/2, props_to_method/4]).
--export([all_or_one_vhost/2, reply/3, responder_map/1,
+-export([all_or_one_vhost/2, all_or_one_vhost/3, reply/3, responder_map/1,
          filter_vhost/3]).
 -export([filter_conn_ch_list/3, filter_user/2, list_login_vhosts/2,
          list_login_vhosts_names/2]).
@@ -1214,6 +1214,26 @@ all_or_one_vhost(ReqData, Fun) ->
         VHost     -> Fun(VHost)
     end.
 
+all_or_one_vhost(ReqData, Context = #context{user = #user{tags = Tags}}, Fun) ->
+    IsAdmin = rabbit_web_dispatch_access_control:is_admin(Tags),
+    ListAccessible = fun (V) -> keep_if_accessible(IsAdmin, V, Fun(V), ReqData, Context) end,
+    case vhost(ReqData) of
+        none ->
+            lists:append([ListAccessible(V) || V <- filtered_vhosts_names(IsAdmin, ReqData, Context)]);
+        _ ->
+            all_or_one_vhost(ReqData, ListAccessible)
+    end.
+
+keep_if_accessible(true, _VHost, Items, _ReqData, _Context) ->
+    Items;
+keep_if_accessible(false, _VHost, [], _ReqData, _Context) ->
+    [];
+keep_if_accessible(false, VHost, Items, ReqData, #context{user = User}) ->
+    case can_access_vhost(User, VHost, get_authz_data(ReqData)) of
+        true  -> Items;
+        false -> []
+    end.
+
 filter_vhost(List, ReqData, Context = #context{user = #user{tags = Tags}}) ->
     IsAdmin = rabbit_web_dispatch_access_control:is_admin(Tags),
     filter_vhost({vhost, vhost(ReqData)}, IsAdmin, List, ReqData, Context).
@@ -1225,26 +1245,33 @@ filter_vhost({vhost, none}, IsAdmin, List, ReqData, Context) ->
 filter_vhost({vhost, _VHost}, _IsAdmin=true, List, _ReqData, _Context) ->
     [I || I <- List, lists:member(pget(vhost, I), rabbit_vhost:list())];
 filter_vhost({vhost, VHost}, _IsAdmin=false, List, ReqData, #context{user = User}) ->
-    AuthzData = get_authz_data(ReqData),
+    case can_access_vhost(User, VHost, get_authz_data(ReqData)) of
+        true  -> [I || I <- List, pget(vhost, I) =:= VHost];
+        false -> []
+    end.
+
+can_access_vhost(User, VHost, AuthzData) ->
     Res = try rabbit_access_control:check_vhost_access(User, VHost, AuthzData, #{})
           catch _:E -> {error, E}
           end,
     case Res of
         ok ->
-            [I || I <- List, pget(vhost, I) =:= VHost];
+            true;
         NotOK ->
             log_access_control_result(NotOK),
-            []
+            false
     end.
 
-filter_none_or_not_found_vhost(IsAdmin, List, ReqData, #context{user = User}) ->
+filter_none_or_not_found_vhost(IsAdmin, List, ReqData, Context) ->
+    VHosts = filtered_vhosts_names(IsAdmin, ReqData, Context),
+    [I || I <- List, lists:member(pget(vhost, I), VHosts)].
+
+filtered_vhosts_names(IsAdmin, ReqData, #context{user = User}) ->
     Fn   = case IsAdmin of
                true  -> fun list_visible_vhosts_names/2;
                false -> fun list_login_vhosts_names/2
            end,
-    AuthzData = get_authz_data(ReqData),
-    VHosts = Fn(User, AuthzData),
-    [I || I <- List, lists:member(pget(vhost, I), VHosts)].
+    Fn(User, get_authz_data(ReqData)).
 
 filter_user(List, _ReqData, #context{user = User}) ->
     filter_user(List, User).
@@ -1322,33 +1349,10 @@ list_visible_vhosts(User = #user{tags = Tags}, AuthzData) ->
     end.
 
 list_login_vhosts_names(User, AuthzData) ->
-    [V || V <- rabbit_vhost:list_names(),
-          begin
-              Res = try rabbit_access_control:check_vhost_access(User, V, AuthzData, #{})
-                    catch _:E -> {error, E}
-                    end,
-              case Res of
-                  ok -> true;
-                  NotOK ->
-                      log_access_control_result(NotOK),
-                      false
-              end
-          end].
+    [V || V <- rabbit_vhost:list_names(), can_access_vhost(User, V, AuthzData)].
 
 list_login_vhosts(User, AuthzData) ->
-    [V || V <- rabbit_vhost:all(),
-          begin
-              Res = try rabbit_access_control:check_vhost_access(
-                            User, vhost:get_name(V), AuthzData, #{})
-                    catch _:E -> {error, E}
-                    end,
-              case Res of
-                  ok -> true;
-                  NotOK ->
-                      log_access_control_result(NotOK),
-                      false
-              end
-          end].
+    [V || V <- rabbit_vhost:all(), can_access_vhost(User, vhost:get_name(V), AuthzData)].
 
 % rabbitmq/rabbitmq-auth-backend-http#100
 log_access_control_result({error, #amqp_error{name = Name, explanation = Msg}}) ->
