@@ -879,7 +879,10 @@ with_permission_cache(CacheName, Key, Username, CheckFun) ->
     end.
 
 get_user_vhost_from_amqp_param(Uri) ->
-    {ok, AmqpParam} = amqp_uri:parse(Uri),
+    AmqpParam = case amqp_uri:parse(Uri) of
+                    {ok, Params}             -> Params;
+                    {error, {ParseError, _}} -> exit({shutdown, {invalid_uri, ParseError}})
+                end,
     {Username, Password, VHost} = rabbit_shovel_util:local_credentials(AmqpParam),
     case rabbit_access_control:check_user_login(Username, [{password, Password}]) of
         {ok, User} ->
