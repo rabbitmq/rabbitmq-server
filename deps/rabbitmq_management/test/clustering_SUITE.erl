@@ -175,16 +175,21 @@ qq_replicas_grow(Config) ->
     {ok, Chan} = amqp_connection:open_channel(Conn),
     _ = queue_declare_quorum(Chan, <<"qq.24">>),
 
-    Nodename1 = rabbit_data_coercion:to_list(get_node_config(Config, 1, nodename)),
-    ?awaitMatch(#{members := [_, _]}, http_get(Config, "/queues/%2F/qq.24"), 30000),
+    #{leader := Leader} = ?awaitMatch(#{members := [_, _]},
+                                      http_get(Config, "/queues/%2F/qq.24"), 30000),
+    %% Removing the leader leads to an election that can reject the grow, and in
+    %% a mixed-version cluster to a machine version the new replica cannot apply.
+    [Follower] = [rabbit_data_coercion:to_list(N)
+                  || N <- rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+                     rabbit_data_coercion:to_binary(N) =/= Leader],
     http_delete(Config, "/queues/quorum/%2F/qq.24/replicas/delete", ?ACCEPTED,
-                [{node, Nodename1}]),
+                [{node, Follower}]),
     ?awaitMatch(#{members := [_]}, http_get(Config, "/queues/%2F/qq.24"), 30000),
 
     Body = [{strategy, <<"all">>},
             {queue_pattern, <<"qq.24">>},
             {vhost_pattern, <<".*">>}],
-    http_post(Config, "/queues/quorum/replicas/on/" ++ Nodename1 ++ "/grow",
+    http_post(Config, "/queues/quorum/replicas/on/" ++ Follower ++ "/grow",
               Body, ?NO_CONTENT),
     ?awaitMatch(#{members := [_, _]}, http_get(Config, "/queues/%2F/qq.24"), 30000),
 
