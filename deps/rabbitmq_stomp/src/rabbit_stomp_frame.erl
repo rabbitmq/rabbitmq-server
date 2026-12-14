@@ -369,7 +369,7 @@ insert_header(Name, Value, S = #ps{hdrs = Hdrs,
         _ when map_size(Hdrs) >= MaxHeaders ->
             {error, {max_headers, MaxHeaders}};
         _ ->
-            {ok, S#ps{hdrs = Hdrs#{Name => Value}}}
+            {ok, S#ps{hdrs = Hdrs#{detach(Name) => detach(Value)}}}
     end.
 
 %%
@@ -434,7 +434,13 @@ finish_body(Content, Frame, Chunks, Pos) ->
     end.
 
 finalize_chunk(<<>>,  Chunks) -> Chunks;
-finalize_chunk(Chunk, Chunks) -> [Chunk | Chunks].
+finalize_chunk(Chunk, Chunks) -> [detach(Chunk) | Chunks].
+
+detach(Bin) ->
+    case binary:referenced_byte_size(Bin) > 2 * byte_size(Bin) of
+        true  -> binary:copy(Bin);
+        false -> Bin
+    end.
 
 firstnull(Content) -> firstnull(Content, 0).
 
