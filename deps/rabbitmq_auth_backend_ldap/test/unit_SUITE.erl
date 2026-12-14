@@ -1049,7 +1049,17 @@ dn_lookup_result_handling(_Config) ->
               {ok, #auth_user{impl = ImplFun}} = Login(),
               ?assertEqual(Found, (ImplFun())#impl.user_dn)
       end,
-      [{dn_lookup_bind, as_user}]).
+      [{dn_lookup_bind, as_user}]),
+    Errors = [{error, insufficientAccessRights},
+              {error, noSuchObject},
+              {ok, {referral, ["ldap://other.example.com"]}}],
+    [with_dn_lookup_env(
+       fun() ->
+               [begin
+                    meck:expect(eldap, search, fun(_LDAP, _Args) -> Error end),
+                    ?assertMatch({error, _}, Login())
+                end || Error <- Errors]
+       end, Env) || Env <- [[], [{dn_lookup_bind, as_user}]]].
 
 passwordless_login_dn_lookup(_Config) ->
     Found = "cn=Dave Smith,ou=People,dc=example,dc=com",
