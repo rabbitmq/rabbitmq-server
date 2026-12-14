@@ -42,6 +42,9 @@ groups() ->
                   local_to_local_alarms,
                   delete_after_duration_validation,
                   security_validation,
+                  topic_permission_allowed,
+                  topic_permission_refused,
+                  internal_exchange_refused,
                   delete_after_duration_autodeletes,
                   delete_after_duration_runs,
                   delete_after_duration_runs_long,
@@ -369,6 +372,91 @@ security_validation(Config) ->
              rabbit_ct_broker_helpers:delete_vhost(Config, U)
          end || U <- [<<"a">>, <<"b">>]]
     end.
+
+topic_permission_allowed(Config) ->
+    topic_permission(Config, <<"allowed">>, 1).
+
+topic_permission_refused(Config) ->
+    topic_permission(Config, <<"refused">>, 0).
+
+topic_permission(Config, RoutingKey, ExpectedCount) ->
+    Src = ?config(srcq, Config),
+    Dest = ?config(destq, Config),
+    declare_and_bind_queue(Config, <<"/">>, <<"amq.topic">>, Dest, RoutingKey),
+    ok = rabbit_ct_broker_helpers:rpc(
+           Config, 0, rabbit_auth_backend_internal, set_topic_permissions,
+           [<<"guest">>, <<"/">>, <<"amq.topic">>, <<"^allowed$">>, <<".*">>,
+            <<"acting-user">>]),
+    try
+        shovel_test_utils:set_param(Config, ?PARAM,
+                                    [{<<"src-protocol">>, <<"local">>},
+                                     {<<"src-queue">>, Src},
+                                     {<<"dest-protocol">>, <<"local">>},
+                                     {<<"dest-exchange">>, <<"amq.topic">>},
+                                     {<<"dest-exchange-key">>, RoutingKey}]),
+        with_amqp10_session(
+          Config,
+          fun(Sess) ->
+                  amqp10_publish(Sess, rabbitmq_amqp_address:queue(Src),
+                                 <<"hello">>, 1),
+                  expect_dest_count(Sess, Dest, ExpectedCount)
+          end),
+        SrcCount = 1 - ExpectedCount,
+        ?awaitMatch(SrcCount, queue_message_count(Config, Src), 30_000)
+    after
+        ok = rabbit_ct_broker_helpers:rpc(
+               Config, 0, rabbit_auth_backend_internal, clear_topic_permissions,
+               [<<"guest">>, <<"/">>, <<"acting-user">>])
+    end.
+
+internal_exchange_refused(Config) ->
+    Src = ?config(srcq, Config),
+    Dest = ?config(destq, Config),
+    X = <<"internal_exchange_refused">>,
+    Conn = rabbit_ct_client_helpers:open_unmanaged_connection(Config, 0, <<"/">>),
+    {ok, Ch} = amqp_connection:open_channel(Conn),
+    #'exchange.declare_ok'{} =
+        amqp_channel:call(Ch, #'exchange.declare'{exchange = X,
+                                                  type = <<"fanout">>,
+                                                  internal = true}),
+    #'queue.declare_ok'{} =
+        amqp_channel:call(Ch, #'queue.declare'{queue = Dest, durable = true}),
+    #'queue.bind_ok'{} =
+        amqp_channel:call(Ch, #'queue.bind'{queue = Dest, exchange = X}),
+    try
+        shovel_test_utils:set_param(Config, ?PARAM,
+                                    [{<<"src-protocol">>, <<"local">>},
+                                     {<<"src-queue">>, Src},
+                                     {<<"dest-protocol">>, <<"local">>},
+                                     {<<"dest-exchange">>, X}]),
+        with_amqp10_session(
+          Config,
+          fun(Sess) ->
+                  amqp10_publish(Sess, rabbitmq_amqp_address:queue(Src),
+                                 <<"hello">>, 1),
+                  expect_dest_count(Sess, Dest, 0)
+          end),
+        ?awaitMatch(1, queue_message_count(Config, Src), 30_000)
+    after
+        #'exchange.delete_ok'{} =
+            amqp_channel:call(Ch, #'exchange.delete'{exchange = X}),
+        rabbit_ct_client_helpers:close_channel(Ch),
+        rabbit_ct_client_helpers:close_connection(Conn)
+    end.
+
+queue_message_count(Config, QName) ->
+    {ok, Q} = rabbit_ct_broker_helpers:rpc(
+                Config, 0, rabbit_amqqueue, lookup,
+                [rabbit_misc:r(<<"/">>, queue, QName)]),
+    [{messages, N}] = rabbit_ct_broker_helpers:rpc(
+                        Config, 0, rabbit_amqqueue, info, [Q, [messages]]),
+    N.
+
+expect_dest_count(Sess, Dest, 0) ->
+    timer:sleep(1000),
+    amqp10_expect_empty(Sess, rabbitmq_amqp_address:queue(Dest));
+expect_dest_count(Sess, Dest, Count) ->
+    amqp10_expect_count(Sess, rabbitmq_amqp_address:queue(Dest), Count).
 
 lookup_user(Config, Name) ->
     {ok, User} = rabbit_ct_broker_helpers:rpc(Config, 0,
