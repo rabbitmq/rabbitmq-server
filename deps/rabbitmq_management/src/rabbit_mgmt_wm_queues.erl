@@ -8,9 +8,8 @@
 -module(rabbit_mgmt_wm_queues).
 
 -export([init/2, to_json/2, content_types_provided/2, is_authorized/2,
-         resource_exists/2, basic/1]).
--export([variances/2,
-         augmented/2]).
+         resource_exists/2]).
+-export([variances/2]).
 
 -include_lib("rabbitmq_management_agent/include/rabbit_mgmt_records.hrl").
 
@@ -45,15 +44,11 @@ content_types_provided(ReqData, Context) ->
    {rabbit_mgmt_util:responder_map(to_json), ReqData, Context}.
 
 resource_exists(ReqData, {Mode, Context}) ->
-    %% just checking that the vhost requested exists
-    {case rabbit_mgmt_util:all_or_one_vhost(ReqData, fun (_) -> [] end) of
-         vhost_not_found -> false;
-         _               -> true
-     end, ReqData, {Mode, Context}}.
+    {rabbit_mgmt_util:vhost(ReqData) =/= not_found, ReqData, {Mode, Context}}.
 
 to_json(ReqData, {Mode, Context}) ->
     try
-        Basic = basic_vhost_filtered(ReqData, Context),
+        Basic = basic(ReqData, Context),
         Data = rabbit_mgmt_util:augment_resources(Basic, ?DEFAULT_SORT,
                                                   ?BASIC_COLUMNS, ReqData,
                                                   Context, augment(Mode)),
@@ -69,9 +64,9 @@ is_authorized(ReqData, {Mode, Context}) ->
     {Res, RD2, {Mode, C2}}.
 
 %%--------------------------------------------------------------------
-%% Exported functions
+%% Private helpers
 
-basic(ReqData) ->
+basic(ReqData, Context) ->
     %% rabbit_nodes:list_running/1 is a potentially slow function that performs
     %% a cluster wide query with a reasonably long (10s) timeout.
     %% TODO: replace with faster approximate function
@@ -82,23 +77,27 @@ basic(ReqData) ->
     FmtQ = fun (Q) -> rabbit_mgmt_format:queue(Q, Ctx) end,
     case StatsDisabled of
         false ->
-            list_queues(ReqData, Running, FmtQ, FmtQ);
+            list_queues(ReqData, Context, Running, FmtQ, FmtQ);
         true ->
             case rabbit_mgmt_util:enable_queue_totals(ReqData) of
                 false ->
-                    list_queues(ReqData, Running, FmtQ, FmtQ);
+                    list_queues(ReqData, Context, Running, FmtQ, FmtQ);
                 true ->
                     %% TODO: this is not optimised like the other code paths
                     %% most likely we can avoid the collector pattern by
                     %% simply querying the queue_metrics table for infos
-                    [rabbit_mgmt_format:queue_info(Q)
-                     || Q <- queues_with_totals(ReqData)] ++
-                        [FmtQ(amqqueue:set_state(Q, down)) ||
-                            Q <- down_queues(ReqData, Running)]
+                    rabbit_mgmt_util:all_or_one_vhost(
+                      ReqData, Context,
+                      fun (VHost) ->
+                              [rabbit_mgmt_format:queue_info(Q)
+                               || Q <- collect_info_all(VHost)] ++
+                                  [FmtQ(amqqueue:set_state(Q, down)) ||
+                                      Q <- rabbit_amqqueue:list_down(VHost, Running)]
+                      end)
             end
     end.
 
-list_queues(ReqData, Running, FormatRunningFun, FormatDownFun) ->
+list_queues(ReqData, Context, Running, FormatRunningFun, FormatDownFun) ->
     [begin
          Pid = amqqueue:get_pid(Q),
          %% only queues whose leader pid is a on a non running node
@@ -111,15 +110,7 @@ list_queues(ReqData, Running, FormatRunningFun, FormatDownFun) ->
              true ->
                  FormatDownFun(amqqueue:set_state(Q, down))
          end
-     end || Q <- all_queues(ReqData)].
-
-
-augmented(ReqData, Context) ->
-    Fun = augment(basic),
-    Fun(rabbit_mgmt_util:filter_vhost(basic(ReqData), ReqData, Context), ReqData).
-
-%%--------------------------------------------------------------------
-%% Private helpers
+     end || Q <- all_queues(ReqData, Context)].
 
 augment(Mode) ->
     fun(Basic, ReqData) ->
@@ -148,21 +139,11 @@ augment(Mode) ->
             end
     end.
 
-basic_vhost_filtered(ReqData, Context) ->
-    rabbit_mgmt_util:filter_vhost(basic(ReqData), ReqData, Context).
-
-all_queues(ReqData) ->
-    rabbit_mgmt_util:all_or_one_vhost(ReqData, fun rabbit_amqqueue:list_all/1).
-
-queues_with_totals(ReqData) ->
-    rabbit_mgmt_util:all_or_one_vhost(ReqData, fun collect_info_all/1).
+all_queues(ReqData, Context) ->
+    rabbit_mgmt_util:all_or_one_vhost(ReqData, Context, fun rabbit_amqqueue:list_all/1).
 
 collect_info_all(VHostPath) ->
     rabbit_amqqueue:collect_info_all(VHostPath,
                                      [name, durable, auto_delete, exclusive,
                                       owner_pid, arguments, type, state,
                                       policy, totals, online, type_specific]).
-
-down_queues(ReqData, Running) ->
-    Fun = fun(VhostPath) -> rabbit_amqqueue:list_down(VhostPath, Running) end,
-    rabbit_mgmt_util:all_or_one_vhost(ReqData, Fun).
