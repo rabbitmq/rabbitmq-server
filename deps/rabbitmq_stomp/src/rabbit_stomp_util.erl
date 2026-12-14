@@ -251,16 +251,7 @@ create_message_id(ConsumerTag, SessionId, DeliveryTag) ->
      integer_to_list(DeliveryTag)].
 
 trim_headers(Frame = #stomp_frame{headers = Hdrs}) ->
-<<<<<<< HEAD
     Frame#stomp_frame{headers = [{K, string:strip(V, left)} || {K, V} <- Hdrs]}.
-=======
-    Frame#stomp_frame{headers = maps:map(fun(_K, V) -> trim_leading(V) end, Hdrs)}.
-
-trim_leading(<<C, Rest/binary>>) when C =:= $\s; C =:= $\t; C >= 16#0a, C =< 16#0d ->
-    trim_leading(Rest);
-trim_leading(V) ->
-    V.
->>>>>>> 3b2dcfc (STOMP, Web STOMP: handle certain edge cases)
 
 internal_tag(Base) ->
     list_to_binary(?INTERNAL_TAG_PREFIX ++ Base).

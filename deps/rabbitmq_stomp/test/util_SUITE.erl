@@ -34,7 +34,6 @@ all() -> [
     negotiate_version_choice_mismatched_length,
     negotiate_version_choice_duplicates,
     trim_headers,
-    trim_headers_non_utf8,
     ack_mode_auto,
     ack_mode_auto_default,
     ack_mode_client,
@@ -259,16 +258,7 @@ negotiate_version_choice_duplicates(_) ->
 trim_headers(_) ->
     #stomp_frame{headers = [{"one", "foo"}, {"two", "baz "}]} =
         rabbit_stomp_util:trim_headers(
-<<<<<<< HEAD
           #stomp_frame{headers = [{"one", "  foo"}, {"two", " baz "}]}).
-=======
-          #stomp_frame{headers = #{<<"one">> => <<"  foo">>, <<"two">> => <<" baz ">>}}).
-trim_headers_non_utf8(_) ->
-    #stomp_frame{headers = #{<<"passcode">> := <<255, "x">>, <<"two">> := <<"b">>}} =
-        rabbit_stomp_util:trim_headers(
-          #stomp_frame{headers = #{<<"passcode">> => <<255, "x">>,
-                                   <<"two">> => <<"\t\r\n\v\f b">>}}).
->>>>>>> 3b2dcfc (STOMP, Web STOMP: handle certain edge cases)
 
 %%--------------------------------------------------------------------
 %% Frame Parsing Tests
