@@ -265,8 +265,7 @@ like(Subject,{{prefix, PrefixSize, _} = Prefix,
     byte_size(Subject) >= PrefixSize + SuffixSize andalso
     like(Subject, Prefix) andalso
     like(Subject, Suffix);
-like(Subject, CompiledRe)
-  when element(1, CompiledRe) =:= re_pattern ->
+like(Subject, {segments, Segments}) ->
     case byte_size(Subject) > ?MAX_LIKE_SUBJECT_LENGTH of
         true ->
             %% "Comparison or arithmetic with an unknown value always
@@ -274,14 +273,57 @@ like(Subject, CompiledRe)
             %% same as the is_binary(Subject) =:= false case above.
             undefined;
         false ->
-            case rabbit_re:run(Subject, CompiledRe) of
-                match      -> true;
-                nomatch    -> false;
-                %% The subject is not a UTF-8 string, or the match limit
-                %% was exhausted before a verdict was reached.
-                {error, _} -> undefined
+            case unicode:characters_to_list(Subject) of
+                Chars when is_list(Chars) ->
+                    like_segments(Chars, Segments);
+                _ ->
+                    undefined
             end
     end.
+
+like_segments(Chars, [Segment]) ->
+    match_at(Segment, Chars) =:= {ok, []};
+like_segments(Chars, [First | Rest]) ->
+    {Middle, [Last]} = lists:split(length(Rest) - 1, Rest),
+    case match_at(First, Chars) of
+        {ok, Tail} when length(Tail) >= length(Last) ->
+            {Region, End} = lists:split(length(Tail) - length(Last), Tail),
+            match_at(Last, End) =:= {ok, []} andalso
+            find_all(Middle, Region);
+        _ ->
+            false
+    end.
+
+find_all([], _) ->
+    true;
+find_all([Segment | Rest], Chars) ->
+    case find(Segment, Chars) of
+        {ok, Tail} ->
+            find_all(Rest, Tail);
+        nomatch ->
+            false
+    end.
+
+%% The leftmost match of a segment always leaves the most characters
+%% for the remaining segments, so no backtracking is needed.
+find(Segment, Chars) ->
+    case match_at(Segment, Chars) of
+        {ok, _} = Ok ->
+            Ok;
+        nomatch when Chars =:= [] ->
+            nomatch;
+        nomatch ->
+            find(Segment, tl(Chars))
+    end.
+
+match_at([], Chars) ->
+    {ok, Chars};
+match_at([any_char | Segment], [_ | Chars]) ->
+    match_at(Segment, Chars);
+match_at([Char | Segment], [Char | Chars]) ->
+    match_at(Segment, Chars);
+match_at(_, _) ->
+    nomatch.
 
 get_field_value(priority, Msg) ->
     case mc:priority(Msg) of
@@ -392,14 +434,8 @@ transform_pattern(Pattern, Escape) ->
             {exact, unicode:characters_to_binary(Chars)};
         {single_percent, Chars, PercentPos} ->
             single_percent(Chars, PercentPos);
-        regex ->
-            Re = pattern_to_regex(Pattern, Escape, []),
-            case re:compile("^" ++ Re ++ "$", [unicode]) of
-                {ok, CompiledRe} ->
-                    CompiledRe;
-                {error, Reason} ->
-                    throw({invalid_pattern, Reason})
-            end
+        segments ->
+            pattern_to_segments(Pattern, Escape)
     end.
 
 scan_wildcards(Pattern, Escape) ->
@@ -417,14 +453,14 @@ scan_wildcards_1([EscapeChar | Rest], EscapeChar, Acc, PctPos) ->
             scan_wildcards_1(Rest1, EscapeChar, [check_char(NextChar) | Acc], PctPos)
     end;
 scan_wildcards_1([$_ | _Rest], _, _, _) ->
-    regex;
+    segments;
 scan_wildcards_1([$% | Rest], Escape, Acc, -1) ->
     %% This is the 1st % character.
     Pos = length(Acc),
     scan_wildcards_1(Rest, Escape, Acc, Pos);
 scan_wildcards_1([$% | _], _, _, _) ->
     %% This is the 2nd % character.
-    regex;
+    segments;
 scan_wildcards_1([Char | Rest], Escape, Acc, PctPos) ->
     scan_wildcards_1(Rest, Escape, [check_char(Char) | Acc], PctPos).
 
@@ -444,34 +480,33 @@ single_percent(Chars, Pos) ->
     {{prefix, byte_size(PrefixBin), PrefixBin},
      {suffix, byte_size(SuffixBin), SuffixBin}}.
 
-pattern_to_regex([], _Escape, Acc) ->
+pattern_to_segments(Pattern, Escape) ->
+    {segments, split_segments(pattern_tokens(Pattern, Escape, []), [], [])}.
+
+pattern_tokens([], _Escape, Acc) ->
     lists:reverse(Acc);
-pattern_to_regex([EscapeChar | Rest], EscapeChar, Acc) ->
+pattern_tokens([EscapeChar | Rest], EscapeChar, Acc) ->
     case Rest of
         [] ->
             throw({invalid_pattern, invalid_escape_at_end});
         [NextChar | Rest1] ->
-            pattern_to_regex(Rest1, EscapeChar, escape_regex_char(NextChar) ++ Acc)
+            pattern_tokens(Rest1, EscapeChar, [check_char(NextChar) | Acc])
     end;
-pattern_to_regex([$% | Rest], Escape, Acc) ->
-    %% % matches any sequence of characters (0 or more)
-    %% "The wildcard matching MUST consume as few characters as possible." (non-greedy)
-    pattern_to_regex(Rest, Escape, [$?, $*, $. | Acc]);
-pattern_to_regex([$_ | Rest], Escape, Acc) ->
-    %% _ matches exactly one character
-    pattern_to_regex(Rest, Escape, [$. | Acc]);
-pattern_to_regex([Char | Rest], Escape, Acc) ->
-    pattern_to_regex(Rest, Escape, escape_regex_char(Char) ++ Acc).
+pattern_tokens([$% | Rest], Escape, [any_sequence | _] = Acc) ->
+    pattern_tokens(Rest, Escape, Acc);
+pattern_tokens([$% | Rest], Escape, Acc) ->
+    pattern_tokens(Rest, Escape, [any_sequence | Acc]);
+pattern_tokens([$_ | Rest], Escape, Acc) ->
+    pattern_tokens(Rest, Escape, [any_char | Acc]);
+pattern_tokens([Char | Rest], Escape, Acc) ->
+    pattern_tokens(Rest, Escape, [check_char(Char) | Acc]).
 
-%% Escape user provided characters that have special meaning in Erlang regex.
-escape_regex_char(Char0) ->
-    Char = check_char(Char0),
-    case lists:member(Char, ".\\|()[]{}^$*+?#") of
-        true ->
-            [Char, $\\];
-        false ->
-            [Char]
-    end.
+split_segments([], Segment, Acc) ->
+    lists:reverse([lists:reverse(Segment) | Acc]);
+split_segments([any_sequence | Rest], Segment, Acc) ->
+    split_segments(Rest, [], [lists:reverse(Segment) | Acc]);
+split_segments([Token | Rest], Segment, Acc) ->
+    split_segments(Rest, [Token | Segment], Acc).
 
 %% Let's disallow control characters in the user provided pattern.
 check_char(C) ->
