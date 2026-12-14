@@ -384,7 +384,7 @@ partition_order(Args) ->
     case rabbit_misc:table_lookup(Args, <<"x-stream-partition-order">>) of
         {_, Order} when is_integer(Order) ->
             Order;
-        {_, Order} when is_binary(Order) ->
+        {_, Order} when is_binary(Order), byte_size(Order) =< 20 ->
             try binary_to_integer(Order)
             catch error:badarg -> undefined
             end;
