@@ -8,7 +8,7 @@
 -module(rabbit_mgmt_wm_user_queues).
 
 -export([init/2, to_json/2, content_types_provided/2, is_authorized/2,
-         resource_exists/2, basic/1]).
+         resource_exists/2]).
 -export([variances/2]).
 
 -include_lib("rabbitmq_management_agent/include/rabbit_mgmt_records.hrl").
@@ -40,15 +40,11 @@ content_types_provided(ReqData, Context) ->
    {rabbit_mgmt_util:responder_map(to_json), ReqData, Context}.
 
 resource_exists(ReqData, Context) ->
-    %% just checking that the vhost requested exists
-    {case rabbit_mgmt_util:all_or_one_vhost(ReqData, fun (_) -> [] end) of
-         vhost_not_found -> false;
-         _               -> true
-     end, ReqData, Context}.
+    {rabbit_mgmt_util:vhost(ReqData) =/= not_found, ReqData, Context}.
 
 to_json(ReqData, Context) ->
     try
-        Basic = basic_owner_and_vhost_filtered(ReqData, Context),
+        Basic = basic(ReqData, Context),
         Data = rabbit_mgmt_util:augment_resources(Basic, ?DEFAULT_SORT,
                                                   ?BASIC_COLUMNS, ReqData,
                                                   Context, augment()),
@@ -63,9 +59,9 @@ is_authorized(ReqData, Context) ->
     rabbit_mgmt_util:is_authorized_vhost(ReqData, Context).
 
 %%--------------------------------------------------------------------
-%% Exported functions
+%% Private helpers
 
-basic(ReqData) ->
+basic(ReqData, Context) ->
     %% rabbit_nodes:list_running/1 is a potentially slow function that performs
     %% a cluster wide query with a reasonably long (10s) timeout.
     %% TODO: replace with faster approximate function
@@ -75,9 +71,9 @@ basic(ReqData) ->
             management_stats_disabled => StatsDisabled},
     FmtQ = fun (Q) -> rabbit_mgmt_format:queue(Q, Ctx) end,
     User = rabbit_mgmt_util:id(user, ReqData),
-    list_queues(ReqData, Running, FmtQ, FmtQ, User).
+    list_queues(ReqData, Context, Running, FmtQ, FmtQ, User).
 
-list_queues(ReqData, Running, FormatRunningFun, FormatDownFun, User) ->
+list_queues(ReqData, Context, Running, FormatRunningFun, FormatDownFun, User) ->
     [begin
          Pid = amqqueue:get_pid(Q),
          %% only queues whose leader pid is a on a non running node
@@ -90,11 +86,7 @@ list_queues(ReqData, Running, FormatRunningFun, FormatDownFun, User) ->
              true ->
                  FormatDownFun(amqqueue:set_state(Q, down))
          end
-     end || Q <- all_queues(ReqData, User)].
-
-
-%%--------------------------------------------------------------------
-%% Private helpers
+     end || Q <- all_queues(ReqData, Context, User)].
 
 augment() ->
     fun(Basic, ReqData) ->
@@ -114,11 +106,8 @@ augment() ->
             end
     end.
 
-basic_owner_and_vhost_filtered(ReqData, Context) ->
-    rabbit_mgmt_util:filter_vhost(basic(ReqData), ReqData, Context).
-
-all_queues(ReqData, User) ->
-    rabbit_mgmt_util:all_or_one_vhost(ReqData, fun (VHost) -> list_all_for_user(VHost, User) end).
+all_queues(ReqData, Context, User) ->
+    rabbit_mgmt_util:all_or_one_vhost(ReqData, Context, fun (VHost) -> list_all_for_user(VHost, User) end).
 
 list_all_for_user(VHost, User) ->
     All = rabbit_amqqueue:list_all(VHost),
