@@ -45,7 +45,7 @@
 -module(rabbit_classic_queue_store_v2).
 
 -export([init/1, terminate/1, info/1,
-         write/4, sync/1, clear_cache/1, read/3, read_many/2, check_msg_on_disk/3,
+         write/4, sync/1, clear_cache/1, close_write_fd/1, read/3, read_many/2, check_msg_on_disk/3,
          remove/2, delete_segments/2, format_state/1]).
 
 -define(SEGMENT_EXTENSION, ".qs").
@@ -86,6 +86,10 @@
     write_segment = undefined :: undefined | non_neg_integer(),
     write_offset = ?HEADER_SIZE :: non_neg_integer(),
 
+    %% Kept open across flushes: the queue flushes on every sync
+    %% and reopening the segment file each time is expensive.
+    write_fd = undefined :: undefined | {non_neg_integer(), file:fd()},
+
     %% We must keep the offset, expected size and message in order
     %% to write the message.
     write_buffer = #{} :: buffer() | buffer_fmt(),
@@ -121,9 +125,10 @@ init(#resource{ virtual_host = VHost } = Name) ->
 
 -spec terminate(State) -> State when State::state().
 
-terminate(State0 = #qs{ read_fd = ReadFd }) ->
+terminate(State0) ->
     ?DEBUG("~0p", [State0]),
-    State = flush_buffer(State0, fun(Fd) -> ok = file:sync(Fd) end),
+    State1 = flush_buffer(State0, fun(Fd) -> ok = file:sync(Fd) end),
+    State = #qs{ read_fd = ReadFd } = close_write_fd(State1),
     maybe_close_fd(ReadFd),
     State#qs{ write_segment = undefined,
               write_offset = ?HEADER_SIZE,
@@ -195,6 +200,13 @@ sync(State) ->
 clear_cache(State) ->
     State#qs{cache = #{}}.
 
+-spec close_write_fd(state()) -> state().
+close_write_fd(State = #qs{ write_fd = undefined }) ->
+    State;
+close_write_fd(State = #qs{ write_fd = {_, Fd} }) ->
+    ok = file:close(Fd),
+    State#qs{ write_fd = undefined }.
+
 maybe_flush_buffer(State = #qs{ write_buffer_size = WriteBufferSize }) ->
     case WriteBufferSize >= max_cache_size() of
         true -> flush_buffer(State, fun(_) -> ok end);
@@ -210,33 +222,39 @@ flush_buffer(State0 = #qs{ write_buffer = WriteBuffer }, FsyncFun) ->
     WriteList = lists:sort(maps:to_list(WriteBuffer)),
     Writes = flush_buffer_build(WriteList, CheckCRC32, SegmentEntryCount),
     %% Then we do the writes for each segment.
-    State = lists:foldl(fun({Segment, LocBytes}, FoldState) ->
-        {ok, Fd} = rabbit_file:open_eventually(
-            segment_file(Segment, FoldState),
-            [read, write, raw, binary]),
-        case file:position(Fd, eof) of
-            {ok, 0} ->
-                %% We write the file header if it does not exist.
-                FromSeqId = Segment * SegmentEntryCount,
-                ToSeqId = FromSeqId + SegmentEntryCount,
-                ok = file:write(Fd,
-                    << ?MAGIC:32,
-                       ?VERSION:8,
-                       FromSeqId:64/unsigned,
-                       ToSeqId:64/unsigned,
-                       0:344 >>);
-             _ ->
-                ok
-        end,
+    State = lists:foldl(fun({Segment, LocBytes}, FoldState0) ->
+        {Fd, FoldState} = get_write_fd(Segment, SegmentEntryCount, FoldState0),
         ok = file:pwrite(Fd, lists:sort(LocBytes)),
         FsyncFun(Fd),
-        ok = file:close(Fd),
         FoldState
     end, State0, Writes),
     %% Finally we move the write_buffer to the cache.
     State#qs{ write_buffer = #{},
               write_buffer_size = 0,
               cache = WriteBuffer }.
+
+get_write_fd(Segment, _, State = #qs{ write_fd = {Segment, Fd} }) ->
+    {Fd, State};
+get_write_fd(Segment, SegmentEntryCount, State0) ->
+    State = close_write_fd(State0),
+    {ok, Fd} = rabbit_file:open_eventually(
+        segment_file(Segment, State),
+        [read, write, raw, binary]),
+    case file:position(Fd, eof) of
+        {ok, 0} ->
+            %% We write the file header if it does not exist.
+            FromSeqId = Segment * SegmentEntryCount,
+            ToSeqId = FromSeqId + SegmentEntryCount,
+            ok = file:write(Fd,
+                << ?MAGIC:32,
+                   ?VERSION:8,
+                   FromSeqId:64/unsigned,
+                   ToSeqId:64/unsigned,
+                   0:344 >>);
+         _ ->
+            ok
+    end,
+    {Fd, State#qs{ write_fd = {Segment, Fd} }}.
 
 flush_buffer_build(WriteBuffer = [{FirstSeqId, {Offset, _, _}}|_],
                    CheckCRC32, SegmentEntryCount) ->
@@ -518,20 +536,20 @@ delete_segments([], State) ->
     State;
 delete_segments(Segments, State0 = #qs{ write_buffer = WriteBuffer0,
                                         write_buffer_size = WriteBufferSize0,
+                                        write_fd = WriteFd,
                                         read_segment = ReadSegment,
                                         read_fd = ReadFd }) ->
     ?DEBUG("~0p ~0p", [Segments, State0]),
     %% First we have to close fds for the segments, if any.
     %% 'undefined' is never in Segments so we don't
     %% need to special case it.
-    CloseRead = lists:member(ReadSegment, Segments),
-    State = if
-        CloseRead ->
-            ok = file:close(ReadFd),
-            State0#qs{ read_segment = undefined,
+    State1 = State0#qs{ write_fd = close_if_deleted(WriteFd, Segments) },
+    State = case close_if_deleted({ReadSegment, ReadFd}, Segments) of
+        undefined ->
+            State1#qs{ read_segment = undefined,
                        read_fd = undefined };
-        true ->
-            State0
+        _ ->
+            State1
     end,
     %% Then we delete the files.
     _ = [
@@ -560,6 +578,17 @@ delete_segments(Segments, State0 = #qs{ write_buffer = WriteBuffer0,
 %% ----
 %%
 %% Internal.
+
+close_if_deleted(undefined, _) ->
+    undefined;
+close_if_deleted(SegmentFd = {Segment, Fd}, Segments) ->
+    case lists:member(Segment, Segments) of
+        true ->
+            ok = file:close(Fd),
+            undefined;
+        false ->
+            SegmentFd
+    end.
 
 segment_entry_count() ->
     %% We use the same value as the index.
