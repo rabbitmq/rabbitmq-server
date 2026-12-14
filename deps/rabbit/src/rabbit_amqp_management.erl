@@ -725,6 +725,14 @@ prohibit_cr_lf(NameBin) ->
                   [NameBin])
     end.
 
+require_utf8(NameBin) ->
+    case rabbit_binary_parser:validate_utf8(NameBin) of
+        ok ->
+            ok;
+        error ->
+            throw(<<"400">>, <<"Bad name: not valid UTF-8">>, [])
+    end.
+
 prohibit_default_exchange(#resource{kind = exchange,
                                     name = <<"">>}) ->
     throw(<<"403">>, <<"operation not permitted on the default exchange">>, []);
