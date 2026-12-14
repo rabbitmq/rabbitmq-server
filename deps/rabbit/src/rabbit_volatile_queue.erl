@@ -74,6 +74,7 @@
 
 -define(PREFIX, "amq.rabbitmq.reply-to.").
 -define(CP_DOT, cp_dot).
+-define(CALL_TIMEOUT, 30_000).
 
 -spec new(rabbit_amqqueue:name()) ->
     amqqueue:amqqueue() | error.
@@ -163,8 +164,14 @@ exists(#resource{kind = queue,
     case pid_from_name(QNameBin) of
         {ok, Pid} when is_pid(Pid) ->
             Request = {has_state, QName, ?MODULE},
-            MFA = {?MODULE, local_call, [Request]},
-            try delegate:invoke(Pid, MFA)
+            try
+                case node(Pid) =:= node() of
+                    true ->
+                        ?MODULE:local_call(Pid, Request);
+                    false ->
+                        erpc:call(node(Pid), ?MODULE, local_call,
+                                  [Pid, Request], ?CALL_TIMEOUT)
+                end
             catch _:_ -> false
             end;
         _ ->
@@ -232,7 +239,7 @@ local_cast(Pid, Request) ->
 local_call(Pid, Request) ->
     %% Ensure clients can't send a message to an arbitrary process and kill it.
     case is_local(Pid) of
-        true -> gen_server:call(Pid, Request);
+        true -> gen_server:call(Pid, Request, ?CALL_TIMEOUT);
         false -> exit({unknown_pid, Pid})
     end.
 
