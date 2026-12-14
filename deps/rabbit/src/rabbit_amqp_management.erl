@@ -348,6 +348,8 @@ handle_http_req(<<"POST">>,
     #{source := SrcXNameBin,
       binding_key := BindingKey,
       arguments := Args} = BindingMap = decode_binding(ReqPayload),
+    %% Yes, throwing is the intent here.
+    ok = require_utf8(BindingKey),
     {DstKind, DstNameBin} = case BindingMap of
                                 #{destination_queue := Bin} ->
                                     {queue, Bin};
@@ -721,6 +723,14 @@ prohibit_cr_lf(NameBin) ->
             throw(<<"400">>,
                   <<"Bad name '~ts': line feed and carriage return characters not allowed">>,
                   [NameBin])
+    end.
+
+require_utf8(NameBin) ->
+    case rabbit_binary_parser:validate_utf8(NameBin) of
+        ok ->
+            ok;
+        error ->
+            throw(<<"400">>, <<"Bad name: not valid UTF-8">>, [])
     end.
 
 prohibit_default_exchange(#resource{kind = exchange,
