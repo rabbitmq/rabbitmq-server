@@ -47,6 +47,7 @@ groups() ->
           map_uri_denied,
           uri_list_mixed_network_and_denied_direct,
           uri_too_long,
+          name_too_long,
           uri_connection_timeout_too_large,
           invalid_uri_error_has_no_credentials,
           prop_uri_list_validation
@@ -182,6 +183,16 @@ uri_too_long(Config) ->
     ?assertMatch([{error, _, [<<"uri">>, 65536]}],
                  validate_with_user(Config, [network_uri(?ALLOWED_VHOST),
                                              network_uri_of_size(65537)])).
+
+name_too_long(Config) ->
+    Term = fun(Size) ->
+                   [{<<"uri">>, network_uri(?ALLOWED_VHOST)},
+                    {<<"exchange">>, binary:copy(<<"a">>, Size)}]
+           end,
+    ?assertEqual([ok, ok], validate_term_with_user(Config, Term(65536))),
+    ?assertMatch([{error, _, [<<"exchange">>, 65536]}],
+                 [E || {error, _, _} = E
+                           <- validate_term_with_user(Config, Term(65537))]).
 
 uri_connection_timeout_too_large(Config) ->
     Uri = fun(Timeout) ->
