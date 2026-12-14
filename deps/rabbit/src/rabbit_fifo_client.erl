@@ -848,7 +848,14 @@ close(#state{cached_segments = {_, _, Flru}}) ->
 -spec untracked_enqueue([ra:server_id()], term()) ->
     ok.
 untracked_enqueue([ServerId | _], Msg) ->
-    Cmd = rabbit_fifo:make_enqueue(undefined, undefined, Msg),
+    Cmd = case rabbit_feature_flags:is_enabled('rabbitmq_4.3.0') of
+              true ->
+                  rabbit_fifo:make_enqueue(undefined, undefined, Msg);
+              false ->
+                  %% Machine versions before 8 drop a v2 enqueue without
+                  %% an enqueuer pid.
+                  rabbit_fifo:make_enqueue_old(undefined, undefined, Msg)
+          end,
     ok = ra:pipeline_command(ServerId, Cmd),
     ok.
 
