@@ -30,9 +30,12 @@ integer(_Name, Term) when is_integer(Term) ->
 integer(Name, Term) ->
     {error, "~ts should be a number, actually was ~tp", [Name, Term]}.
 
-binary(_Name, Term) when is_binary(Term) ->
-    ok;
+-define(MAX_BINARY_LENGTH, 65536).
 
+binary(_Name, Term) when is_binary(Term), byte_size(Term) =< ?MAX_BINARY_LENGTH ->
+    ok;
+binary(Name, Term) when is_binary(Term) ->
+    {error, "~ts must not exceed ~b bytes", [Name, ?MAX_BINARY_LENGTH]};
 binary(Name, Term) ->
     {error, "~ts should be binary, actually was ~tp", [Name, Term]}.
 
@@ -45,12 +48,8 @@ amqp091_queue_name(Name, S) when is_binary(S) ->
 amqp091_queue_name(Name, Term) ->
     {error, "~ts should be binary, actually was ~tp", [Name, Term]}.
 
--define(MAX_URI_LENGTH, 65536).
-
-uri(_Name, Term) when is_binary(Term), byte_size(Term) =< ?MAX_URI_LENGTH ->
-    ok;
 uri(Name, Term) when is_binary(Term) ->
-    {error, "~ts must not exceed ~b bytes", [Name, ?MAX_URI_LENGTH]};
+    binary(Name, Term);
 uri(Name, _Term) ->
     {error, "~ts should be binary", [Name]}.
 

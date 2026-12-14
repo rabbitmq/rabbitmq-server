@@ -39,6 +39,7 @@ groups() ->
           validate_uri_length,
           validate_max_hops,
           validate_uri_connection_timeout,
+          validate_name_length,
           test_src_protocol_defaults,
           test_src_protocol_explicit,
           test_src_protocol_unknown,
@@ -505,6 +506,29 @@ validate_uri_connection_timeout(_Config) ->
                  Validate(<<"src-uri">>, Uri(180001))),
     ?assertMatch({error, _, [<<"dest-uri">>, 180000]},
                  Validate(<<"dest-uri">>, [Uri(1000), Uri(180001)])).
+
+validate_name_length(Config) ->
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, validate_name_length_0, []).
+
+validate_name_length_0() ->
+    Validate = fun(Key, Size) ->
+                       Params = lists:keystore(
+                                  Key, 1,
+                                  [{<<"src-uri">>, <<"amqp://">>},
+                                   {<<"src-queue">>, <<"a-src-queue">>},
+                                   {<<"dest-uri">>, <<"amqp://">>}],
+                                  {Key, binary:copy(<<"a">>, Size)}),
+                       rabbit_shovel_parameters:validate(
+                         "my-vhost", <<"shovel">>, "my-shovel", Params, none)
+               end,
+    [begin
+         [] = validate_ok(Validate(Key, 65536)),
+         ?assertMatch([{error, _, [Key, 65536]}],
+                      [E || {error, _, _} = E
+                                <- lists:flatten(Validate(Key, 65537))])
+     end || Key <- [<<"src-queue">>, <<"src-exchange-key">>,
+                    <<"dest-exchange-key">>]],
+    ok.
 
 validate_ok([ok | T]) ->
     validate_ok(T);
