@@ -30,7 +30,9 @@ groups() ->
                   local_to_local_dest_down,
                   local_to_local_multiple_all_dest_down,
                   local_to_local_multiple_some_dest_down,
-                  local_to_local_no_destination
+                  local_to_local_no_destination,
+                  autodelete_on_each_node,
+                  redeclare_on_another_node_during_autodelete
                  ]}
     ].
 
@@ -68,7 +70,21 @@ init_per_group(_, Config) ->
 end_per_group(_, Config) ->
     Config.
 
+init_per_testcase(Testcase, Config0)
+  when Testcase =:= autodelete_on_each_node orelse
+       Testcase =:= redeclare_on_another_node_during_autodelete ->
+    _ = rabbit_ct_broker_helpers:rpc_all(Config0, code, ensure_loaded, [mirrored_supervisor]),
+    case lists:all(fun(Exported) -> Exported end,
+                   rabbit_ct_broker_helpers:rpc_all(
+                     Config0, erlang, function_exported,
+                     [mirrored_supervisor, delete_local_child, 2])) of
+        true  -> init_per_testcase1(Testcase, Config0);
+        false -> {skip, "some nodes leave autodeleted shovel supervisors behind"}
+    end;
 init_per_testcase(Testcase, Config0) ->
+    init_per_testcase1(Testcase, Config0).
+
+init_per_testcase1(Testcase, Config0) ->
     SrcQ = list_to_binary(atom_to_list(Testcase) ++ "_src"),
     DestQ = list_to_binary(atom_to_list(Testcase) ++ "_dest"),
     DestQ2 = list_to_binary(atom_to_list(Testcase) ++ "_dest2"),
@@ -216,6 +232,66 @@ local_to_local_no_destination(Config) ->
       end).
 
 %%----------------------------------------------------------------------------
+autodelete_on_each_node(Config) ->
+    Src = ?config(srcq, Config),
+    Dest = ?config(destq, Config),
+    declare_queue(Config, 0, <<"/">>, Src),
+    declare_queue(Config, 0, <<"/">>, Dest),
+    Nodes = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+    Names = [{N, <<"autodelete-", (integer_to_binary(N))/binary>>}
+             || N <- lists:seq(0, length(Nodes) - 1)],
+    [shovel_test_utils:set_param_nowait(
+       Config, N, N, Name,
+       [{<<"src-protocol">>, <<"local">>}, {<<"src-queue">>, Src},
+        {<<"src-delete-after">>, <<"queue-length">>},
+        {<<"dest-protocol">>, <<"local">>}, {<<"dest-queue">>, Dest}])
+     || {N, Name} <- Names],
+    [shovel_test_utils:await_autodelete(Config, N, Name, 30_000) || {N, Name} <- Names],
+    ?assertEqual([], rabbit_ct_broker_helpers:rpc(
+                       Config, 0, mirrored_supervisor, which_children,
+                       [rabbit_shovel_dyn_worker_sup_sup])).
+
+redeclare_on_another_node_during_autodelete(Config) ->
+    Src = ?config(srcq, Config),
+    Dest = ?config(destq, Config),
+    declare_queue(Config, 0, <<"/">>, Src),
+    declare_queue(Config, 0, <<"/">>, Dest),
+    SrcAddress = rabbitmq_amqp_address:queue(Src),
+    DestAddress = rabbitmq_amqp_address:queue(Dest),
+    Def = [{<<"src-protocol">>, <<"local">>}, {<<"src-queue">>, Src},
+           {<<"dest-protocol">>, <<"local">>}, {<<"dest-queue">>, Dest}],
+    shovel_test_utils:set_param(Config, 0, ?PARAM, [{<<"src-delete-after">>, 1} | Def]),
+    try
+        shovel_test_utils:delay_next_shovel_lock(Config, 0),
+        with_amqp10_session(Config, fun(Sess) ->
+            [_] = shovel_test_utils:amqp10_publish_expect(
+                    Sess, SrcAddress, DestAddress, <<"first">>, 1),
+            Cleanup = receive {awaiting_shovel_lock, Pid} -> Pid
+                      after 10_000 -> ct:fail(cleanup_did_not_start)
+                      end,
+            Ref = monitor(process, Cleanup),
+            try
+                shovel_test_utils:set_param(Config, 1, ?PARAM, Def)
+            after
+                Cleanup ! resume
+            end,
+            receive {'DOWN', Ref, process, Cleanup, Reason} -> ?assertEqual(normal, Reason)
+            after 10_000 -> ct:fail(cleanup_did_not_finish)
+            end,
+            Node1 = rabbit_ct_broker_helpers:get_node_config(Config, 1, nodename),
+            ?assertMatch([{{<<"/">>, ?PARAM}, ChildPid, _, _}] when node(ChildPid) =:= Node1,
+                         rabbit_ct_broker_helpers:rpc(
+                           Config, 0, mirrored_supervisor, which_children,
+                           [rabbit_shovel_dyn_worker_sup_sup])),
+            ?assertNotEqual(not_found, shovel_test_utils:get_shovel_status(Config, 1, ?PARAM)),
+            [Msg] = shovel_test_utils:amqp10_publish_expect(
+                      Sess, SrcAddress, DestAddress, <<"replacement">>, 1),
+            ?assertEqual(<<"replacement1">>, amqp10_msg:body_bin(Msg))
+        end)
+    after
+        rabbit_ct_broker_helpers:rpc(Config, 0, meck, unload, [rabbit_shovel_locks])
+    end.
+
 list_queue_messages(Config) ->
     [[N, to_int(M), to_int(MR), to_int(MU)]
      || [N, M, MR, MU] <- lists:sort(
