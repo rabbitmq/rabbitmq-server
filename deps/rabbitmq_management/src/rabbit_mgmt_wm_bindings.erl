@@ -10,7 +10,6 @@
 -export([init/2, to_json/2, content_types_provided/2, is_authorized/2]).
 -export([allowed_methods/2]).
 -export([content_types_accepted/2, accept_content/2, resource_exists/2]).
--export([basic/1, augmented/2]).
 -export([variances/2]).
 
 -include_lib("rabbitmq_management_agent/include/rabbit_mgmt_records.hrl").
@@ -40,11 +39,10 @@ resource_exists(ReqData, {Mode, Context}) ->
     case cowboy_req:method(ReqData) of
         <<"POST">> ->
             {false, ReqData, {Mode, Context}};
+        _ when Mode =:= all ->
+            {rabbit_mgmt_util:vhost(ReqData) =/= not_found, ReqData, {Mode, Context}};
         _ ->
-            {case list_bindings(Mode, ReqData) of
-                 vhost_not_found -> false;
-                 _               -> true
-             end, ReqData, {Mode, Context}}
+            {true, ReqData, {Mode, Context}}
     end.
 
 content_types_accepted(ReqData, Context) ->
@@ -61,9 +59,8 @@ allowed_methods(ReqData, {Mode, Context}) ->
      end, ReqData, {Mode, Context}}.
 
 to_json(ReqData, {Mode, Context}) ->
-    Bs = [rabbit_mgmt_format:binding(B) || B <- list_bindings(Mode, ReqData)],
     rabbit_mgmt_util:reply_list(
-      rabbit_mgmt_util:filter_vhost(Bs, ReqData, Context),
+      visible_bindings(Mode, ReqData, Context),
       ["vhost", "source", "type", "destination",
        "routing_key", "properties_key"],
       ReqData, {Mode, Context}).
@@ -122,12 +119,13 @@ is_authorized(ReqData, {Mode, Context}) ->
 
 %%--------------------------------------------------------------------
 
-basic(ReqData) ->
-    [rabbit_mgmt_format:binding(B) ||
-        B <- list_bindings(all, ReqData)].
+visible_bindings(all, ReqData, Context) ->
+    format(rabbit_mgmt_util:all_or_one_vhost(ReqData, Context, fun rabbit_binding:list/1));
+visible_bindings(Mode, ReqData, Context) ->
+    rabbit_mgmt_util:filter_vhost(format(list_bindings(Mode, ReqData)), ReqData, Context).
 
-augmented(ReqData, Context) ->
-    rabbit_mgmt_util:filter_vhost(basic(ReqData), ReqData, Context).
+format(Bs) ->
+    [rabbit_mgmt_format:binding(B) || B <- Bs].
 
 key_args(<<"q">>, Props) ->
     #'queue.bind'{routing_key = K, arguments = A} =
@@ -144,11 +142,6 @@ key_args(<<"e">>, Props) ->
 
 %%--------------------------------------------------------------------
 
-list_bindings(all, ReqData) ->
-    rabbit_mgmt_util:all_or_one_vhost(ReqData,
-                                     fun (VHost) ->
-                                             rabbit_binding:list(VHost)
-                                     end);
 list_bindings(exchange_source, ReqData) ->
     rabbit_binding:list_for_source(r(exchange, exchange, ReqData));
 list_bindings(exchange_destination, ReqData) ->
