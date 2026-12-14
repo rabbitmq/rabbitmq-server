@@ -144,6 +144,8 @@
 %% How scope patterns match vhost names, resource names, and topic routing keys.
 %% wildcard uses RabbitMQ's legacy *-segment wildcard rules; regex treats each pattern
 %% as a Perl-compatible regular expression matched against the entire string.
+%% A {name} that is neither {vhost} nor a string claim of the token makes the scope
+%% match nothing. Braces that hold only a quantifier, such as in [0-9]{4}, are kept.
 
 {mapping,
  "auth_oauth2.scope_pattern_syntax",
