@@ -54,7 +54,9 @@ groups() ->
     Common = [
         {backing_queue_embed_limit_0, [], ?BACKING_QUEUE_TESTCASES},
         {backing_queue_embed_limit_1024, [],
-         [variable_queue_releases_cached_payload | ?BACKING_QUEUE_TESTCASES]}
+         [variable_queue_releases_cached_payload,
+          variable_queue_closes_store_write_fd_before_hibernating
+          | ?BACKING_QUEUE_TESTCASES]}
     ],
     V2Only = [
         v2_delete_segment_file_completely_acked,
@@ -3483,6 +3485,28 @@ variable_queue_releases_cached_payload(VQ0, _QName) ->
     VQ5 = rabbit_variable_queue:handle_pre_hibernate(VQ4),
     nomatch = binary:match(term_to_binary(VQ5), Payload),
     VQ5.
+
+variable_queue_closes_store_write_fd_before_hibernating(Config) ->
+    passed = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, with_fresh_variable_queue,
+                                          [fun ?MODULE:variable_queue_closes_store_write_fd_before_hibernating/2]).
+
+variable_queue_closes_store_write_fd_before_hibernating(VQ0, _QName) ->
+    HasFd = fun(VQ) ->
+                    [Store] = [E || E <- tuple_to_list(VQ),
+                                    is_tuple(E), element(1, E) =:= qs],
+                    nomatch =/= binary:match(term_to_binary(Store),
+                                             <<"file_descriptor">>)
+            end,
+    VQ1 = variable_queue_publish(true, 1, VQ0),
+    VQ2 = rabbit_variable_queue:timeout(VQ1),
+    true = HasFd(VQ2),
+    VQ3 = rabbit_variable_queue:handle_pre_hibernate(VQ2),
+    false = HasFd(VQ3),
+    VQ4 = variable_queue_publish(true, 1, VQ3),
+    VQ5 = rabbit_variable_queue:timeout(VQ4),
+    true = HasFd(VQ5),
+    {VQ6, [_, _]} = variable_queue_fetch(2, true, false, 2, VQ5),
+    VQ6.
 
 variable_queue_ack_limiting(Config) ->
     passed = rabbit_ct_broker_helpers:rpc(Config, 0,
