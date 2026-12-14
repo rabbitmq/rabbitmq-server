@@ -988,6 +988,18 @@ untracked_enq_deq_test(Config) ->
     ?ASSERT_EFF({log, [1], _}, Effs),
     ok.
 
+untracked_enq_old_deq_test(Config) ->
+    Cid = {?FUNCTION_NAME, self()},
+    State0 = test_init(test),
+    {State1, _, _} = apply(meta(Config, 1),
+                           rabbit_fifo:make_enqueue_old(undefined, undefined,
+                                                        first),
+                           State0),
+    {_State2, _, Effs} =
+        apply(meta(Config, 3), make_checkout(Cid, {dequeue, settled}, #{}), State1),
+    ?ASSERT_EFF({log, [1], _}, Effs),
+    ok.
+
 enq_expire_deq_test(C) ->
     Conf = #{name => ?FUNCTION_NAME,
              queue_resource => rabbit_misc:r(<<"/">>, queue, <<"test">>),
