@@ -467,52 +467,9 @@ handle_data1(Bytes, State = #state{proc_state         = ProcState,
             Other
     end.
 
-<<<<<<< HEAD
 -spec frame_size_exceeded(non_neg_integer(), pos_integer() | unlimited) -> boolean().
 frame_size_exceeded(_Size, unlimited) -> false;
 frame_size_exceeded(Size, Max)        -> Size > Max.
-=======
-process_frame(Process, State) ->
-    try Process() of
-        {connected, ProcState, _Timeouts, Continue} ->
-            %% Until login, the frame size cap also limits a frame that spans
-            %% several WebSocket messages or expands with permessage-deflate.
-            Connected = State#state{proc_state = ProcState, connection = self(),
-                                    max_frame_size = authenticated_frame_size()},
-            process_frame(fun() ->
-                                  connection_created(Connected),
-                                  self() ! increase_max_frame_size,
-                                  Continue()
-                          end, Connected);
-        {ok, ProcState} ->
-            {ok, State#state{proc_state = ProcState}};
-        {stop, _Reason, ProcState} ->
-            {stop, State#state{proc_state = ProcState}}
-    catch
-        Class:Reason:Stacktrace ->
-            ?LOG_ERROR("Web STOMP frame processing failed: ~p:~0tP ~0tP",
-                       [Class, Reason, 10, Stacktrace, 10]),
-            stop(State, 1011, <<>>)
-    end.
-
-connection_created(#state{proc_state = ProcState}) ->
-    Infos = [{pid, self()},
-             {name, rabbit_stomp_processor:adapter_name(ProcState)},
-             {protocol, rabbit_stomp_processor:info(protocol, ProcState)},
-             {peer_host, rabbit_stomp_processor:info(peer_host, ProcState)},
-             {peer_port, rabbit_stomp_processor:info(peer_port, ProcState)},
-             {host, rabbit_stomp_processor:info(host, ProcState)},
-             {port, rabbit_stomp_processor:info(port, ProcState)},
-             {user, rabbit_stomp_processor:info(user, ProcState)},
-             {vhost, rabbit_stomp_processor:info(vhost, ProcState)},
-             {node, node()},
-             {client_properties, rabbit_stomp_processor:info(client_properties, ProcState)},
-             {connected_at, rabbit_stomp_processor:info(connected_at, ProcState)}],
-    rabbit_stomp_processor:connection_created(ProcState, Infos).
-
--spec frame_size_exceeded(non_neg_integer(), non_neg_integer()) -> boolean().
-frame_size_exceeded(Size, Max) -> Size > Max.
->>>>>>> 5c2e5a0 (Web STOMP: restore `client_properties` in connection infos)
 
 -spec unauthenticated_frame_size() -> pos_integer().
 unauthenticated_frame_size() ->
