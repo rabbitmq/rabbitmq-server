@@ -4220,7 +4220,7 @@ check_resource_access(Resource, Perm, User, Cache) ->
             try rabbit_access_control:check_resource_access(User, Resource, Perm, Context) of
                 ok ->
                     CacheTail = lists:sublist(Cache, ?MAX_PERMISSION_CACHE_SIZE - 1),
-                    [CacheElem | CacheTail]
+                    [rabbit_amqp_util:copy_binaries(CacheElem) | CacheTail]
             catch
                 exit:#amqp_error{name = access_refused,
                                  explanation = Msg} ->
@@ -4271,7 +4271,7 @@ check_topic_authorisation(#exchange{type = topic,
             try rabbit_access_control:check_topic_access(User, Resource, Permission, Context) of
                 ok ->
                     CacheTail = lists:sublist(Cache, ?MAX_PERMISSION_CACHE_SIZE - 1),
-                    [CacheElem | CacheTail]
+                    [rabbit_amqp_util:copy_binaries(CacheElem) | CacheTail]
             catch
                 exit:#amqp_error{name = access_refused,
                                  explanation = Msg} ->
