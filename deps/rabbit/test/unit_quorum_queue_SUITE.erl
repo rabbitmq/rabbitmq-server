@@ -11,7 +11,8 @@ all() ->
      filter_nonvoters,
      filter_quorum_critical_accounts_nonvoters,
      ra_machine_conf_delivery_limit,
-     periodic_membership_reconciliation_target_group_size
+     periodic_membership_reconciliation_target_group_size,
+     electable_members
     ].
 
 ra_machine_conf_delivery_limit(_Config) ->
@@ -134,6 +135,20 @@ periodic_membership_reconciliation_target_group_size(_Config) ->
             Q, undefined)),
     ok.
 
+electable_members(_Config) ->
+    Electable = fun rabbit_quorum_queue:electable_members/2,
+    ?assertEqual([n1, n2, n3],
+                 Electable([n1, n2, n3], #{n1 => 9, n2 => 9, n3 => 9})),
+    ?assertEqual([n2],
+                 Electable([n1, n2], #{n1 => 9, n2 => 7})),
+    ?assertEqual([n1, n2, n3],
+                 Electable([n1, n2, n3], #{n1 => 9, n2 => 7, n3 => 9})),
+    ?assertEqual([n2, n3],
+                 Electable([n1, n2, n3], #{n1 => 9, n2 => 7, n3 => 7})),
+    ?assertEqual([], Electable([n1, n2], #{n1 => 9})),
+    ?assertEqual([], Electable([n1, n2], #{})),
+    ?assertEqual([n1], Electable([n1], #{n1 => 9})).
+
 make_ra_machine_conf(Q0, Arg, Pol, OpPol) ->
     Q1 = amqqueue:set_arguments(Q0, [{<<"x-delivery-limit">>, long, Arg}]),
     Q2 = amqqueue:set_policy(Q1, [{name, <<"p1">>},
@@ -151,4 +166,3 @@ start_qprocs(Qs) ->
 
 stop_qprocs(Pids) ->
     [erlang:send(P, done)|| P <- Pids].
-
