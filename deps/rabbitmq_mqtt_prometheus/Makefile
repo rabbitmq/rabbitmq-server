@@ -6,6 +6,9 @@ define PROJECT_APP_EXTRA_KEYS
 	{broker_version_requirements, []}
 endef
 
+BUILD_WITHOUT_QUIC=1
+export BUILD_WITHOUT_QUIC
+
 DEPS = rabbit_common rabbit rabbitmq_mqtt rabbitmq_prometheus
 TEST_DEPS = rabbitmq_ct_helpers rabbitmq_ct_client_helpers emqtt
 
