@@ -154,6 +154,11 @@ groups() ->
        delivery_count_amqpl_reject_nack_quorum_queue,
        modified_classic_queue,
        modified_quorum_queue,
+<<<<<<< HEAD
+=======
+       modified_quorum_queue_annotation_binaries,
+       session_state_binaries,
+>>>>>>> 15da8d5 (AMQP 1.0: copy binaries kept from connection and link setup frames)
        modified_quorum_queue_delivery_time,
        modified_quorum_queue_deferral_token,
        modified_quorum_queue_deferral_token_ranged_disposition,
@@ -814,6 +819,100 @@ modified_quorum_queue(Config) ->
     {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
     ok = close(Init).
 
+<<<<<<< HEAD
+=======
+%% Annotation binaries kept by a quorum queue must not reference the binary
+%% that the frame was received in.
+modified_quorum_queue_annotation_binaries(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    {_, Session, LinkPair} = Init = init(Config),
+    {ok, #{type := <<"quorum">>}} = rabbitmq_amqp_client:declare_queue(
+                                      LinkPair, QName,
+                                      #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>}}}),
+    Address = rabbitmq_amqp_address:queue(QName),
+    {ok, Sender} = amqp10_client:attach_sender_link(Session, <<"sender">>, Address),
+    ok = wait_for_credit(Sender),
+    ok = amqp10_client:send_msg(Sender, amqp10_msg:new(<<"t1">>, <<"m1">>, true)),
+    ok = amqp10_client:detach_link(Sender),
+
+    {ok, Receiver} = amqp10_client:attach_receiver_link(
+                       Session, <<"receiver">>, Address, unsettled),
+    {ok, Msg} = amqp10_client:get_msg(Receiver),
+    Key = <<"x-opt-", (binary:copy(<<"k">>, 100))/binary>>,
+    Value = binary:copy(<<"v">>, 100),
+    Token = binary:copy(<<"t">>, 100),
+    ok = amqp10_client:settle_msg(
+           Receiver, Msg,
+           {modified, false, false,
+            #{Key => Value,
+              <<"x-opt-deferral-token">> => Token,
+              <<"x-opt-delivery-time">> => erlang:system_time(millisecond) + 3_600_000}}),
+
+    Expected = lists:sort([{B, byte_size(B)} || B <- [Key, Value, Token]]),
+    eventually(?_assertEqual(
+                  Expected,
+                  rpc(Config, ?MODULE, quorum_queue_binaries, [QName, [Key, Value, Token]]))),
+
+    ok = amqp10_client:detach_link(Receiver),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
+    ok = close(Init).
+
+quorum_queue_binaries(QName, Bins) ->
+    {ok, Q} = rabbit_amqqueue:lookup(rabbit_misc:r(<<"/">>, queue, QName)),
+    {RaName, _} = amqqueue:get_pid(Q),
+    {ok, {_, Found}, _} = ra:local_query({RaName, node()},
+                                         fun(State) -> find_binaries(State, Bins, []) end),
+    lists:usort(Found).
+
+find_binaries(B, Bins, Acc) when is_binary(B) ->
+    case lists:member(B, Bins) of
+        true -> [{B, binary:referenced_byte_size(B)} | Acc];
+        false -> Acc
+    end;
+find_binaries(T, Bins, Acc) when is_tuple(T) ->
+    find_binaries(tuple_to_list(T), Bins, Acc);
+find_binaries(M, Bins, Acc) when is_map(M) ->
+    find_binaries(maps:to_list(M), Bins, Acc);
+find_binaries([H | T], Bins, Acc) ->
+    find_binaries(T, Bins, find_binaries(H, Bins, Acc));
+find_binaries(_, _, Acc) ->
+    Acc.
+
+%% Binaries kept by the session must not reference the binary that the frame
+%% was received in.
+session_state_binaries(Config) ->
+    ContainerId = binary:copy(<<"c">>, 100),
+    OpnConf = maps:put(container_id, ContainerId, connection_config(Config)),
+    {ok, Connection} = amqp10_client:open_connection(OpnConf),
+    {ok, Session} = amqp10_client:begin_session_sync(Connection),
+    {ok, LinkPair} = rabbitmq_amqp_client:attach_management_link_pair_sync(Session, <<"pair">>),
+    QName = binary:copy(<<"q">>, 100),
+    {ok, _} = rabbitmq_amqp_client:declare_queue(LinkPair, QName, #{}),
+
+    QAddress = rabbitmq_amqp_address:queue(QName),
+    SenderName = binary:copy(<<"s">>, 100),
+    ReceiverName = binary:copy(<<"r">>, 100),
+    {ok, Sender} = amqp10_client:attach_sender_link(Session, SenderName, QAddress),
+    ok = wait_for_credit(Sender),
+    {ok, Receiver} = amqp10_client:attach_receiver_link(Session, ReceiverName, QAddress),
+    receive {amqp10_event, {link, Receiver, attached}} -> ok
+    after 30000 -> ct:fail({missing_event, ?LINE})
+    end,
+
+    Bins = [ContainerId, QAddress, SenderName, ReceiverName],
+    [SessionPid] = rpc(Config, rabbit_amqp_session, list_local, []),
+    ?assertEqual(lists:sort([{B, byte_size(B)} || B <- Bins]),
+                 rpc(Config, ?MODULE, process_state_binaries, [SessionPid, Bins])),
+
+    ok = amqp10_client:detach_link(Sender),
+    ok = amqp10_client:detach_link(Receiver),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
+    ok = close({Connection, Session, LinkPair}).
+
+process_state_binaries(Pid, Bins) ->
+    lists:usort(find_binaries(sys:get_state(Pid), Bins, [])).
+
+>>>>>>> 15da8d5 (AMQP 1.0: copy binaries kept from connection and link setup frames)
 %% Test that x-opt-delivery-time in the modified outcome delays
 %% redelivery of a message in a quorum queue.
 modified_quorum_queue_delivery_time(Config) ->
