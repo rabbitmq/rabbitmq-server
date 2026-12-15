@@ -101,14 +101,8 @@
 
 -ifdef(TEST).
 -export([filter_promotable/2,
-<<<<<<< HEAD
-         ra_machine_config/1]).
-=======
          ra_machine_config/1,
-         run_leader_health_check/6,
-         wait_for_leader_health_checks/3,
          electable_members/2]).
->>>>>>> c264b87 (Quorum queues: pick a leader that can be elected in mixed-version clusters)
 -endif.
 
 -import(rabbit_queue_type_util, [args_policy_lookup/3,
