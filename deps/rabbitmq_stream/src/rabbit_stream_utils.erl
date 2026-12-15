@@ -123,7 +123,7 @@ write_messages(?VERSION_1 = V, ClusterLeader,
                  Rest/binary>>,
                MaxUncompressedSize, Stream, Written) ->
     case validate_compressed_sub_batch(CompressionType, MessageCount,
-                                       UncompressedSize, BatchSize,
+                                       UncompressedSize, Batch,
                                        MaxUncompressedSize) of
         ok ->
             Data = {batch, MessageCount, CompressionType, UncompressedSize, Batch},
@@ -203,16 +203,18 @@ reject_remaining(?VERSION_1 = V, <<PublishingId:64,
     [PublishingId | reject_remaining(V, Rest)].
 
 -spec validate_compressed_sub_batch(non_neg_integer(), non_neg_integer(),
-                                    non_neg_integer(), non_neg_integer(),
+                                    non_neg_integer(), binary(),
                                     non_neg_integer()) -> ok | {error, term()}.
 validate_compressed_sub_batch(CompressionType, MessageCount, UncompressedSize,
-                              BatchSize, MaxUncompressedSize) ->
+                              Batch, MaxUncompressedSize) ->
     maybe
         ok ?= check_uncompressed_size(UncompressedSize, MaxUncompressedSize),
         ok ?= check_message_count(MessageCount),
         ok ?= check_message_count_fits_uncompressed_size(MessageCount, UncompressedSize),
         ok ?= check_compression_type(CompressionType),
-        check_batch_size(BatchSize, CompressionType)
+        ok ?= check_batch_size(byte_size(Batch), CompressionType),
+        check_uncompressed_batch(CompressionType, MessageCount, UncompressedSize,
+                                 Batch)
     end.
 
 check_uncompressed_size(UncompressedSize, MaxUncompressedSize)
@@ -243,6 +245,30 @@ check_batch_size(0, CompressionType) when CompressionType =/= 0 ->
     {error, empty_batch_with_compression};
 check_batch_size(_BatchSize, _CompressionType) ->
     ok.
+
+%% Osiris assigns offsets by the declared message count, so it must match the records.
+check_uncompressed_batch(0, _MessageCount, UncompressedSize, Batch)
+  when UncompressedSize =/= byte_size(Batch) ->
+    {error, {uncompressed_size_mismatch, UncompressedSize, byte_size(Batch)}};
+check_uncompressed_batch(0, MessageCount, _UncompressedSize, Batch) ->
+    case count_records(Batch, 0) of
+        MessageCount ->
+            ok;
+        malformed ->
+            {error, malformed_sub_batch};
+        Count ->
+            {error, {message_count_mismatch, MessageCount, Count}}
+    end;
+check_uncompressed_batch(_CompressionType, _MessageCount, _UncompressedSize,
+                         _Batch) ->
+    ok.
+
+count_records(<<>>, Count) ->
+    Count;
+count_records(<<0:1, Len:31, _:Len/binary, Rem/binary>>, Count) ->
+    count_records(Rem, Count + 1);
+count_records(_, _Count) ->
+    malformed.
 
 parse_map(<<>>, _Count) ->
     {#{}, <<>>};
