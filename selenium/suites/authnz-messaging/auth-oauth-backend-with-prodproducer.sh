@@ -6,4 +6,4 @@ TEST_CASES_PATH=/authnz-msg-protocols
 PROFILES="devkeycloak prodkeycloak oauth-prodproducer auth-oauth-prod auth_backends-oauth"
 
 source $SCRIPT/../../bin/suite_template
-runWith prodkeycloak
+runWith devkeycloak prodkeycloak
