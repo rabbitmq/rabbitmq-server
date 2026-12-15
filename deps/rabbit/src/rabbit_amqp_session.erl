@@ -1265,7 +1265,7 @@ handle_frame(#'v1_0.attach'{name = {utf8, NameBin} = Name,
     ok = validate_handle_not_in_use(HandleInt, State),
     try
         ok = validate_attach(Attach),
-        handle_attach(Attach, State)
+        handle_attach(rabbit_amqp_util:copy_binaries(Attach), State)
     catch
         {link_error, Error} ->
             %% Figure 2.33

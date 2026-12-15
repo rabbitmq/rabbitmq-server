@@ -155,6 +155,7 @@ groups() ->
        modified_classic_queue,
        modified_quorum_queue,
        modified_quorum_queue_annotation_binaries,
+       session_state_binaries,
        modified_quorum_queue_delivery_time,
        modified_quorum_queue_deferral_token,
        modified_quorum_queue_deferral_token_ranged_disposition,
@@ -878,6 +879,40 @@ find_binaries([H | T], Bins, Acc) ->
     find_binaries(T, Bins, find_binaries(H, Bins, Acc));
 find_binaries(_, _, Acc) ->
     Acc.
+
+%% Binaries kept by the session must not reference the binary that the frame
+%% was received in.
+session_state_binaries(Config) ->
+    ContainerId = binary:copy(<<"c">>, 100),
+    OpnConf = maps:put(container_id, ContainerId, connection_config(Config)),
+    {ok, Connection} = amqp10_client:open_connection(OpnConf),
+    {ok, Session} = amqp10_client:begin_session_sync(Connection),
+    {ok, LinkPair} = rabbitmq_amqp_client:attach_management_link_pair_sync(Session, <<"pair">>),
+    QName = binary:copy(<<"q">>, 100),
+    {ok, _} = rabbitmq_amqp_client:declare_queue(LinkPair, QName, #{}),
+
+    QAddress = rabbitmq_amqp_address:queue(QName),
+    SenderName = binary:copy(<<"s">>, 100),
+    ReceiverName = binary:copy(<<"r">>, 100),
+    {ok, Sender} = amqp10_client:attach_sender_link(Session, SenderName, QAddress),
+    ok = wait_for_credit(Sender),
+    {ok, Receiver} = amqp10_client:attach_receiver_link(Session, ReceiverName, QAddress),
+    receive {amqp10_event, {link, Receiver, attached}} -> ok
+    after 30000 -> ct:fail({missing_event, ?LINE})
+    end,
+
+    Bins = [ContainerId, QAddress, SenderName, ReceiverName],
+    [SessionPid] = rpc(Config, rabbit_amqp_session, list_local, []),
+    ?assertEqual(lists:sort([{B, byte_size(B)} || B <- Bins]),
+                 rpc(Config, ?MODULE, process_state_binaries, [SessionPid, Bins])),
+
+    ok = amqp10_client:detach_link(Sender),
+    ok = amqp10_client:detach_link(Receiver),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
+    ok = close({Connection, Session, LinkPair}).
+
+process_state_binaries(Pid, Bins) ->
+    lists:usort(find_binaries(sys:get_state(Pid), Bins, [])).
 
 %% Test that x-opt-delivery-time in the modified outcome delays
 %% redelivery of a message in a quorum queue.
