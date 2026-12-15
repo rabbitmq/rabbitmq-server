@@ -156,6 +156,7 @@ groups() ->
        modified_quorum_queue,
        modified_quorum_queue_annotation_binaries,
        session_state_binaries,
+       permission_cache_binaries,
        modified_quorum_queue_delivery_time,
        modified_quorum_queue_deferral_token,
        modified_quorum_queue_deferral_token_ranged_disposition,
@@ -913,6 +914,30 @@ session_state_binaries(Config) ->
 
 process_state_binaries(Pid, Bins) ->
     lists:usort(find_binaries(sys:get_state(Pid), Bins, [])).
+
+%% Binaries kept in the permission caches must not reference the message.
+permission_cache_binaries(Config) ->
+    {_, Session, LinkPair} = Init = init(Config),
+    XName = binary:copy(<<"x">>, 100),
+    ok = rabbitmq_amqp_client:declare_exchange(LinkPair, XName, #{type => <<"topic">>}),
+    {ok, Sender} = amqp10_client:attach_sender_link(Session, <<"sender">>, null),
+    ok = wait_for_credit(Sender),
+    RoutingKey = binary:copy(<<"k">>, 100),
+    ok = amqp10_client:send_msg(
+           Sender,
+           amqp10_msg:set_properties(
+             #{to => rabbitmq_amqp_address:exchange(XName, RoutingKey)},
+             amqp10_msg:new(<<"t1">>, <<"m1">>))),
+    ok = wait_for_settlement(<<"t1">>, released),
+
+    Bins = [XName, RoutingKey],
+    [SessionPid] = rpc(Config, rabbit_amqp_session, list_local, []),
+    ?assertEqual(lists:sort([{B, byte_size(B)} || B <- Bins]),
+                 rpc(Config, ?MODULE, process_state_binaries, [SessionPid, Bins])),
+
+    ok = amqp10_client:detach_link(Sender),
+    ok = rabbitmq_amqp_client:delete_exchange(LinkPair, XName),
+    ok = close(Init).
 
 %% Test that x-opt-delivery-time in the modified outcome delays
 %% redelivery of a message in a quorum queue.
