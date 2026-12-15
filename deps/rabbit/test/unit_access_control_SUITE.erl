@@ -17,7 +17,8 @@
 all() ->
     [
       {group, sequential_tests},
-      {group, parallel_tests}
+      {group, parallel_tests},
+      {group, default_permissions}
     ].
 
 groups() ->
@@ -39,6 +40,9 @@ groups() ->
           change_password,
           auth_backend_internal_expand_topic_permission,
           check_login_as
+      ]},
+      {default_permissions, [], [
+          default_user_gets_configured_permissions
       ]}
     ].
 
@@ -53,6 +57,17 @@ init_per_suite(Config) ->
 end_per_suite(Config) ->
     rabbit_ct_helpers:run_teardown_steps(Config).
 
+init_per_group(default_permissions = Group, Config) ->
+    Config1 = rabbit_ct_helpers:set_config(Config, [
+        {rmq_nodename_suffix, Group},
+        {rmq_nodes_count, 1}
+      ]),
+    Config2 = rabbit_ct_helpers:merge_app_env(
+                Config1,
+                {rabbit, [{default_permissions,
+                           [<<"^$">>, <<"^wr$">>, <<"^rd$">>]}]}),
+    rabbit_ct_helpers:run_steps(Config2,
+      rabbit_ct_broker_helpers:setup_steps());
 init_per_group(Group, Config) ->
     Config1 = rabbit_ct_helpers:set_config(Config, [
         {rmq_nodename_suffix, Group},
@@ -62,6 +77,9 @@ init_per_group(Group, Config) ->
       rabbit_ct_broker_helpers:setup_steps() ++
       rabbit_ct_client_helpers:setup_steps()).
 
+end_per_group(default_permissions, Config) ->
+    rabbit_ct_helpers:run_steps(Config,
+      rabbit_ct_broker_helpers:teardown_steps());
 end_per_group(_Group, Config) ->
     rabbit_ct_helpers:run_steps(Config,
       rabbit_ct_client_helpers:teardown_steps() ++
@@ -560,3 +578,11 @@ check_login_as(Config) ->
     ok = Check(#user{username = <<"guest">>, tags = [], authz_backends = []},
                <<"guest">>, true),
     ok.
+
+default_user_gets_configured_permissions(Config) ->
+    [Perms] = rabbit_ct_broker_helpers:rpc(
+                Config, 0, rabbit_auth_backend_internal,
+                list_user_permissions, [<<"guest">>]),
+    ?assertEqual(<<"^$">>, proplists:get_value(configure, Perms)),
+    ?assertEqual(<<"^wr$">>, proplists:get_value(write, Perms)),
+    ?assertEqual(<<"^rd$">>, proplists:get_value(read, Perms)).

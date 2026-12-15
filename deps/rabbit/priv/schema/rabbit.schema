@@ -682,7 +682,7 @@ fun(Conf) ->
     Configure = proplists:get_value(["default_permissions", "configure"], Settings),
     Read      = proplists:get_value(["default_permissions", "read"], Settings),
     Write     = proplists:get_value(["default_permissions", "write"], Settings),
-    [list_to_binary(Configure), list_to_binary(Read), list_to_binary(Write)]
+    [list_to_binary(Configure), list_to_binary(Write), list_to_binary(Read)]
 end}.
 
 %%

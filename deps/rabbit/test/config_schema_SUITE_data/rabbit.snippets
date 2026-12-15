@@ -271,6 +271,15 @@ default_permissions.write = .*",
         {default_permissions,[<<".*">>,<<".*">>,<<".*">>]}]}],
   []},
 
+{default_permissions_all_different,
+  "default_permissions.configure = ^cfg$
+default_permissions.read = ^rd$
+default_permissions.write = ^wr$",
+  [],
+  [{rabbit,
+       [{default_permissions,[<<"^cfg$">>,<<"^wr$">>,<<"^rd$">>]}]}],
+  [], nosort},
+
 {default_user_generated_password_case1,
  "default_user = guest
   # contains a generated value with a colon, which Cuttlefish versions before 3.5.0
