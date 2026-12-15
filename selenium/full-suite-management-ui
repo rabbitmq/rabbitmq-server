@@ -15,6 +15,8 @@ authnz-mgt/oauth-with-keycloak-with-verify-none.sh
 authnz-mgt/prometheus-oauth.sh
 authnz-mgt/oauth-with-uaa-down-but-with-basic-auth.sh
 authnz-mgt/oauth-with-uaa-down.sh
+authnz-mgt/oauth-with-uaa.sh
+authnz-mgt/oauth-with-uaa-and-tls-terminating-proxy.sh
 mgt/amqp10-connections.sh
 mgt/amqp091-connections.sh
 mgt/mqtt-connections.sh
