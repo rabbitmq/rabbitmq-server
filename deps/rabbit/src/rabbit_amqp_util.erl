@@ -11,7 +11,8 @@
 -export([section_field_name_to_atom/1,
          has_capability/2,
          atom_to_error_condition/1,
-         protocol_error/3]).
+         protocol_error/3,
+         copy_binaries/1]).
 
 -type header_field_name() :: durable | priority.
 -type properties_field_name() :: message_id | user_id | to | subject | reply_to |
@@ -84,3 +85,15 @@ protocol_error(Condition, Msg, Args) ->
     Reason = #'v1_0.error'{condition = Condition,
                            description = {utf8, Description}},
     exit(Reason).
+
+%% A binary larger than 64 bytes that is parsed from a frame or a message
+%% references the whole binary that it was parsed from.
+-spec copy_binaries(T) -> T.
+copy_binaries(Bin) when is_binary(Bin) ->
+    binary:copy(Bin);
+copy_binaries(Tuple) when is_tuple(Tuple) ->
+    list_to_tuple(copy_binaries(tuple_to_list(Tuple)));
+copy_binaries(List) when is_list(List) ->
+    lists:map(fun copy_binaries/1, List);
+copy_binaries(Term) ->
+    Term.

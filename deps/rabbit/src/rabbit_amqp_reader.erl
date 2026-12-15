@@ -463,7 +463,13 @@ handle_frame0(_Mode, Channel, Body,
         false -> State
     end;
 handle_frame0(Mode, Channel, Body, State) ->
-    Performative = parse_frame_body(Body, Channel),
+    Performative0 = parse_frame_body(Body, Channel),
+    %% The connection keeps fields of frames received before `running`, such as
+    %% the container ID.
+    Performative = case ?IS_RUNNING(State) of
+                       true -> Performative0;
+                       false -> rabbit_amqp_util:copy_binaries(Performative0)
+                   end,
     case {Mode, is_connection_frame(Performative)} of
         {amqp, true}  -> handle_connection_frame(Performative, State);
         {amqp, false} -> handle_session_frame(Channel, Performative, State);
