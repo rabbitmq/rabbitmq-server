@@ -36,6 +36,8 @@ groups() ->
        write_messages_sub_batch_unknown_compression_type_rejected,
        write_messages_sub_batch_empty_batch_with_compression_rejected,
        write_messages_sub_batch_high_compression_ratio_accepted,
+       write_messages_uncompressed_sub_batch_accepted,
+       write_messages_uncompressed_sub_batch_invalid_rejected,
        write_messages_fail_fast_after_first_invalid_sub_batch,
        write_messages_returns_written_count,
        classify_endpoint_valid_result,
@@ -274,6 +276,36 @@ write_messages_sub_batch_high_compression_ratio_accepted(_Config) ->
     ?assertEqual({1, []}, write_messages(?VERSION_1, self(), undefined, 7, 1,
                                          Entry, Max, <<"s1">>)),
     ?assertMatch({'$gen_cast', _}, flush_one()),
+    ok.
+
+write_messages_uncompressed_sub_batch_accepted(_Config) ->
+    Max = 1000,
+    Batch = <<0:1, 1:31, "a", 0:1, 0:31, 0:1, 2:31, "bc">>,
+    Entry = sub_batch(1, 0, 3, byte_size(Batch), Batch),
+    ?assertEqual({1, []}, write_messages(?VERSION_1, self(), undefined, 7, 1,
+                                         Entry, Max, <<"s1">>)),
+    ?assertMatch({'$gen_cast', {write, _, undefined, {7, 1, 1},
+                                {batch, 3, 0, _, Batch}}},
+                 flush_one()),
+    ok.
+
+write_messages_uncompressed_sub_batch_invalid_rejected(_Config) ->
+    Max = 1000,
+    TwoRecords = <<0:1, 3:31, "abc", 0:1, 3:31, "def">>,
+    OneRecord = <<0:1, 1:31, "a">>,
+    [begin
+         Entry = sub_batch(42, 0, MessageCount, UncompressedSize, Batch),
+         ?assertEqual({0, [42]}, write_messages(?VERSION_1, self(), undefined, 7, 1,
+                                                Entry, Max, <<"s1">>)),
+         ?assertEqual(no_message, flush_one())
+     end || {MessageCount, UncompressedSize, Batch} <-
+                [{1, 40, OneRecord},
+                 {1, 5, <<0:1, Max:31, 0:Max/unit:8>>},
+                 {1, byte_size(TwoRecords), TwoRecords},
+                 {3, byte_size(TwoRecords), TwoRecords},
+                 {1, 7, <<0:1, 10:31, "abc">>},
+                 {1, 8, <<0:1, 1:31, "a", 1, 2, 3>>},
+                 {1, 16, <<1:1, 0:3, 0:4, 1:16, 5:32, 5:32, 0:1, 1:31, "a">>}]],
     ok.
 
 %% once an entry fails validation, the rest of the frame is rejected too,
