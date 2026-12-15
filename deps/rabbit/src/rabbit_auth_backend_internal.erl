@@ -524,7 +524,7 @@ notify_user_tags_set(Username, ConvertedTags, ActingUser) ->
 
 set_permissions(Username, VirtualHost, ConfigurePerm, WritePerm, ReadPerm, ActingUser) ->
     ?LOG_DEBUG("Asked to set permissions for user "
-                     "'~ts' in virtual host '~ts' to '~ts', '~ts', '~ts'",
+                     "'~ts' in virtual host '~ts' to configure: '~ts', write: '~ts', read: '~ts'",
                      [Username, VirtualHost, ConfigurePerm, WritePerm, ReadPerm]),
     _ = lists:map(
       fun (RegexpBin) ->
@@ -549,7 +549,7 @@ set_permissions(Username, VirtualHost, ConfigurePerm, WritePerm, ReadPerm, Actin
                                             read       = ReadPerm}},
         R = rabbit_db_user:set_user_permissions(UserPermission),
         ?LOG_INFO("Successfully set permissions for user "
-                        "'~ts' in virtual host '~ts' to '~ts', '~ts', '~ts'",
+                        "'~ts' in virtual host '~ts' to configure: '~ts', write: '~ts', read: '~ts'",
                         [Username, VirtualHost, ConfigurePerm, WritePerm, ReadPerm]),
         rabbit_event:notify(permission_created, [{user,      Username},
                                                  {vhost,     VirtualHost},
