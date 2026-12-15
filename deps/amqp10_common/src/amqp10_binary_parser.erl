@@ -647,8 +647,8 @@ peek(<<>>) ->
 
 %% Returns the byte size of the AMQP value at the start of the binary
 %% without parsing it (no term construction).
-peek_value_size(<<?DESCRIBED, Rest/binary>>) ->
-    1 + peek_described_size(Rest, ?MAX_DESCRIBED_NESTING);
+peek_value_size(<<?DESCRIBED, _/binary>> = Bin) ->
+    peek_nested_size(Bin, ?MAX_DESCRIBED_NESTING);
 peek_value_size(<<16#40, _/binary>>) -> 1;
 peek_value_size(<<16#41, _/binary>>) -> 1;
 peek_value_size(<<16#42, _/binary>>) -> 1;
@@ -693,20 +693,17 @@ peek_value_size(<<Type, _/binary>>) ->
 peek_value_size(<<>>) ->
     throw({insufficient_input, peek_value_size}).
 
-peek_described_size(_Rest, 0) ->
-    throw({described_type_nesting_too_deep, ?MAX_DESCRIBED_NESTING});
-peek_described_size(Rest, Depth) ->
+peek_nested_size(<<?DESCRIBED, Rest/binary>>, Depth) when Depth > 0 ->
     %% "The descriptor portion of a described format code is itself any valid AMQP
     %% encoded value, including other described values." [§1.2]
     DescriptorSize = peek_nested_size(Rest, Depth - 1),
     case Rest of
         <<_:DescriptorSize/binary, Value/binary>> ->
-            DescriptorSize + peek_nested_size(Value, Depth - 1);
+            1 + DescriptorSize + peek_nested_size(Value, Depth - 1);
         _ ->
             throw({insufficient_input, described_type, peek_value_size})
-    end.
-
-peek_nested_size(<<?DESCRIBED, Rest/binary>>, Depth) ->
-    1 + peek_described_size(Rest, Depth);
+    end;
+peek_nested_size(<<?DESCRIBED, _/binary>>, _Depth) ->
+    throw({described_type_nesting_too_deep, ?MAX_DESCRIBED_NESTING});
 peek_nested_size(Bin, _Depth) ->
     peek_value_size(Bin).
