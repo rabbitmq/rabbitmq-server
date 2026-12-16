@@ -1318,7 +1318,8 @@ subscription_options_modify(Config) ->
     end,
 
     %% remove Subscription Identifier
-    {ok, _, [1]} = emqtt:subscribe(C, Topic, qos1),
+    %% Retain Handling 2, because a replay still in progress could deliver m5 a second time.
+    {ok, _, [1]} = emqtt:subscribe(C, Topic, [{rh, 2}, {qos, 1}]),
     {ok, _} = emqtt:publish(C, Topic, <<"m5">>, [{retain, true}, {qos, 1}]),
     receive {publish, #{payload := <<"m5">>,
                         retain := false,
