@@ -14,6 +14,7 @@
 
 -import(amqp_utils,
         [init/1,
+         init/2,
          close/1,
          wait_for_credit/1,
          wait_for_accepts/1,
@@ -173,6 +174,7 @@ groups() ->
                         delete_during_add_member,
                         redeclare_small_group_partitioned_size_1,
                         redeclare_small_group_partitioned_size_3,
+                        redeclare_after_committed_partial_delete,
                         reconnect_consumer_and_publish,
                         reconnect_consumer_and_wait,
                         reconnect_consumer_and_wait_channel_down
@@ -390,6 +392,7 @@ init_per_testcase(Testcase, Config) when Testcase == partitioned_publisher;
                                          Testcase == delete_during_add_member;
                                          Testcase == redeclare_small_group_partitioned_size_1;
                                          Testcase == redeclare_small_group_partitioned_size_3;
+                                         Testcase == redeclare_after_committed_partial_delete;
                                          Testcase == reconnect_consumer_and_publish;
                                          Testcase == reconnect_consumer_and_wait;
                                          Testcase == reconnect_consumer_and_wait_channel_down ->
@@ -511,6 +514,7 @@ init_per_testcase_without1(Testcase, Config, FeatureFlags) ->
       rabbit_ct_client_helpers:setup_steps()).
 
 partitioned_cluster_size(redeclare_small_group_partitioned_size_3) -> 5;
+partitioned_cluster_size(redeclare_after_committed_partial_delete) -> 5;
 partitioned_cluster_size(_) -> 3.
 
 merge_app_env(Config) ->
@@ -526,6 +530,7 @@ end_per_testcase(Testcase, Config) when Testcase == partitioned_publisher;
                                         Testcase == delete_during_add_member;
                                         Testcase == redeclare_small_group_partitioned_size_1;
                                         Testcase == redeclare_small_group_partitioned_size_3;
+                                        Testcase == redeclare_after_committed_partial_delete;
                                         Testcase == reconnect_consumer_and_publish;
                                         Testcase == reconnect_consumer_and_wait;
                                         Testcase == reconnect_consumer_and_wait_channel_down;
@@ -5528,31 +5533,27 @@ redeclare_small_group_partitioned_size_1_(Config) ->
         rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
     QQ = ?config(queue_name, Config),
     QName = rabbit_misc:r(<<"/">>, queue, QQ),
-    Args = [{<<"x-queue-type">>, longstr, <<"quorum">>},
-            {<<"x-quorum-initial-group-size">>, long, 1}],
-    %% producers will end up on either side of the partition
-    Ch1 = open_vhost_confirm_channel(Config, Server1, <<"/">>),
-    Ch3 = open_vhost_confirm_channel(Config, Server3, <<"/">>),
+    Props = #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>},
+                             <<"x-quorum-initial-group-size">> => {ulong, 1}}},
+    {_, _, LinkPair1} = Init1 = init(Server1, Config),
+    {_, _, LinkPair3} = Init3 = init(Server3, Config),
     %% initial queue
-    ?assertEqual({'queue.declare_ok', QQ, 0, 0}, declare(Ch3, QQ, Args)),
+    ?assertMatch({ok, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair3, QQ, Props)),
+    ok = close(Init3),
     ?awaitMatch([{online, [Server3]}],
                 rpc:call(Server1, rabbit_quorum_queue, infos, [QName, [online]]),
                 ?DEFAULT_AWAIT),
 
     partition(Config, Server3),
-    %% remade queue
-    ?assertMatch(#'queue.delete_ok'{},
-                 amqp_channel:call(Ch1, #'queue.delete'{queue = QQ})),
-    ?assertEqual({'queue.declare_ok', QQ, 0, 0}, declare(Ch1, QQ, Args)),
-    %% publish attempts on both sides
-    publish(Ch1, QQ),
-    publish(Ch3, QQ),
-    Confirmed = length([Ch || Ch <- [Ch1, Ch3],
-                              amqp_channel:wait_for_confirms(Ch, 5) =:= true]),
+    ?assertMatch({ok, _}, rabbitmq_amqp_client:delete_queue(LinkPair1, QQ)),
+    ?assertMatch({error, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair1, QQ, Props)),
 
     heal(Config, Server3),
-    ?assertEqual(Confirmed, consistent_messages_total(Server1, QName)),
-    ok.
+    ?assertMatch({ok, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair1, QQ, Props)),
+    ok = close(Init1).
 
 redeclare_small_group_partitioned_size_3(Config) ->
     case rabbit_ct_broker_helpers:is_feature_flag_enabled(
@@ -5568,12 +5569,14 @@ redeclare_small_group_partitioned_size_3_(Config) ->
         rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
     QQ = ?config(queue_name, Config),
     QName = rabbit_misc:r(<<"/">>, queue, QQ),
-    Args = [{<<"x-queue-type">>, longstr, <<"quorum">>},
-            {<<"x-quorum-initial-group-size">>, long, 3}],
-    Ch1 = open_vhost_confirm_channel(Config, Server1, <<"/">>),
-    Ch5 = open_vhost_confirm_channel(Config, Server5, <<"/">>),
+    Props = #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>},
+                             <<"x-quorum-initial-group-size">> => {ulong, 3}}},
+    {_, _, LinkPair1} = Init1 = init(Server1, Config),
+    {_, _, LinkPair5} = Init5 = init(Server5, Config),
     %% initial queue
-    ?assertEqual({'queue.declare_ok', QQ, 0, 0}, declare(Ch5, QQ, Args)),
+    ?assertMatch({ok, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair5, QQ, Props)),
+    ok = close(Init5),
     [{leader, Server5}, {online, Online}] =
         ?awaitMatch([{leader, Server5}, {online, [_, _, _]}],
                     rpc:call(Server5, rabbit_quorum_queue, infos,
@@ -5586,32 +5589,61 @@ redeclare_small_group_partitioned_size_3_(Config) ->
     partition(Config, Minority),
 
     %% delete and redeclare on the majority side
-    ?assertMatch(#'queue.delete_ok'{},
-                 amqp_channel:call(Ch1, #'queue.delete'{queue = QQ})),
-    ?assertEqual({'queue.declare_ok', QQ, 0, 0}, declare(Ch1, QQ, Args)),
-    %% publish attempts on both sides
-    publish(Ch1, QQ),
-    publish(Ch5, QQ),
-    Confirmed = length([Ch || Ch <- [Ch1, Ch5],
-                              amqp_channel:wait_for_confirms(Ch, 5) =:= true]),
+    ?assertMatch({ok, _}, rabbitmq_amqp_client:delete_queue(LinkPair1, QQ)),
+    ?assertMatch({error, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair1, QQ, Props)),
 
     heal(Config, Minority),
-    ?assertEqual(Confirmed, consistent_messages_total(Server1, QName)),
-    ok.
+    ?assertMatch({ok, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair1, QQ, Props)),
+    ok = close(Init1).
 
-consistent_messages_total(Server, QName) ->
-    {ok, Q} = rpc:call(Server, rabbit_amqqueue, lookup, [QName]),
-    case rpc:call(Server, ra, consistent_query,
-                  [amqqueue:get_pid(Q), {rabbit_fifo, query_messages_total, []}]) of
-        {ok, Total, _} -> Total;
-        Err -> Err
+redeclare_after_committed_partial_delete(Config) ->
+    case rabbit_ct_broker_helpers:is_feature_flag_enabled(
+           Config, quorum_queue_deleting_state) of
+        true ->
+            redeclare_after_committed_partial_delete_(Config);
+        false ->
+            {skip, "requires the quorum_queue_deleting_state feature flag"}
     end.
 
-open_vhost_confirm_channel(Config, Node, VHost) ->
-    Conn = rabbit_ct_client_helpers:open_unmanaged_connection(Config, Node, VHost),
-    {ok, Ch} = amqp_connection:open_channel(Conn),
-    #'confirm.select_ok'{} = amqp_channel:call(Ch, #'confirm.select'{}),
-    Ch.
+redeclare_after_committed_partial_delete_(Config) ->
+    [_, _, Server3, _, _] = Servers =
+        rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+    QQ = ?config(queue_name, Config),
+    QName = rabbit_misc:r(<<"/">>, queue, QQ),
+    Props = #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>},
+                             <<"x-quorum-initial-group-size">> => {ulong, 3}}},
+    {_, _, LinkPair3} = Init3 = init(Server3, Config),
+    ?assertMatch({ok, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair3, QQ, Props)),
+    ok = close(Init3),
+    [{leader, Server3}, {online, Online}] =
+        ?awaitMatch([{leader, Server3}, {online, [_, _, _]}],
+                    rpc:call(Server3, rabbit_quorum_queue, infos,
+                             [QName, [leader, online]]),
+                    ?DEFAULT_AWAIT),
+    Followers = Online -- [Server3],
+    [NonMember | _] = Servers -- Online,
+
+    %% pick leader and block traffic such that the Raft command goes around,
+    %% but the deleter fails to force delete 2
+    Khepri = {rpc:call(Server3, rabbit_khepri, get_ra_cluster_name, []), Server3},
+    _ = rpc:call(Server3, ra, transfer_leadership, [Khepri, Khepri]),
+    ?awaitMatch({ok, _, Khepri}, rpc:call(Server3, ra, members, [Khepri]),
+                ?DEFAULT_AWAIT),
+
+    block_between([NonMember], Followers),
+    {_, _, LinkPair} = Init = init(NonMember, Config),
+    ?assertMatch({ok, _}, rabbitmq_amqp_client:delete_queue(LinkPair, QQ)),
+    {ok, Deleting} = rpc:call(NonMember, rabbit_amqqueue, lookup, [QName]),
+    ?assertEqual(deleting, amqqueue:get_state(Deleting)),
+    ?assertMatch({ok, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair, QQ, Props)),
+    ok = close(Init),
+
+    allow_between([NonMember], Followers),
+    ok.
 
 num_ready_messages(ServerId) ->
     case ra:member_overview(ServerId) of
@@ -5622,7 +5654,10 @@ num_ready_messages(ServerId) ->
 partition(Config, Node) when is_atom(Node) ->
     partition(Config, [Node]);
 partition(Config, Nodes) ->
-    Others = rabbit_ct_broker_helpers:get_node_configs(Config, nodename) -- Nodes,
+    block_between(
+      Nodes, rabbit_ct_broker_helpers:get_node_configs(Config, nodename) -- Nodes).
+
+block_between(Nodes, Others) ->
     [rabbit_ct_broker_helpers:block_traffic_between(Node, N)
      || Node <- Nodes, N <- Others],
     [rabbit_ct_helpers:await_condition(
@@ -5633,7 +5668,10 @@ partition(Config, Nodes) ->
 heal(Config, Node) when is_atom(Node) ->
     heal(Config, [Node]);
 heal(Config, Nodes) ->
-    Others = rabbit_ct_broker_helpers:get_node_configs(Config, nodename) -- Nodes,
+    allow_between(
+      Nodes, rabbit_ct_broker_helpers:get_node_configs(Config, nodename) -- Nodes).
+
+allow_between(Nodes, Others) ->
     [rabbit_ct_broker_helpers:allow_traffic_between(Node, N)
      || Node <- Nodes, N <- Others],
     [rabbit_ct_helpers:await_condition(
