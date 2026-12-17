@@ -216,7 +216,7 @@ init_it2(Recover, From, State = #q{q                   = Q,
                                    backing_queue       = undefined,
                                    backing_queue_state = undefined}) ->
     {Barrier, TermsOrNew} = recovery_status(Recover),
-    case rabbit_amqqueue:internal_declare(Q, Recover /= new) of
+    case declare_queue(Recover, Q) of
         {Res, Q1}
           when ?is_amqqueue(Q1) andalso
                (Res == created orelse Res == existing) ->
@@ -248,6 +248,25 @@ init_it2(Recover, From, State = #q{q                   = Q,
         Err ->
             stop_for_init(From, {stop, normal, Err, State})
     end.
+
+declare_queue(new, Q) ->
+    Name = amqqueue:get_name(Q),
+    case rabbit_classic_queue_cleanup:can_declare(Name) of
+        true ->
+            case rabbit_amqqueue:internal_declare(Q, false) of
+                {error, timeout} = Error ->
+                    ok = rabbit_classic_queue_cleanup:schedule(Name, self()),
+                    Error;
+                Result ->
+                    Result
+            end;
+        false ->
+            {protocol_error, internal_error,
+             "Could not declare ~ts on node '~ts' because cleanup of timed out "
+             "queue declarations is pending", [rabbit_misc:rs(Name), node()]}
+    end;
+declare_queue(_Recover, Q) ->
+    rabbit_amqqueue:internal_declare(Q, true).
 
 recover_expiry_timer(Terms, State = #q{expires = Expires,
                                        args_policy_version = Version})
