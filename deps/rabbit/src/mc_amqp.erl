@@ -881,32 +881,55 @@ essential_properties(#msg_body_encoded{} = Msg, new) ->
                  Anns0))),
     Anns;
 essential_properties(#msg_body_encoded{message_annotations = MA} = Msg, recover) ->
-    Anns = essential_properties(Msg, new),
+    Anns0 = essential_properties(Msg, new),
     case MA of
         [] ->
-            Anns;
+            Anns0;
         _ ->
-            lists:foldl(
-              fun ({{symbol, <<"x-routing-key">>},
-                    {utf8, Key}}, Acc) ->
-                      maps:update_with(?ANN_ROUTING_KEYS,
-                                       fun(L) -> [Key | L] end,
-                                       [Key],
-                                       Acc);
-                  ({{symbol, <<"x-cc">>},
-                    {list, CCs0}}, Acc) ->
-                      CCs = [CC || {_T, CC} <- CCs0],
-                      maps:update_with(?ANN_ROUTING_KEYS,
-                                       fun(L) -> L ++ CCs end,
-                                       CCs,
-                                       Acc);
-                  ({{symbol, <<"x-exchange">>},
-                    {utf8, Exchange}}, Acc) ->
-                      Acc#{?ANN_EXCHANGE => Exchange};
-                  ({{symbol, <<"x-opt-rabbitmq-received-time">>},
-                    {timestamp, Ts}}, Acc) ->
-                      Acc#{?ANN_RECEIVED_AT_TIMESTAMP => Ts};
-                  (_, Acc) ->
-                      Acc
-              end, Anns, MA)
+            {Exchange, RoutingKey, CC, ReceivedTime} =
+                recoverable_annotations(MA, undefined, undefined, undefined, undefined),
+            Anns1 = case Exchange of
+                        {utf8, X} ->
+                            Anns0#{?ANN_EXCHANGE => X};
+                        _ ->
+                            Anns0
+                    end,
+            Anns = case ReceivedTime of
+                       {timestamp, Ts} ->
+                           Anns1#{?ANN_RECEIVED_AT_TIMESTAMP => Ts};
+                       _ ->
+                           Anns1
+                   end,
+            CCs = case CC of
+                      {list, L} ->
+                          [V || {_T, V} <- L, is_binary(V)];
+                      _ ->
+                          []
+                  end,
+            RKeys = case RoutingKey of
+                        {utf8, Key} ->
+                            [Key | CCs];
+                        _ ->
+                            CCs
+                    end,
+            case RKeys of
+                [] ->
+                    Anns;
+                _ ->
+                    Anns#{?ANN_ROUTING_KEYS => RKeys}
+            end
     end.
+
+recoverable_annotations([], X, RKey, CC, Ts) ->
+    {X, RKey, CC, Ts};
+recoverable_annotations([{{symbol, <<"x-exchange">>}, V} | Rest], undefined, RKey, CC, Ts) ->
+    recoverable_annotations(Rest, V, RKey, CC, Ts);
+recoverable_annotations([{{symbol, <<"x-routing-key">>}, V} | Rest], X, undefined, CC, Ts) ->
+    recoverable_annotations(Rest, X, V, CC, Ts);
+recoverable_annotations([{{symbol, <<"x-cc">>}, V} | Rest], X, RKey, undefined, Ts) ->
+    recoverable_annotations(Rest, X, RKey, V, Ts);
+recoverable_annotations([{{symbol, <<"x-opt-rabbitmq-received-time">>}, V} | Rest],
+                        X, RKey, CC, undefined) ->
+    recoverable_annotations(Rest, X, RKey, CC, V);
+recoverable_annotations([_ | Rest], X, RKey, CC, Ts) ->
+    recoverable_annotations(Rest, X, RKey, CC, Ts).
