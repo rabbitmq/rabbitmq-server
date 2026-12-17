@@ -115,7 +115,7 @@ PARALLEL_CT_SET_1_B = cluster command config_schema mc_mqtt packet_fragment \
     packet_prop packet_validation processor protocol_interop proxy_protocol rabbit_mqtt_confirms \
     reader util
 PARALLEL_CT_SET_1_C = java v5
-PARALLEL_CT_SET_1_D = mqtt_shared
+PARALLEL_CT_SET_1_D = mqtt_shared hot_patch
 
 PARALLEL_CT_SUITES = $(PARALLEL_CT_SET_1_A) $(PARALLEL_CT_SET_1_B) $(PARALLEL_CT_SET_1_C) $(PARALLEL_CT_SET_1_D)
 

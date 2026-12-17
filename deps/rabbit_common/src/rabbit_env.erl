@@ -379,7 +379,27 @@ context_to_app_env_vars1(
 
 context_to_code_path(#{os_type := OSType, plugins_path := PluginsPath}) ->
     Dirs = get_user_lib_dirs(OSType, PluginsPath),
-    code:add_pathsa(lists:reverse(Dirs)).
+    %% `code:which/1' walks every directory. The installed ebin of a
+    %% patched application would load a module the patch removed.
+    PatchEbins = persistent_term:get({rabbit_boot, patch_ebins}, []),
+    Patched = [path_app_name(Ebin) || Ebin <- PatchEbins],
+    Keep = [Dir || Dir <- Dirs, not lists:member(path_app_name(Dir), Patched)],
+    _ = code:add_pathsa(lists:reverse(Keep)),
+    %% The patch directories must stay in front of the other plugins
+    %% directories. They are set by `rabbit_boot' and `rabbit_patch'.
+    code:add_pathsa(lists:reverse(PatchEbins)).
+
+%% Same cut as `code_server:get_name/1'. The first `-' starts the version,
+%% so `a-b-1.0' is application `a', not `a-b'.
+path_app_name(Ebin) ->
+    discard_after_hyphen(filename:basename(filename:dirname(Ebin))).
+
+discard_after_hyphen("-" ++ _) ->
+    [];
+discard_after_hyphen([H | T]) ->
+    [H | discard_after_hyphen(T)];
+discard_after_hyphen([]) ->
+    [].
 
 %% -------------------------------------------------------------------
 %% Code copied from `kernel/src/code_server.erl`.
@@ -1115,7 +1135,7 @@ get_default_plugins_path(Context) ->
     get_default_plugins_path_from_env(Context).
 
 get_default_plugins_path_from_env(#{os_type := OSType}) ->
-    ThisModDir = this_module_dir(),
+    ThisModDir = installed_rabbit_env_dir(),
     PluginsDir = rabbit_common_mod_location_to_plugins_dir(ThisModDir),
     case {OSType, PluginsDir} of
         {{unix, _}, "/usr/lib/rabbitmq/" ++ _} ->
@@ -2152,6 +2172,15 @@ normalize_path("" = Path) ->
 normalize_path(Path0) ->
     Path1 = filename:join(filename:split(Path0)),
     unicode_characters_to_list(Path1).
+
+%% `rabbit_boot' records this before a patch replaces `rabbit_common'.
+installed_rabbit_env_dir() ->
+    case persistent_term:get({rabbit_boot, installed_env_dir}, none) of
+        none ->
+            this_module_dir();
+        Dir ->
+            Dir
+    end.
 
 this_module_dir() ->
     File = code:which(?MODULE),
