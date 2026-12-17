@@ -33,6 +33,12 @@
          set/1,
          delete/2,
          delete_if/3,
+<<<<<<< HEAD
+=======
+         delete_if/4,
+         delete_if_async/3,
+         delete_if_ret/1,
+>>>>>>> 38f05e2 (Classic queues: clean up records after declaration timeouts)
          update/2,
          update/3,
          update_decorators/2,
@@ -300,7 +306,7 @@ list_for_count(VHostName) ->
       OnlyDurable :: boolean(),
       Ret :: ok |
              Deletions :: rabbit_binding:deletions() |
-             rabbit_khepri:timeout_error().
+             khepri:error().
 
 delete(QueueName, OnlyDurable) ->
     delete_if(QueueName, [], OnlyDurable).
@@ -311,9 +317,24 @@ delete(QueueName, OnlyDurable) ->
       OnlyDurable :: boolean(),
       Ret :: ok |
              Deletions :: rabbit_binding:deletions() |
-             rabbit_khepri:timeout_error().
+             khepri:error().
 
 delete_if(QueueName, Conditions, OnlyDurable) ->
+<<<<<<< HEAD
+=======
+    delete_if(QueueName, Conditions, OnlyDurable, #{}).
+
+-spec delete_if(QName, Conditions, OnlyDurable, Options) -> Ret when
+      QName :: rabbit_amqqueue:name(),
+      Conditions :: [khepri_condition:condition()],
+      OnlyDurable :: boolean(),
+      Options :: #{timeout => timeout()},
+      Ret :: ok |
+             Deletions :: rabbit_binding:deletions() |
+             khepri:error().
+
+delete_if(QueueName, Conditions, OnlyDurable, Options) ->
+>>>>>>> 38f05e2 (Classic queues: clean up records after declaration timeouts)
     Path = khepri_queue_path(QueueName),
     Pattern = khepri_path:combine_with_conditions(Path, Conditions),
     FeatureFlag = rabbit_feature_flags:is_enabled(
@@ -356,6 +377,37 @@ delete_if(QueueName, Conditions, OnlyDurable) ->
                               ok
                       end
               end, rw)
+    end.
+
+-spec delete_if_async(QName, Conditions, Correlation) -> ok when
+      QName :: rabbit_amqqueue:name(),
+      Conditions :: [khepri_condition:condition()],
+      Correlation :: ra_server:command_correlation().
+%% @doc Deletes a queue record like `delete_if/4' without waiting for the
+%% result. The result arrives in a Ra event and is passed to
+%% `delete_if_ret/1'.
+%%
+%% Bindings to the queue are only deleted if the
+%% `tie_binding_to_dest_with_keep_while_cond' feature flag is enabled.
+%%
+%% @private
+
+delete_if_async(QueueName, Conditions, Correlation) ->
+    Path = khepri_queue_path(QueueName),
+    Pattern = khepri_path:combine_with_conditions(Path, Conditions),
+    rabbit_khepri:adv_delete(Pattern, #{async => {Correlation, low}}).
+
+-spec delete_if_ret(Ret) -> Ret1 when
+      Ret :: {ok, map()},
+      Ret1 :: ok | {amqqueue:amqqueue(), rabbit_binding:deletions()}.
+%% @private
+
+delete_if_ret({ok, Deleted}) ->
+    case [Q || ?RABBITMQ_KHEPRI_QUEUE_PATH(_, _) := #{data := Q} <- Deleted] of
+        [Q] ->
+            {Q, rabbit_db_binding:node_props_to_deletions(Deleted, false)};
+        [] ->
+            ok
     end.
 
 %% -------------------------------------------------------------------

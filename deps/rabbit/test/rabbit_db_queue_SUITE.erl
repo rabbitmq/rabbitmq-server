@@ -11,6 +11,7 @@
 -include_lib("rabbit_common/include/rabbit.hrl").
 -include_lib("common_test/include/ct.hrl").
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("rabbitmq_ct_helpers/include/rabbit_assert.hrl").
 -include("amqqueue.hrl").
 
 -export([all/0,
@@ -49,6 +50,8 @@
          mark_local_durable_queues_stopped1/1,
          foreach_durable/1, foreach_durable1/1,
          internal_delete/1, internal_delete1/1,
+         retry_classic_queue_cleanup/1, retry_classic_queue_cleanup1/1,
+         late_classic_queue_delete/1, late_classic_queue_delete1/1,
          delete_transient/1, delete_transient1/1,
          delete_transient_auto_delete_source_v1/1,
          delete_transient_auto_delete_source_v2/1,
@@ -67,7 +70,8 @@ groups() ->
     [
      {all_tests, [], all_tests()},
      {feature_flags, [],
-      [delete_transient_auto_delete_source_v1,
+      [late_classic_queue_delete,
+       delete_transient_auto_delete_source_v1,
        delete_transient_auto_delete_source_v2]}
     ].
 
@@ -99,6 +103,8 @@ all_tests() ->
      mark_local_durable_queues_stopped,
      foreach_durable,
      internal_delete,
+     retry_classic_queue_cleanup,
+     late_classic_queue_delete,
      delete_transient
     ].
 
@@ -600,6 +606,98 @@ internal_delete1(_Config) ->
                        fun(Q0) when ?is_amqqueue(Q0) -> true end)),
     ?assertEqual({error, not_found}, rabbit_db_queue:get(QName)),
     ?assertEqual({error, not_found}, rabbit_db_queue:get_durable(QName)),
+    passed.
+
+retry_classic_queue_cleanup(Config) ->
+    passed = rabbit_ct_broker_helpers:rpc(
+               Config, 0, ?MODULE, retry_classic_queue_cleanup1, [Config]).
+
+retry_classic_queue_cleanup1(_Config) ->
+    Name = rabbit_misc:r(?VHOST, queue, <<"retry-cleanup">>),
+    Pid = spawn(fun() -> ok end),
+    Q = new_queue(Name, rabbit_classic_queue, Pid),
+    {created, Q} = rabbit_db_queue:create_or_get(Q),
+    Cleanup = rabbit_classic_queue_cleanup,
+    ok = sys:suspend(Cleanup),
+    try
+        ok = Cleanup:schedule(Name, Pid),
+        ok = rabbit_khepri:fence(10_000),
+        ok = khepri:stop(rabbit_khepri:get_store_id()),
+        OldTimeout = application:get_env(khepri, default_timeout),
+        ok = application:set_env(khepri, default_timeout, 1000),
+        try
+            ok = Cleanup:delete_records([{Name, Pid}]),
+            ?assertNot(Cleanup:can_declare(Name))
+        after
+            ok = case OldTimeout of
+                     {ok, T} -> application:set_env(khepri, default_timeout, T);
+                     undefined -> application:unset_env(khepri, default_timeout)
+                 end,
+            ok = rabbit_khepri:setup()
+        end,
+        ?awaitMatch({ok, Q}, rabbit_db_queue:get(Name), 10_000)
+    after
+        ok = sys:resume(Cleanup)
+    end,
+    ?awaitMatch(true, Cleanup:can_declare(Name), 10_000),
+    ?assertEqual({error, not_found}, rabbit_db_queue:get(Name)),
+    passed.
+
+late_classic_queue_delete(Config) ->
+    passed = rabbit_ct_broker_helpers:rpc(
+               Config, 0, ?MODULE, late_classic_queue_delete1, [Config]).
+
+late_classic_queue_delete1(_Config) ->
+    Name = rabbit_misc:r(?VHOST, queue, <<"late-delete">>),
+    Pid = spawn(fun() -> ok end),
+    Q = new_queue(Name, rabbit_classic_queue, Pid),
+    {created, Q} = rabbit_db_queue:create_or_get(Q),
+    XName = rabbit_misc:r(?VHOST, exchange, <<"late-delete-source">>),
+    X = rabbit_exchange_decorator:set(
+          #exchange{name = XName, type = direct, durable = true,
+                    auto_delete = false}),
+    {new, _} = rabbit_db_exchange:create_or_get(X),
+    Binding = #binding{source = XName, key = <<"key">>, destination = Name},
+    ok = rabbit_db_binding:create(Binding, fun(_, _) -> ok end),
+    Cleanup = rabbit_classic_queue_cleanup,
+    Store = rabbit_khepri:get_store_id(),
+    OldTimeout = khepri_app:get_default_timeout(),
+    Handler = test_rabbit_event_handler,
+    ok = gen_event:add_handler(rabbit_event, Handler, []),
+    try
+        ok = sys:suspend(Store),
+        try
+            ok = application:set_env(khepri, default_timeout, 100),
+            ok = Cleanup:delete_records([{Name, Pid}])
+        after
+            ok = application:set_env(khepri, default_timeout, OldTimeout),
+            ok = sys:resume(Store)
+        end,
+        receive
+            {ra_event, _, {applied, _}} = Reply -> Cleanup ! Reply
+        after 10_000 ->
+            ct:fail(no_delete_reply)
+        end,
+        ok = Cleanup:schedule(Name, Pid),
+        ?awaitMatch(true, Cleanup:can_declare(Name), 10_000),
+        ?assertEqual({error, not_found}, rabbit_db_queue:get(Name)),
+        Events = gen_event:call(rabbit_event, Handler, events),
+        ?assertEqual([Name],
+                     [proplists:get_value(name, Props)
+                      || #event{type = queue_deleted, props = Props}
+                             <- Events]),
+        Destinations = case rabbit_feature_flags:is_enabled(
+                              tie_binding_to_dest_with_keep_while_cond) of
+                           true -> [Name#resource.name];
+                           false -> []
+                       end,
+        ?assertEqual(Destinations,
+                     [proplists:get_value(destination_name, Props)
+                      || #event{type = binding_deleted, props = Props}
+                             <- Events])
+    after
+        gen_event:delete_handler(rabbit_event, Handler, [])
+    end,
     passed.
 
 delete_transient(Config) ->
