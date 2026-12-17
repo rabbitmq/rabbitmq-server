@@ -11,6 +11,7 @@
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("rabbitmq_ct_helpers/include/rabbit_assert.hrl").
 -include_lib("rabbit_common/include/rabbit.hrl").
 -include_lib("rabbitmq_stomp/include/rabbit_stomp_frame.hrl").
 
@@ -25,6 +26,7 @@ groups() ->
         [
             connection_fails,
             tracked_before_connected,
+            client_properties,
             pubsub,
             pubsub_binary,
             sub_non_existent,
@@ -124,6 +126,20 @@ tracked_before_connected(Config) ->
     after
         ok = rabbit_ct_broker_helpers:rpc(Config, meck, unload, [Mod])
     end.
+
+client_properties(Config) ->
+    PortStr = rabbit_ws_test_util:get_web_stomp_port_str(Config),
+    Protocol = ?config(protocol, Config),
+    WS = rfc6455_client:new(Protocol ++ "://127.0.0.1:" ++ PortStr ++ "/ws", self()),
+    {ok, _} = rfc6455_client:open(WS),
+    ok = raw_send(WS, "CONNECT", [{"login", "guest"}, {"passcode", "guest"}]),
+    {<<"CONNECTED">>, _, <<>>} = raw_recv(WS),
+    [{_, Infos}] = ?awaitMatch([_], rabbit_ct_broker_helpers:rpc(
+                                      Config, ets, tab2list, [connection_created]),
+                               30_000),
+    ?assertEqual([{<<"product">>, longstr, <<"STOMP client">>}],
+                 proplists:get_value(client_properties, Infos)),
+    {close, _} = rfc6455_client:close(WS).
 
 stomp_tcp_connect(Config) ->
     Port = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_stomp),
