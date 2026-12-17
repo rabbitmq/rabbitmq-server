@@ -62,6 +62,8 @@ all_tests() ->
      amqp_amqpl_ulong_in_list_converted,
      amqp_amqpl_x_cc_unconvertible_value_dropped,
      amqp_null_and_described_annotations,
+     amqp_init_from_stream_duplicate_annotations,
+     amqp_init_from_stream_x_cc,
      amqpl_amqp_decimal,
      mc_amqpl_is_convertible,
      mc_amqpl_is_representable,
@@ -874,6 +876,41 @@ amqp_null_and_described_annotations(_Config) ->
     ?assertMatch({_, void, undefined}, header(<<"x-null">>, HL)),
     ?assertEqual(undefined, header(<<"x-described">>, HL)),
     ?assertMatch({_, longstr, <<"still-here">>}, header(<<"x-other">>, HL)),
+    ok.
+
+amqp_init_from_stream_duplicate_annotations(_Config) ->
+    MAC = [{{symbol, <<"x-cc">>}, {list, [{utf8, <<"q1">>}]}},
+           {{symbol, <<"x-routing-key">>}, {utf8, <<"rk1">>}},
+           {{symbol, <<"x-exchange">>}, {utf8, <<"exch1">>}},
+           {{symbol, <<"x-opt-rabbitmq-received-time">>}, {timestamp, 1}},
+           {{symbol, <<"x-cc">>}, {list, [{utf8, <<"q2">>}]}},
+           {{symbol, <<"x-routing-key">>}, {utf8, <<"rk2">>}},
+           {{symbol, <<"x-exchange">>}, {utf8, <<"exch2">>}},
+           {{symbol, <<"x-opt-rabbitmq-received-time">>}, {timestamp, 2}}],
+    M = #'v1_0.message_annotations'{content = MAC},
+    D = #'v1_0.data'{content = <<"data">>},
+    Payload = serialize_sections([M, D]),
+
+    Msg = mc_amqp:init_from_stream(Payload, #{}),
+    ?assertEqual({list, [{utf8, <<"q1">>}]}, mc:x_header(<<"x-cc">>, Msg)),
+    ?assertEqual([<<"rk1">>, <<"q1">>], mc:routing_keys(Msg)),
+    ?assertEqual(<<"exch1">>, mc:exchange(Msg)),
+    ?assertEqual(1, mc:get_annotation(?ANN_RECEIVED_AT_TIMESTAMP, Msg)),
+    ok.
+
+amqp_init_from_stream_x_cc(_Config) ->
+    Init = fun(CC) ->
+                   M = #'v1_0.message_annotations'{content = [{{symbol, <<"x-cc">>}, CC}]},
+                   D = #'v1_0.data'{content = <<"data">>},
+                   mc_amqp:init_from_stream(serialize_sections([M, D]),
+                                            #{?ANN_ROUTING_KEYS => [<<"stream">>]})
+           end,
+    ?assertEqual([<<"stream">>], mc:routing_keys(Init({list, []}))),
+    ?assertEqual([<<"q1">>, <<"q2">>],
+                 mc:routing_keys(Init({list, [{int, 1},
+                                              {utf8, <<"q1">>},
+                                              {list, []},
+                                              {binary, <<"q2">>}]}))),
     ok.
 
 amqpl_amqp_decimal(_Config) ->
