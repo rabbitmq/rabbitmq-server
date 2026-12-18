@@ -229,6 +229,8 @@ duplicate_properties(_Config) ->
                                             0, 1, "a", 0>>, 5)),
     UserProp = <<16#26, 0, 1, "k", 0, 1, "v">>,
     ?assertMatch({ok, _, <<>>, 5}, parse_publish_v5(<<UserProp/binary, UserProp/binary>>)),
+    ?assertThrow({duplicate_property, 'Content-Type'},
+                 parse_publish_v5(<<UserProp/binary, ContentType/binary, ContentType/binary>>)),
     ok.
 
 request_information_flags(_Config) ->
@@ -240,9 +242,8 @@ request_information_flags(_Config) ->
     ok.
 
 parse_connect_v5(Props, Flags, Payload) ->
-    Body = <<0, 4, "MQTT", 5, Flags, 0, 60, (byte_size(Props)), Props/binary,
-             0, 4, "test", Payload/binary>>,
-    rabbit_mqtt_packet:parse(packet(16#10, Body), unauthenticated).
+    Packet = connect_packet(5, Flags, <<(byte_size(Props)), Props/binary>>, Payload),
+    rabbit_mqtt_packet:parse(Packet, unauthenticated).
 
 parse_publish_v5(Props) ->
     rabbit_mqtt_packet:parse(packet(16#32, <<0, 1, "a", 0, 1, (byte_size(Props)), Props/binary>>), 5).
@@ -260,8 +261,10 @@ assert_connect_error(Packet, Reason) ->
     ok.
 
 connect_packet(Vsn, Flags, Payload) ->
+    connect_packet(Vsn, Flags, properties(Vsn), Payload).
+
+connect_packet(Vsn, Flags, Props, Payload) ->
     Name = protocol_name(Vsn),
-    Props = properties(Vsn),
     Body = <<(byte_size(Name)):16, Name/binary, Vsn, Flags, 0, 60, Props/binary,
              0, 4, "test", Payload/binary>>,
     packet(16#10, Body).

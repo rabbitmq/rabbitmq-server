@@ -466,8 +466,6 @@ parse_prop(<<16#09, Len:16, Val:Len/binary, Bin/binary>>, Type, Props)
 parse_prop(<<16#0B, Bin/binary>>, ?SUBSCRIBE = Type, Props) ->
     {Val, Rest} = parse_variable_byte_integer(Bin),
     true = Val > 0,
-    %% Client sends at most one Subscription-Identifier to the server (in SUBSCRIBE packet).
-    %% "It is a Protocol Error to include the Subscription Identifier more than once." [v5 3.8.2.1.2]
     parse_prop(Rest, Type, put_prop('Subscription-Identifier', Val, Props));
 parse_prop(<<16#11, Val:32, Bin/binary>>, Type, Props)
   when Type =:= ?CONNECT orelse Type =:= ?DISCONNECT ->
@@ -531,8 +529,7 @@ parse_prop(<<16#27, Val:32, Bin/binary>>, ?CONNECT = Type, Props) ->
 parse_prop(<<PropId, _Rest/binary>>, Type, _Props) ->
     throw({invalid_property_id, PropId, Type}).
 
-%% "It is a Protocol Error to include [a property] more than once." The User Property
-%% is the only exception. [MQTT 5.0 3.1.2.11, 3.1.3.2, 3.3.2.3]
+%% Including any property other than User Property more than once is a Protocol Error.
 put_prop(Key, Val, Props) when not is_map_key(Key, Props) ->
     Props#{Key => Val};
 put_prop(Key, _Val, _Props) ->
