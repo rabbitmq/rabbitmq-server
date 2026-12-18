@@ -9,7 +9,7 @@
 ### next line potentially updated in package install steps
 SYS_PREFIX=
 
-CLEAN_BOOT_FILE=start_clean
+CLEAN_BOOT_FILE=no_dot_erlang
 SASL_BOOT_FILE=start_sasl
 BOOT_MODULE="rabbit"
 
