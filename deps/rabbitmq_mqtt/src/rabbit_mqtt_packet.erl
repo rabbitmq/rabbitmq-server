@@ -448,48 +448,48 @@ parse_prop(<<>>, _Type, Props) ->
     Props;
 parse_prop(<<16#01, Val, Bin/binary>>, Type, Props)
   when Type =:= ?PUBLISH orelse Type =:= will_props ->
-    parse_prop(Bin, Type, Props#{'Payload-Format-Indicator' => Val});
+    parse_prop(Bin, Type, put_prop('Payload-Format-Indicator', Val, Props));
 parse_prop(<<16#02, Val:32, Bin/binary>>, Type, Props)
   when Type =:= ?PUBLISH orelse Type =:= will_props ->
-    parse_prop(Bin, Type, Props#{'Message-Expiry-Interval' => Val});
+    parse_prop(Bin, Type, put_prop('Message-Expiry-Interval', Val, Props));
 parse_prop(<<16#03, Len:16, Val:Len/binary, Rest/binary>>, Type, Props)
   when Type =:= ?PUBLISH orelse Type =:= will_props ->
     ok = validate_utf8(Val),
-    parse_prop(Rest, Type, Props#{'Content-Type' => Val});
+    parse_prop(Rest, Type, put_prop('Content-Type', Val, Props));
 parse_prop(<<16#08, Len:16, Val:Len/binary, Rest/binary>>, Type, Props)
   when Type =:= ?PUBLISH orelse Type =:= will_props ->
     ok = validate_utf8(Val),
-    parse_prop(Rest, Type, Props#{'Response-Topic' => Val});
+    parse_prop(Rest, Type, put_prop('Response-Topic', Val, Props));
 parse_prop(<<16#09, Len:16, Val:Len/binary, Bin/binary>>, Type, Props)
   when Type =:= ?PUBLISH orelse Type =:= will_props ->
-    parse_prop(Bin, Type, Props#{'Correlation-Data' => Val});
+    parse_prop(Bin, Type, put_prop('Correlation-Data', Val, Props));
 parse_prop(<<16#0B, Bin/binary>>, ?SUBSCRIBE = Type, Props) ->
     {Val, Rest} = parse_variable_byte_integer(Bin),
     true = Val > 0,
-    %% Client sends at most one Subscription-Identifier to the server (in SUBSCRIBE packet).
-    %% "It is a Protocol Error to include the Subscription Identifier more than once." [v5 3.8.2.1.2]
-    parse_prop(Rest, Type, Props#{'Subscription-Identifier' => Val});
+    parse_prop(Rest, Type, put_prop('Subscription-Identifier', Val, Props));
 parse_prop(<<16#11, Val:32, Bin/binary>>, Type, Props)
   when Type =:= ?CONNECT orelse Type =:= ?DISCONNECT ->
-    parse_prop(Bin, Type, Props#{'Session-Expiry-Interval' => Val});
+    parse_prop(Bin, Type, put_prop('Session-Expiry-Interval', Val, Props));
 parse_prop(<<16#15, Len:16, Val:Len/binary, Rest/binary>>, ?CONNECT = Type, Props) ->
     ok = validate_utf8(Val),
-    parse_prop(Rest, Type, Props#{'Authentication-Method' => Val});
+    parse_prop(Rest, Type, put_prop('Authentication-Method', Val, Props));
 parse_prop(<<16#16, Len:16, Val:Len/binary, Bin/binary>>, ?CONNECT = Type, Props) ->
-    parse_prop(Bin, Type, Props#{'Authentication-Data' => Val});
+    parse_prop(Bin, Type, put_prop('Authentication-Data', Val, Props));
 parse_prop(<<16#17, Val, Bin/binary>>, ?CONNECT = Type, Props) ->
-    parse_prop(Bin, Type, Props#{'Request-Problem-Information' => Val});
+    true = Val =:= 0 orelse Val =:= 1,
+    parse_prop(Bin, Type, put_prop('Request-Problem-Information', Val, Props));
 parse_prop(<<16#18, Val:32, Bin/binary>>, will_props = Type, Props) ->
-    parse_prop(Bin, Type, Props#{'Will-Delay-Interval' => Val});
+    parse_prop(Bin, Type, put_prop('Will-Delay-Interval', Val, Props));
 parse_prop(<<16#19, Val, Bin/binary>>, ?CONNECT = Type, Props) ->
-    parse_prop(Bin, Type, Props#{'Request-Response-Information' => Val});
+    true = Val =:= 0 orelse Val =:= 1,
+    parse_prop(Bin, Type, put_prop('Request-Response-Information', Val, Props));
 parse_prop(<<16#1C, Len:16, Val:Len/binary, Rest/binary>>, ?DISCONNECT = Type, Props) ->
     ok = validate_utf8(Val),
-    parse_prop(Rest, Type, Props#{'Server-Reference' => Val});
+    parse_prop(Rest, Type, put_prop('Server-Reference', Val, Props));
 parse_prop(<<16#1F, Len:16, Val:Len/binary, Rest/binary>>, Type, Props)
   when Type =:= ?PUBACK orelse Type =:= ?DISCONNECT ->
     ok = validate_utf8(Val),
-    parse_prop(Rest, Type, Props#{'Reason-String' => Val});
+    parse_prop(Rest, Type, put_prop('Reason-String', Val, Props));
 parse_prop(<<16#21, Val:16, Bin/binary>>, ?CONNECT = Type, Props) ->
     case Val of
         0 ->
@@ -497,12 +497,12 @@ parse_prop(<<16#21, Val:16, Bin/binary>>, ?CONNECT = Type, Props) ->
             %% [MQTT 5.0 3.1.2.11.3]
             throw({invalid_receive_maximum, Val});
         _ ->
-            parse_prop(Bin, Type, Props#{'Receive-Maximum' => Val})
+            parse_prop(Bin, Type, put_prop('Receive-Maximum', Val, Props))
     end;
 parse_prop(<<16#22, Val:16, Bin/binary>>, ?CONNECT = Type, Props) ->
-    parse_prop(Bin, Type, Props#{'Topic-Alias-Maximum' => Val});
+    parse_prop(Bin, Type, put_prop('Topic-Alias-Maximum', Val, Props));
 parse_prop(<<16#23, Val:16, Bin/binary>>, ?PUBLISH = Type, Props) ->
-    parse_prop(Bin, Type, Props#{'Topic-Alias' => Val});
+    parse_prop(Bin, Type, put_prop('Topic-Alias', Val, Props));
 parse_prop(<<16#26, LenName:16, Name:LenName/binary, LenVal:16, Val:LenVal/binary, Rest/binary>>,
            Type, Props0) ->
     %% "The User Property is allowed to appear multiple times to represent multiple
@@ -525,9 +525,15 @@ parse_prop(<<16#26, LenName:16, Name:LenName/binary, LenVal:16, Val:LenVal/binar
 parse_prop(<<16#27, Val:32, Bin/binary>>, ?CONNECT = Type, Props) ->
     %% "It is a Protocol Error [...] for the value to be set to zero." [MQTT 5.0 3.1.2.11.4]
     true = Val > 0,
-    parse_prop(Bin, Type, Props#{'Maximum-Packet-Size' => Val});
+    parse_prop(Bin, Type, put_prop('Maximum-Packet-Size', Val, Props));
 parse_prop(<<PropId, _Rest/binary>>, Type, _Props) ->
     throw({invalid_property_id, PropId, Type}).
+
+%% Including any property other than User Property more than once is a Protocol Error.
+put_prop(Key, Val, Props) when not is_map_key(Key, Props) ->
+    Props#{Key => Val};
+put_prop(Key, _Val, _Props) ->
+    throw({duplicate_property, Key}).
 
 max_user_properties() ->
     persistent_term:get(?PERSISTENT_TERM_MAX_USER_PROPERTIES_PER_PACKET).

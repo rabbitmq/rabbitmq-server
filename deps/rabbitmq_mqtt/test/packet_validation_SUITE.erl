@@ -14,7 +14,8 @@ all() ->
     [connect_reserved_flag, fixed_header_flags, publish_fixed_header_flags,
      connect_will_flags, connect_password_flag,
      utf8_strings, publish_utf8, topic_names_and_filters,
-     subscription_payloads, subscription_identifier_zero].
+     subscription_payloads, subscription_identifier_zero,
+     duplicate_properties, request_information_flags].
 
 init_per_suite(Config) ->
     persistent_term:put(?PERSISTENT_TERM_MAX_PACKET_SIZE_UNAUTHENTICATED, 65_536),
@@ -209,6 +210,44 @@ subscription_identifier_zero(_Config) ->
                  rabbit_mqtt_packet:parse(<<16#82, 9, 0, 1, 2, 16#0B, 1, 0, 1, "a", 0>>, 5)),
     ok.
 
+duplicate_properties(_Config) ->
+    SessionExpiry = <<16#11, 60:32>>,
+    ?assertThrow({duplicate_property, 'Session-Expiry-Interval'},
+                 parse_connect_v5(<<SessionExpiry/binary, SessionExpiry/binary>>, 2, <<>>)),
+    ContentType = <<16#03, 0, 1, "a">>,
+    WillProps = <<ContentType/binary, ContentType/binary>>,
+    ?assertThrow({duplicate_property, 'Content-Type'},
+                 parse_connect_v5(<<>>, 6, <<(byte_size(WillProps)), WillProps/binary,
+                                             0, 1, "t", 0, 0>>)),
+    [?assertThrow({duplicate_property, Key},
+                  parse_publish_v5(<<Prop/binary, Prop/binary>>))
+     || {Key, Prop} <- [{'Content-Type', ContentType},
+                        {'Response-Topic', <<16#08, 0, 1, "r">>},
+                        {'Correlation-Data', <<16#09, 0, 1, "c">>}]],
+    ?assertThrow({duplicate_property, 'Subscription-Identifier'},
+                 rabbit_mqtt_packet:parse(<<16#82, 11, 0, 1, 4, 16#0B, 1, 16#0B, 1,
+                                            0, 1, "a", 0>>, 5)),
+    UserProp = <<16#26, 0, 1, "k", 0, 1, "v">>,
+    ?assertMatch({ok, _, <<>>, 5}, parse_publish_v5(<<UserProp/binary, UserProp/binary>>)),
+    ?assertThrow({duplicate_property, 'Content-Type'},
+                 parse_publish_v5(<<UserProp/binary, ContentType/binary, ContentType/binary>>)),
+    ok.
+
+request_information_flags(_Config) ->
+    [begin
+         [?assertMatch({ok, _, <<>>, 5}, parse_connect_v5(<<PropId, Val>>, 2, <<>>))
+          || Val <- [0, 1]],
+         ?assertError({badmatch, false}, parse_connect_v5(<<PropId, 2>>, 2, <<>>))
+     end || PropId <- [16#17, 16#19]],
+    ok.
+
+parse_connect_v5(Props, Flags, Payload) ->
+    Packet = connect_packet(5, Flags, <<(byte_size(Props)), Props/binary>>, Payload),
+    rabbit_mqtt_packet:parse(Packet, unauthenticated).
+
+parse_publish_v5(Props) ->
+    rabbit_mqtt_packet:parse(packet(16#32, <<0, 1, "a", 0, 1, (byte_size(Props)), Props/binary>>), 5).
+
 parse_connect(Vsn, Flags, Payload) ->
     rabbit_mqtt_packet:parse(connect_packet(Vsn, Flags, Payload), unauthenticated).
 
@@ -222,8 +261,10 @@ assert_connect_error(Packet, Reason) ->
     ok.
 
 connect_packet(Vsn, Flags, Payload) ->
+    connect_packet(Vsn, Flags, properties(Vsn), Payload).
+
+connect_packet(Vsn, Flags, Props, Payload) ->
     Name = protocol_name(Vsn),
-    Props = properties(Vsn),
     Body = <<(byte_size(Name)):16, Name/binary, Vsn, Flags, 0, 60, Props/binary,
              0, 4, "test", Payload/binary>>,
     packet(16#10, Body).
