@@ -458,6 +458,11 @@ declare_deleting(ExistingQ, Q) ->
             start_cluster(Q);
         {incomplete, DeletingQ, _} ->
             replace_deleting(DeletingQ, Q);
+        {leftover_majority, Nodes, _} ->
+            {protocol_error, resource_locked,
+             "Cannot declare ~ts: a previous delete is unfinished with "
+             "a majority of members still failing to delete, on ~w",
+             [rabbit_misc:rs(QName), Nodes]};
         {error, timeout} ->
             metadata_store_timeout_error(QName);
         {protocol_error, _, _, _} ->
@@ -1449,6 +1454,8 @@ delete(Q, _IfUnused, _IfEmpty, ActingUser) when ?amqqueue_is_quorum(Q) ->
             case delete_as_owner(Q, ActingUser, true) of
                 {incomplete, _, ReadyMsgs} ->
                     {ok, ReadyMsgs};
+                {leftover_majority, _, ReadyMsgs} ->
+                    {ok, ReadyMsgs};
                 Res ->
                     Res
             end;
@@ -1606,23 +1613,43 @@ delete_cluster_and_record(Q, ActingUser) ->
     rabbit_binding:delete_for_destination(QName, ActingUser),
     {ok, ReadyMsgs, _} = stat(Q),
     Servers = [{Name, Node} || Node <- QNodes],
-    MetricsNode = delete_cluster(QName, Servers),
+    {DeleteCommand0, MetricsNode} = delete_cluster(QName, Servers),
+    DeleteCommand = case amqqueue:get_type_state(Q) of
+                        #{delete_committed := true} -> committed;
+                        _ -> DeleteCommand0
+                    end,
     %% This also confirms that the members Ra deleted are gone.
     Unconfirmed = force_delete_queue(Q, Servers),
     notify_shutdown(Q),
-    case delete_record(Q, Unconfirmed, ActingUser) of
+    case delete_record(Q, Unconfirmed, DeleteCommand, ActingUser) of
         {error, timeout} = Err ->
             Err;
         Res ->
             _ = erpc_call(MetricsNode, rabbit_core_metrics, queue_deleted,
                           [QName], ?RPC_TIMEOUT),
             case Res of
-                ok -> {ok, ReadyMsgs};
-                kept -> {incomplete, ReadyMsgs}
+                ok ->
+                    {ok, ReadyMsgs};
+                kept when DeleteCommand =:= committed ->
+                    {incomplete, ReadyMsgs};
+                kept ->
+                    LeftoverNodes = lists:usort(
+                                      [Node || {{RaName, Node}, _} <- Unconfirmed,
+                                               RaName =:= Name]),
+                    Removing = maps:get(removing, amqqueue:get_type_state(Q), []),
+                    RemovingNodes = [Node || {{_, Node}, _} <- Removing],
+                    case not is_minority(QNodes -- RemovingNodes, LeftoverNodes) of
+                        true ->
+                            {leftover_majority, LeftoverNodes, ReadyMsgs};
+                        false ->
+                            {incomplete, ReadyMsgs}
+                    end
             end
     end.
 
 %% Returns the node that holds the queue metrics.
+-spec delete_cluster(rabbit_amqqueue:name(), [ra:server_id()]) ->
+    {committed | uncommitted, node()}.
 delete_cluster(QName, Servers) ->
     Timeout = ?DELETE_TIMEOUT,
     case ra:delete_cluster(Servers, Timeout) of
@@ -1634,13 +1661,13 @@ delete_cluster(QName, Servers) ->
             after Timeout ->
                     erlang:demonitor(MRef, [flush])
             end,
-            LeaderNode;
+            {committed, LeaderNode};
         {error, {shutdown, delete}} ->
             ?LOG_WARNING(
               "While deleting ~ts, the ra cluster was already shutting "
               "down due to a concurrent delete. Proceeding with cleanup.",
               [rabbit_misc:rs(QName)]),
-            node();
+            {committed, node()};
         {error, {no_more_servers_to_try, Errs}} ->
             case lists:all(fun({{error, noproc}, _}) -> true;
                               (_) -> false
@@ -1654,13 +1681,13 @@ delete_cluster(QName, Servers) ->
                        " Attempting force delete.",
                       [rabbit_misc:rs(QName), Errs])
             end,
-            node();
+            {uncommitted, node()};
         %% The leader can exit during the call, for example when a concurrent
         %% `delete_member/3' removes it.
         {error, Reason} ->
             ?LOG_WARNING("Could not delete quorum '~ts': ~255p. Attempting "
                          "force delete.", [rabbit_misc:rs(QName), Reason]),
-            node()
+            {uncommitted, node()}
     end.
 
 %% Decorators such as federation identify a queue by its record as it was
@@ -1672,12 +1699,12 @@ notify_shutdown(Q) ->
 %% Members that could not be deleted may still run under this Ra name. The
 %% record is kept, so that the next declare of the queue uses another one. It
 %% lists them as `leftovers', and those are deleted with the queue.
-delete_record(Q, [], ActingUser) ->
+delete_record(Q, [], _DeleteCommand, ActingUser) ->
     delete_queue_data(Q, ActingUser);
-delete_record(Q, Unconfirmed, ActingUser) ->
+delete_record(Q, Unconfirmed, DeleteCommand, ActingUser) ->
     case amqqueue:get_type_state(Q) of
         #{deleting_owner := Owner} ->
-            case keep_record(Q, Owner, Unconfirmed) of
+            case keep_record(Q, Owner, Unconfirmed, DeleteCommand) of
                 {error, timeout} = Err ->
                     Err;
                 _ ->
@@ -1691,7 +1718,7 @@ delete_record(Q, Unconfirmed, ActingUser) ->
             delete_queue_data(Q, ActingUser)
     end.
 
-keep_record(Q, Owner, Unconfirmed) ->
+keep_record(Q, Owner, Unconfirmed, DeleteCommand) ->
     rabbit_db_queue:try_update(
       amqqueue:get_name(Q),
       fun(Current) ->
@@ -1699,7 +1726,12 @@ keep_record(Q, Owner, Unconfirmed) ->
                   #{deleting_owner := Owner} ->
                       {ok, amqqueue:update_type_state(
                              Current,
-                             fun(TS) -> TS#{leftovers => Unconfirmed} end)};
+                             fun(TS) when DeleteCommand =:= committed ->
+                                     TS#{leftovers => Unconfirmed,
+                                         delete_committed => true};
+                                (TS) ->
+                                     TS#{leftovers => Unconfirmed}
+                             end)};
                   _ ->
                       {error, not_owner}
               end
@@ -2386,24 +2418,48 @@ do_add_member(Q0, Node, Membership, Timeout)
 
 %% A delete that claims the record after this also deletes the new member.
 record_adding(Q0, Adding) ->
-    Fun = fun(Q) when ?amqqueue_state_is(Q, deleting) ->
-                  {error, queue_being_deleted};
-             (Q) ->
-                  case is_same_incarnation(Q, Q0) of
-                      true ->
-                          {ok, update_type_state(
-                                 Q, fun(TS) ->
-                                            TS#{adding => [Adding | maps:get(adding, TS, [])]}
-                                    end)};
-                      false ->
-                          {error, not_found}
-                  end
-          end,
-    case rabbit_db_queue:try_update(amqqueue:get_name(Q0), Fun, #{}) of
+    update_declared_type_state(
+      Q0, fun(TS) ->
+                  TS#{adding => [Adding | maps:get(adding, TS, [])]}
+          end).
+
+%% A delete that claims the record after this does not count the member
+%% toward the size of the cluster.
+record_removing(Q0, Removing) ->
+    update_declared_type_state(
+      Q0, fun(TS) ->
+                  TS#{removing => [Removing | maps:get(removing, TS, [])]}
+          end).
+
+update_declared_type_state(Q0, Fun) ->
+    Update = fun(Q) when ?amqqueue_state_is(Q, deleting) ->
+                     {error, queue_being_deleted};
+                (Q) ->
+                     case is_same_incarnation(Q, Q0) of
+                         true -> {ok, update_type_state(Q, Fun)};
+                         false -> {error, not_found}
+                     end
+             end,
+    case rabbit_db_queue:try_update(amqqueue:get_name(Q0), Update, #{}) of
         {ok, _} -> ok;
         not_found -> {error, not_found};
         {error, _} = Err -> Err
     end.
+
+forget_removing(Q0, Removing) ->
+    _ = rabbit_db_queue:try_update(
+          amqqueue:get_name(Q0),
+          fun(Q) ->
+                  {ok, update_type_state(
+                         Q, fun(TS) ->
+                                    TS#{removing => lists:delete(Removing, maps:get(removing, TS, []))}
+                            end)}
+          end, #{}),
+    ok.
+
+delete_removing(Node, TS) ->
+    TS#{removing => [R || {{_, N}, _} = R <- maps:get(removing, TS, []),
+                          N =/= Node]}.
 
 %% A member that may still exist stays in `adding', so that a delete of the
 %% queue deletes it.
@@ -2505,7 +2561,9 @@ set_added(Q, Node, UId, Adding, Leader) ->
               end),
     Q2 = update_type_state(
            Q1, fun(Ts) ->
-                       Ts#{adding => lists:delete(Adding, maps:get(adding, Ts, []))}
+                       delete_removing(
+                         Node,
+                         Ts#{adding => lists:delete(Adding, maps:get(adding, Ts, []))})
                end),
     amqqueue:set_pid(Q2, Leader).
 
@@ -2623,7 +2681,6 @@ delete_member(VHost, Name, Node) ->
 -spec delete_member(amqqueue:amqqueue(), node()) ->
     ok | {error, term()}.
 delete_member(Q, Node) when ?amqqueue_is_quorum(Q) ->
-    QName = amqqueue:get_name(Q),
     {RaName, _} = amqqueue:get_pid(Q),
     ServerId = {RaName, Node},
     case members(Q) of
@@ -2632,40 +2689,65 @@ delete_member(Q, Node) when ?amqqueue_is_quorum(Q) ->
             %% deleting the last member is not allowed
             {error, last_node};
         Members ->
-            case ra:remove_member(Members, ServerId, ?MEMBER_CHANGE_TIMEOUT) of
-                Res when element(1, Res) == ok orelse
-                         Res == {error, not_member} ->
-                    %% if not a member we can still proceed with updating the
-                    %% queue record and clean up server if still running
-                    Fun = fun(Q1) ->
-                                  amqqueue:update_type_state(
-                                    Q1,
-                                    fun(#{nodes := Nodes} = Ts) when is_list(Nodes) ->
-                                            Ts#{nodes => lists:delete(Node, Nodes)};
-                                       (#{nodes := Nodes} = Ts) when is_map(Nodes) ->
-                                            Ts#{nodes => maps:remove(Node, Nodes)}
-                                    end)
-                          end,
-                    _ = rabbit_amqqueue:update(QName, Fun),
-                    case ra:force_delete_server(?RA_SYSTEM, ServerId) of
-                        ok ->
-                            ?LOG_INFO("Deleted a replica of quorum ~ts on node ~ts", [rabbit_misc:rs(QName), Node]),
-                            ok;
-                        {error, {badrpc, nodedown}} ->
-                            ok;
-                        {error, {badrpc, {'EXIT', {badarg, _}}}} ->
-                            %% DETS/ETS tables can't be found, application isn't running
-                            ok;
-                        {error, _} = Err ->
-                            Err;
-                        Err ->
-                            {error, Err}
-                    end;
-                {timeout, _} ->
-                    {error, timeout};
-                E ->
-                    E
+            UId = case amqqueue:get_type_state(Q) of
+                      #{nodes := #{Node := RecordedUId}} -> RecordedUId;
+                      _ -> undefined
+                  end,
+            Removing = {ServerId, UId},
+            case record_removing(Q, Removing) of
+                ok ->
+                    remove_recorded_member(Q, Members, Removing);
+                {error, _} = Err ->
+                    Err
             end
+    end.
+
+remove_recorded_member(Q, Members, {{_, Node} = ServerId, _} = Removing) ->
+    QName = amqqueue:get_name(Q),
+    case ra:remove_member(Members, ServerId, ?MEMBER_CHANGE_TIMEOUT) of
+        Res when element(1, Res) == ok orelse
+                 Res == {error, not_member} ->
+            %% if not a member we can still proceed with updating the
+            %% queue record and clean up server if still running
+            _ = update_declared_type_state(
+                  Q, fun(#{nodes := Nodes} = Ts) when is_list(Nodes) ->
+                             delete_removing(
+                               Node, Ts#{nodes => lists:delete(Node, Nodes)});
+                        (#{nodes := Nodes} = Ts) when is_map(Nodes) ->
+                             delete_removing(
+                               Node, Ts#{nodes => maps:remove(Node, Nodes)})
+                     end),
+            case force_delete_removed_member(Removing) of
+                ok ->
+                    ?LOG_INFO("Deleted a replica of quorum ~ts on node ~ts", [rabbit_misc:rs(QName), Node]),
+                    ok;
+                {error, not_owner} ->
+                    ok;
+                {error, {badrpc, nodedown}} ->
+                    ok;
+                {error, {badrpc, {'EXIT', {badarg, _}}}} ->
+                    %% DETS/ETS tables can't be found, application isn't running
+                    ok;
+                {error, _} = Err ->
+                    Err;
+                Err ->
+                    {error, Err}
+            end;
+        {timeout, _} ->
+            {error, timeout};
+        {error, cluster_change_not_permitted} = E ->
+            ok = forget_removing(Q, Removing),
+            E;
+        E ->
+            E
+    end.
+
+force_delete_removed_member({ServerId, undefined}) ->
+    ra:force_delete_server(?RA_SYSTEM, ServerId);
+force_delete_removed_member({ServerId, UId}) ->
+    case force_delete_member(ServerId, UId) of
+        {badrpc, _} = Err -> {error, Err};
+        Res -> Res
     end.
 
 -spec shrink_all(node()) ->

@@ -14,6 +14,7 @@
 
 -import(amqp_utils,
         [init/1,
+         init/2,
          close/1,
          wait_for_credit/1,
          wait_for_accepts/1,
@@ -171,6 +172,10 @@ groups() ->
                         delete_redeclared_deletes_leftovers,
                         declare_after_partial_delete_and_heal,
                         delete_during_add_member,
+                        delete_during_remove_member,
+                        redeclare_small_group_partitioned_size_1,
+                        redeclare_small_group_partitioned_size_3,
+                        redeclare_after_committed_partial_delete,
                         reconnect_consumer_and_publish,
                         reconnect_consumer_and_wait,
                         reconnect_consumer_and_wait_channel_down
@@ -390,15 +395,20 @@ init_per_testcase(Testcase, Config) when Testcase == partitioned_publisher;
                                          Testcase == delete_redeclared_deletes_leftovers;
                                          Testcase == declare_after_partial_delete_and_heal;
                                          Testcase == delete_during_add_member;
+                                         Testcase == delete_during_remove_member;
+                                         Testcase == redeclare_small_group_partitioned_size_1;
+                                         Testcase == redeclare_small_group_partitioned_size_3;
+                                         Testcase == redeclare_after_committed_partial_delete;
                                          Testcase == reconnect_consumer_and_publish;
                                          Testcase == reconnect_consumer_and_wait;
                                          Testcase == reconnect_consumer_and_wait_channel_down ->
     Config1 = rabbit_ct_helpers:testcase_started(Config, Testcase),
     Q = rabbit_data_coercion:to_binary(Testcase),
+    ClusterSize = partitioned_cluster_size(Testcase),
     Config2 = rabbit_ct_helpers:set_config(Config1,
-                                           [{rmq_nodes_count, 3},
+                                           [{rmq_nodes_count, ClusterSize},
                                             {rmq_nodename_suffix, Testcase},
-                                            {tcp_ports_base, {skip_n_nodes, 3}},
+                                            {tcp_ports_base, {skip_n_nodes, ClusterSize}},
                                             {queue_name, Q},
                                             {alt_queue_name, <<Q/binary, "_alt">>}
                                            ]),
@@ -411,7 +421,7 @@ init_per_testcase(Testcase, Config) when Testcase == partitioned_publisher;
     [ok = rabbit_ct_broker_helpers:rpc(
             Config3, N, application, set_env,
             [rabbit, consumer_disconnected_timeout, 5000])
-     || N <- lists:seq(0, 2)],
+     || N <- lists:seq(0, ClusterSize - 1)],
     Config3;
 init_per_testcase(enable_deleting_state = Testcase, Config) ->
     init_per_testcase_without(Testcase, Config, [quorum_queue_deleting_state]);
@@ -512,6 +522,11 @@ init_per_testcase_without1(Testcase, Config, FeatureFlags) ->
       rabbit_ct_broker_helpers:setup_steps() ++
       rabbit_ct_client_helpers:setup_steps()).
 
+partitioned_cluster_size(redeclare_small_group_partitioned_size_3) -> 5;
+partitioned_cluster_size(delete_during_remove_member) -> 5;
+partitioned_cluster_size(redeclare_after_committed_partial_delete) -> 5;
+partitioned_cluster_size(_) -> 3.
+
 merge_app_env(Config) ->
     rabbit_ct_helpers:merge_app_env(
       rabbit_ct_helpers:merge_app_env(Config,
@@ -523,6 +538,10 @@ end_per_testcase(Testcase, Config) when Testcase == partitioned_publisher;
                                         Testcase == delete_redeclared_deletes_leftovers;
                                         Testcase == declare_after_partial_delete_and_heal;
                                         Testcase == delete_during_add_member;
+                                        Testcase == delete_during_remove_member;
+                                        Testcase == redeclare_small_group_partitioned_size_1;
+                                        Testcase == redeclare_small_group_partitioned_size_3;
+                                        Testcase == redeclare_after_committed_partial_delete;
                                         Testcase == reconnect_consumer_and_publish;
                                         Testcase == reconnect_consumer_and_wait;
                                         Testcase == reconnect_consumer_and_wait_channel_down;
@@ -4900,40 +4919,14 @@ stale_delete_after_redeclare(Config) ->
            end,
     OldUIds = UIds(),
 
-    Self = self(),
-    ok = rabbit_ct_broker_helpers:setup_meck(Config),
-    ok = rpc:call(Server1, meck, new, [rabbit_db_queue, [passthrough, no_link]]),
-    ok = rpc:call(Server1, meck, expect,
-                  [rabbit_db_queue, try_update,
-                   fun(Name, Fun, Options) ->
-                           Self ! {try_update, self()},
-                           receive continue -> ok end,
-                           meck:passthrough([Name, Fun, Options])
-                   end]),
+    StaleDelete = start_held_queue_delete(Config, Server1, QQ),
     try
-        Ch1 = rabbit_ct_client_helpers:open_channel(Config, Server1),
-        spawn(fun() ->
-                      Self ! {stale_delete,
-                              amqp_channel:call(Ch1, #'queue.delete'{queue = QQ})}
-              end),
-        StaleDelete = receive {try_update, Pid} -> Pid
-                      after 30000 -> ct:fail(no_try_update)
-                      end,
-
         ?assertMatch(#'queue.delete_ok'{},
                      amqp_channel:call(Ch2, #'queue.delete'{queue = QQ})),
         ?assertEqual({'queue.declare_ok', QQ, 0, 0}, declare(Ch2, QQ, Args)),
-        ?awaitMatch(3, count_online_nodes(Server1, <<"/">>, QQ), ?DEFAULT_AWAIT),
-
-        StaleDelete ! continue,
-        receive
-            {stale_delete, Res} ->
-                ?assertMatch(#'queue.delete_ok'{}, Res)
-        after 30000 ->
-                  ct:fail(no_stale_delete)
-        end
+        ?awaitMatch(3, count_online_nodes(Server1, <<"/">>, QQ), ?DEFAULT_AWAIT)
     after
-        ok = rpc:call(Server1, meck, unload, [rabbit_db_queue])
+        ?assertMatch(#'queue.delete_ok'{}, finish_held_operation(StaleDelete))
     end,
 
     {ok, Q} = rpc:call(Server1, rabbit_amqqueue, lookup, [QName]),
@@ -5465,57 +5458,24 @@ delete_during_add_member_(Config) ->
                 ?DEFAULT_AWAIT),
 
     %% The add is held after Ra applies it, before it lists the member in `nodes`.
-    Self = self(),
-    ok = rabbit_ct_broker_helpers:setup_meck(Config, [?MODULE]),
-    ok = rpc:call(Server1, meck, new, [rabbit_db_queue, [passthrough, no_link]]),
-    ok = rpc:call(Server1, meck, expect,
-                  [rabbit_db_queue, try_update,
-                   fun(Name, Fun, Options) ->
-                           case get(hold_try_update) of
-                               0 ->
-                                   put(hold_try_update, done),
-                                   Self ! {try_update, self()},
-                                   receive continue -> ok end;
-                               N when is_integer(N) ->
-                                   put(hold_try_update, N - 1);
-                               _ ->
-                                   ok
-                           end,
-                           meck:passthrough([Name, Fun, Options])
-                   end]),
-    try
-        _ = rpc:call(Server1, erlang, spawn,
-                     [fun() ->
-                              put(hold_try_update, 1),
-                              Self ! {add_member,
-                                      rabbit_quorum_queue:add_member(
-                                        <<"/">>, QQ, Server3, voter, 30000)}
-                      end]),
-        Add = receive {try_update, Pid} -> Pid;
-                      {add_member, Early} -> ct:fail({add_member, Early})
-              after 30000 -> ct:fail(no_try_update)
-              end,
-        UId = rpc:call(Server3, ra_directory, uid_of, [quorum_queues, RaName]),
-        ?assert(is_binary(UId)),
+    Add = start_held_member_change(
+            Config, Server1,
+            fun() ->
+                    rabbit_quorum_queue:add_member(<<"/">>, QQ, Server3, voter, 30000)
+            end),
+    UId = rpc:call(Server3, ra_directory, uid_of, [quorum_queues, RaName]),
+    ?assert(is_binary(UId)),
 
-        partition(Config, Server3),
-        ?assertMatch(#'queue.delete_ok'{},
-                     amqp_channel:call(Ch, #'queue.delete'{queue = QQ})),
-        {ok, Deleting} = rpc:call(Server1, rabbit_amqqueue, lookup, [QName]),
-        ?assertEqual(deleting, amqqueue:get_state(Deleting)),
-        ?assertMatch(#{leftovers := [{{RaName, Server3}, UId}]},
-                     amqqueue:get_type_state(Deleting)),
+    partition(Config, Server3),
+    ?assertMatch(#'queue.delete_ok'{},
+                 amqp_channel:call(Ch, #'queue.delete'{queue = QQ})),
+    {ok, Deleting} = rpc:call(Server1, rabbit_amqqueue, lookup, [QName]),
+    ?assertEqual(deleting, amqqueue:get_state(Deleting)),
+    ?assertMatch(#{leftovers := [{{RaName, Server3}, UId}]},
+                 amqqueue:get_type_state(Deleting)),
 
-        Add ! continue,
-        receive
-            {add_member, Res} ->
-                ?assertEqual({error, queue_being_deleted}, Res)
-        after 60000 ->
-                  ct:fail(no_add_member)
-        end
-    after
-        ok = rpc:call(Server1, meck, unload, [rabbit_db_queue])
-    end,
+    ?assertEqual({error, queue_being_deleted},
+                 finish_held_operation(Add)),
 
     heal(Config, Server3),
     ?assertMatch(#'queue.delete_ok'{},
@@ -5526,28 +5486,309 @@ delete_during_add_member_(Config) ->
                                      [quorum_queues, RaName])),
     ok.
 
+delete_during_remove_member(Config) ->
+    case rabbit_ct_broker_helpers:is_feature_flag_enabled(
+           Config, quorum_queue_deleting_state) of
+        true ->
+            delete_during_remove_member_(Config);
+        false ->
+            {skip, "requires the quorum_queue_deleting_state feature flag"}
+    end.
+
+delete_during_remove_member_(Config) ->
+    [Server1 | _] = Servers =
+        rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+    QQ = ?config(queue_name, Config),
+    QName = rabbit_misc:r(<<"/">>, queue, QQ),
+    RaName = ra_name(QQ),
+    Props = #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>},
+                             <<"x-quorum-initial-group-size">> => {ulong, 4}}},
+    {_, _, LinkPair1} = Init1 = init(Server1, Config),
+    ?assertMatch({ok, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair1, QQ, Props)),
+    ok = close(Init1),
+    [{leader, Leader}, {online, Members}] =
+        ?awaitMatch([{leader, _}, {online, [_, _, _, _]}],
+                    rpc:call(Server1, rabbit_quorum_queue, infos,
+                             [QName, [leader, online]]),
+                    ?DEFAULT_AWAIT),
+    ?awaitMatch({ok, #{cluster_change_permitted := true}, _},
+                rpc:call(Leader, ra, member_overview, [{RaName, Leader}]),
+                ?DEFAULT_AWAIT),
+    [Removed, Remover | Partitioned] = Members,
+
+    Remove = start_held_member_change(
+               Config, Remover,
+               fun() ->
+                       rabbit_quorum_queue:delete_member(<<"/">>, QQ, Removed)
+               end),
+    IsRemovedOn = fun(Node) ->
+                          case rpc:call(Node, ra, members,
+                                        [{local, {RaName, Node}}]) of
+                              {ok, Ms, _} ->
+                                  not lists:member({RaName, Removed}, Ms);
+                              _ ->
+                                  false
+                          end
+                  end,
+    [?awaitMatch(true, IsRemovedOn(Node), ?DEFAULT_AWAIT) || Node <- Partitioned],
+
+    partition(Config, Partitioned),
+    {_, _, LinkPair} = Init = init(Remover, Config),
+    ?assertMatch({ok, _}, rabbitmq_amqp_client:delete_queue(LinkPair, QQ)),
+    ?assertMatch({error, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair, QQ, Props)),
+
+    heal(Config, Partitioned),
+    ?assertMatch({ok, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair, QQ, Props)),
+    ?awaitMatch(ok, rpc:call(Remover, rabbit_quorum_queue, add_member,
+                             [<<"/">>, QQ, Removed, voter, 30000]),
+                ?DEFAULT_AWAIT),
+    UId = rpc:call(Removed, ra_directory, uid_of, [quorum_queues, RaName]),
+    ?assert(is_binary(UId)),
+    _ = finish_held_operation(Remove),
+    ?assertEqual(UId,
+                 rpc:call(Removed, ra_directory, uid_of, [quorum_queues, RaName])),
+    {ok, Redeclared} = rpc:call(Remover, rabbit_amqqueue, lookup, [QName]),
+    ?assertMatch(#{nodes := #{Removed := UId}},
+                 amqqueue:get_type_state(Redeclared)),
+
+    ?assertMatch({ok, _}, rabbitmq_amqp_client:delete_queue(LinkPair, QQ)),
+    ok = close(Init),
+    ?assertEqual([], [Node || Node <- Servers,
+                              rpc:call(Node, ra_directory, uid_of,
+                                       [quorum_queues, RaName]) =/= undefined]).
+
+start_held_member_change(Config, Node, Change) ->
+    Self = self(),
+    ShouldHold = fun() ->
+                         case get(hold_try_update) of
+                             0 ->
+                                 put(hold_try_update, done),
+                                 true;
+                             N when is_integer(N) ->
+                                 put(hold_try_update, N - 1),
+                                 false;
+                             _ ->
+                                 false
+                         end
+                 end,
+    ok = hold_try_update(Config, Node, ShouldHold),
+    _ = rpc:call(Node, erlang, spawn,
+                 [fun() ->
+                          put(hold_try_update, 1),
+                          Self ! {held_operation, Change()}
+                  end]),
+    await_held_operation(Node).
+
+start_held_queue_delete(Config, Node, QQ) ->
+    Self = self(),
+    ok = hold_try_update(Config, Node, fun() -> true end),
+    Ch = rabbit_ct_client_helpers:open_channel(Config, Node),
+    spawn(fun() ->
+                  Self ! {held_operation,
+                          amqp_channel:call(Ch, #'queue.delete'{queue = QQ})}
+          end),
+    await_held_operation(Node).
+
+hold_try_update(Config, Node, ShouldHold) ->
+    Self = self(),
+    ok = rabbit_ct_broker_helpers:setup_meck(Config, [?MODULE]),
+    ok = rpc:call(Node, meck, new, [rabbit_db_queue, [passthrough, no_link]]),
+    ok = rpc:call(Node, meck, expect,
+                  [rabbit_db_queue, try_update,
+                   fun(Name, Fun, Options) ->
+                           case ShouldHold() of
+                               true ->
+                                   Self ! {try_update, self()},
+                                   receive continue -> ok end;
+                               false ->
+                                   ok
+                           end,
+                           meck:passthrough([Name, Fun, Options])
+                   end]).
+
+await_held_operation(Node) ->
+    Fail = fun(Reason) ->
+                   ok = rpc:call(Node, meck, unload, [rabbit_db_queue]),
+                   ct:fail(Reason)
+           end,
+    receive {try_update, Pid} -> {Node, Pid};
+            {held_operation, Early} -> Fail({held_operation, Early})
+    after 30000 -> Fail(no_try_update)
+    end.
+
+finish_held_operation({Node, Held}) ->
+    Held ! continue,
+    try
+        receive {held_operation, Res} -> Res
+        after 60000 -> ct:fail(no_held_operation)
+        end
+    after
+        ok = rpc:call(Node, meck, unload, [rabbit_db_queue])
+    end.
+
+redeclare_small_group_partitioned_size_1(Config) ->
+    case rabbit_ct_broker_helpers:is_feature_flag_enabled(
+           Config, quorum_queue_deleting_state) of
+        true ->
+            redeclare_small_group_partitioned_size_1_(Config);
+        false ->
+            {skip, "requires the quorum_queue_deleting_state feature flag"}
+    end.
+
+redeclare_small_group_partitioned_size_1_(Config) ->
+    [Server1, _, Server3] =
+        rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+    QQ = ?config(queue_name, Config),
+    QName = rabbit_misc:r(<<"/">>, queue, QQ),
+    Props = #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>},
+                             <<"x-quorum-initial-group-size">> => {ulong, 1}}},
+    {_, _, LinkPair1} = Init1 = init(Server1, Config),
+    {_, _, LinkPair3} = Init3 = init(Server3, Config),
+
+    ?assertMatch({ok, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair3, QQ, Props)),
+    ok = close(Init3),
+    ?awaitMatch([{online, [Server3]}],
+                rpc:call(Server1, rabbit_quorum_queue, infos, [QName, [online]]),
+                ?DEFAULT_AWAIT),
+
+    partition(Config, Server3),
+    ?assertMatch({ok, _}, rabbitmq_amqp_client:delete_queue(LinkPair1, QQ)),
+    ?assertMatch({error, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair1, QQ, Props)),
+
+    heal(Config, Server3),
+    ?assertMatch({ok, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair1, QQ, Props)),
+    ok = close(Init1).
+
+redeclare_small_group_partitioned_size_3(Config) ->
+    case rabbit_ct_broker_helpers:is_feature_flag_enabled(
+           Config, quorum_queue_deleting_state) of
+        true ->
+            redeclare_small_group_partitioned_size_3_(Config);
+        false ->
+            {skip, "requires the quorum_queue_deleting_state feature flag"}
+    end.
+
+redeclare_small_group_partitioned_size_3_(Config) ->
+    [Server1, _, _, _, Server5] =
+        rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+    QQ = ?config(queue_name, Config),
+    QName = rabbit_misc:r(<<"/">>, queue, QQ),
+    Props = #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>},
+                             <<"x-quorum-initial-group-size">> => {ulong, 3}}},
+    {_, _, LinkPair1} = Init1 = init(Server1, Config),
+    {_, _, LinkPair5} = Init5 = init(Server5, Config),
+
+    ?assertMatch({ok, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair5, QQ, Props)),
+    ok = close(Init5),
+    [{leader, Server5}, {online, Online}] =
+        ?awaitMatch([{leader, Server5}, {online, [_, _, _]}],
+                    rpc:call(Server5, rabbit_quorum_queue, infos,
+                             [QName, [leader, online]]),
+                    ?DEFAULT_AWAIT),
+
+    %% partition as S1 * * | S5 *, with the leader on S5
+    [Follower | _] = Online -- [Server1, Server5],
+    Minority = [Server5, Follower],
+    partition(Config, Minority),
+
+    %% delete and redeclare on the majority side
+    ?assertMatch({ok, _}, rabbitmq_amqp_client:delete_queue(LinkPair1, QQ)),
+    ?assertMatch({error, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair1, QQ, Props)),
+
+    heal(Config, Minority),
+    ?assertMatch({ok, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair1, QQ, Props)),
+    ok = close(Init1).
+
+redeclare_after_committed_partial_delete(Config) ->
+    case rabbit_ct_broker_helpers:is_feature_flag_enabled(
+           Config, quorum_queue_deleting_state) of
+        true ->
+            redeclare_after_committed_partial_delete_(Config);
+        false ->
+            {skip, "requires the quorum_queue_deleting_state feature flag"}
+    end.
+
+redeclare_after_committed_partial_delete_(Config) ->
+    [_, _, Server3, _, _] = Servers =
+        rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+    QQ = ?config(queue_name, Config),
+    QName = rabbit_misc:r(<<"/">>, queue, QQ),
+    Props = #{arguments => #{<<"x-queue-type">> => {utf8, <<"quorum">>},
+                             <<"x-quorum-initial-group-size">> => {ulong, 3}}},
+    {_, _, LinkPair3} = Init3 = init(Server3, Config),
+    ?assertMatch({ok, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair3, QQ, Props)),
+    ok = close(Init3),
+    [{leader, Server3}, {online, Online}] =
+        ?awaitMatch([{leader, Server3}, {online, [_, _, _]}],
+                    rpc:call(Server3, rabbit_quorum_queue, infos,
+                             [QName, [leader, online]]),
+                    ?DEFAULT_AWAIT),
+    Followers = Online -- [Server3],
+    [NonMember | _] = Servers -- Online,
+
+    %% pick leader and block traffic such that the Raft command goes around,
+    %% but the deleter fails to force delete 2
+    Khepri = {rpc:call(Server3, rabbit_khepri, get_ra_cluster_name, []), Server3},
+    _ = rpc:call(Server3, ra, transfer_leadership, [Khepri, Khepri]),
+    ?awaitMatch({ok, _, Khepri}, rpc:call(Server3, ra, members, [Khepri]),
+                ?DEFAULT_AWAIT),
+
+    block_between([NonMember], Followers),
+    {_, _, LinkPair} = Init = init(NonMember, Config),
+    ?assertMatch({ok, _}, rabbitmq_amqp_client:delete_queue(LinkPair, QQ)),
+    {ok, Deleting} = rpc:call(NonMember, rabbit_amqqueue, lookup, [QName]),
+    ?assertEqual(deleting, amqqueue:get_state(Deleting)),
+    ?assertMatch({ok, _},
+                 rabbitmq_amqp_client:declare_queue(LinkPair, QQ, Props)),
+    ok = close(Init),
+
+    allow_between([NonMember], Followers),
+    ok.
+
 num_ready_messages(ServerId) ->
     case ra:member_overview(ServerId) of
         {ok, #{machine := #{num_ready_messages := N}}, _} -> N;
         _ -> undefined
     end.
 
-partition(Config, Node) ->
-    Others = rabbit_ct_broker_helpers:get_node_configs(Config, nodename) -- [Node],
-    [rabbit_ct_broker_helpers:block_traffic_between(Node, N) || N <- Others],
+partition(Config, Node) when is_atom(Node) ->
+    partition(Config, [Node]);
+partition(Config, Nodes) ->
+    block_between(
+      Nodes, rabbit_ct_broker_helpers:get_node_configs(Config, nodename) -- Nodes).
+
+block_between(Nodes, Others) ->
+    [rabbit_ct_broker_helpers:block_traffic_between(Node, N)
+     || Node <- Nodes, N <- Others],
     [rabbit_ct_helpers:await_condition(
        fun() -> not lists:member(Node, erpc:call(N, erlang, nodes, [])) end,
-       30000) || N <- Others],
+       30000) || Node <- Nodes, N <- Others],
     ok.
 
-heal(Config, Node) ->
-    Others = rabbit_ct_broker_helpers:get_node_configs(Config, nodename) -- [Node],
-    [rabbit_ct_broker_helpers:allow_traffic_between(Node, N) || N <- Others],
+heal(Config, Node) when is_atom(Node) ->
+    heal(Config, [Node]);
+heal(Config, Nodes) ->
+    allow_between(
+      Nodes, rabbit_ct_broker_helpers:get_node_configs(Config, nodename) -- Nodes).
+
+allow_between(Nodes, Others) ->
+    [rabbit_ct_broker_helpers:allow_traffic_between(Node, N)
+     || Node <- Nodes, N <- Others],
     [rabbit_ct_helpers:await_condition(
        fun() ->
                _ = erpc:call(N, net_adm, ping, [Node]),
                lists:member(Node, erpc:call(N, erlang, nodes, []))
-       end, 30000) || N <- Others],
+       end, 30000) || Node <- Nodes, N <- Others],
     ok.
 
 reconnect_consumer_and_publish(Config) ->
