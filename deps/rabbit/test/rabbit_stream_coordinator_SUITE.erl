@@ -11,6 +11,7 @@
 -include_lib("rabbit/src/rabbit_stream_coordinator.hrl").
 
 -define(STATE, rabbit_stream_coordinator).
+-define(V10_MEMBER_SIZE, tuple_size(#member{})).
 
 %%%===================================================================
 %%% Common Test callbacks
@@ -62,6 +63,12 @@ all_tests() ->
      sleeping_replica_woken_for_reelection,
      reconcile_drops_superseded_parked_entry,
      state_enter_rearms_retry_timer,
+     election_waits_for_member_that_ran_in_epoch,
+     election_proceeds_when_awaited_stop_fails,
+     election_does_not_wait_with_tail_from_epoch,
+     election_waits_after_failed_writer_starts,
+     machine_version_upgrade_to_10,
+     listener_kept_on_noconnection,
      action_throttling,
      action_throttling_drops_deleted_stream,
      aux_upgrade_from_prior_version,
@@ -141,13 +148,35 @@ apply_cmd(M, C, S) ->
 %% Machine versions up to 7 are served by the frozen rabbit_stream_coordinator_v7
 %% module, so pre-v8 behaviour is exercised against it directly.
 apply_cmd_v7(M, C, S) ->
-    rabbit_stream_coordinator_v7:apply(M, C, S).
+    from_v7(rabbit_stream_coordinator_v7:apply(M, C, to_v7(S))).
 
 update_stream_v7(M, C, S) ->
-    rabbit_stream_coordinator_v7:update_stream(M, C, S).
+    from_v7(rabbit_stream_coordinator_v7:update_stream(M, C, to_v7(S))).
 
 evaluate_stream_v7(M, S, A) ->
-    rabbit_stream_coordinator_v7:evaluate_stream(M, S, A).
+    from_v7(rabbit_stream_coordinator_v7:evaluate_stream(M, to_v7(S), A)).
+
+%% Members before v10 have no `last_running_epoch` field.
+to_v7(T) ->
+    map_members(fun (M) -> erlang:delete_element(tuple_size(M), M) end,
+                ?V10_MEMBER_SIZE, T).
+
+from_v7(T) ->
+    map_members(fun (M) -> erlang:append_element(M, undefined) end,
+                ?V10_MEMBER_SIZE - 1, T).
+
+map_members(Fun, Size, T)
+  when is_tuple(T) andalso tuple_size(T) == Size andalso
+       element(1, T) == member ->
+    Fun(T);
+map_members(Fun, Size, T) when is_tuple(T) ->
+    list_to_tuple(map_members(Fun, Size, tuple_to_list(T)));
+map_members(Fun, Size, T) when is_list(T) ->
+    [map_members(Fun, Size, E) || E <- T];
+map_members(Fun, Size, T) when is_map(T) ->
+    maps:from_list(map_members(Fun, Size, maps:to_list(T)));
+map_members(_Fun, _Size, T) ->
+    T.
 
 register_listener(Args, S) ->
     apply_cmd_v7(meta(#{index => 42, machine_version => 2}),
@@ -2301,6 +2330,281 @@ state_enter_rearms_retry_timer(_) ->
                  find_retry_timer(rabbit_stream_coordinator:state_enter(leader, State))),
     ok.
 
+election_waits_for_member_that_ran_in_epoch(_) ->
+    StreamId = atom_to_list(?FUNCTION_NAME),
+    {State0, [N1, N2, N3]} = writer_lost_epoch_chunks(StreamId),
+    {State1, ok, Effs1} = apply_cmd(meta(?LINE),
+                                    member_stopped_cmd(StreamId, N3, {1, 5}, State0),
+                                    State0),
+    ?assertMatch(#{StreamId := #stream{epoch = 2}}, streams(State1)),
+    ?assertEqual([], [A || {aux, {start_writer, _, _, _}} = A <- Effs1]),
+    {State2, ok, Effs2} =
+        apply_cmd(meta(?LINE),
+                  {action_failed, StreamId,
+                   #{node => N2,
+                     index => current_index(StreamId, N2, State1),
+                     epoch => 2,
+                     action => starting,
+                     backoff => short}}, State1),
+    ?assertEqual(0, parked_size(State2)),
+    ?assertMatch([_], stop_actions(Effs2, N2)),
+    {State3, ok, Effs3} = apply_cmd(meta(?LINE),
+                                    member_stopped_cmd(StreamId, N2, {2, 5}, State2),
+                                    State2),
+    ?assertMatch(#{StreamId := #stream{epoch = 3,
+                                       members = #{N1 := #member{role = {replica, 3}},
+                                                   N2 := #member{role = {writer, 3}},
+                                                   N3 := #member{role = {replica, 3}}}}},
+                 streams(State3)),
+    ?assertMatch([{aux, {start_writer, StreamId, #{node := N2}, _}}],
+                 [A || {aux, {start_writer, _, _, _}} = A <- Effs3]),
+    ok.
+
+election_proceeds_when_awaited_stop_fails(_) ->
+    StreamId = atom_to_list(?FUNCTION_NAME),
+    {State0, [_N1, N2, N3]} = writer_lost_epoch_chunks(StreamId),
+    {State1, ok, _} = apply_cmd(meta(?LINE),
+                                member_stopped_cmd(StreamId, N3, {1, 5}, State0),
+                                State0),
+    {State2, ok, _} =
+        apply_cmd(meta(?LINE),
+                  {action_failed, StreamId,
+                   #{node => N2,
+                     index => current_index(StreamId, N2, State1),
+                     epoch => 2,
+                     action => starting,
+                     backoff => short}}, State1),
+    {State3, ok, Effs3} =
+        apply_cmd(meta(?LINE),
+                  {action_failed, StreamId,
+                   #{node => N2,
+                     index => current_index(StreamId, N2, State2),
+                     epoch => 2,
+                     action => stopping,
+                     backoff => short}}, State2),
+    ?assertEqual(1, parked_size(State3)),
+    ?assertMatch(#{StreamId := #stream{epoch = 3,
+                                       members = #{N3 := #member{role = {writer, 3}}}}},
+                 streams(State3)),
+    ?assertMatch([{aux, {start_writer, StreamId, #{node := N3}, _}}],
+                 [A || {aux, {start_writer, _, _, _}} = A <- Effs3]),
+    ok.
+
+election_does_not_wait_with_tail_from_epoch(_) ->
+    StreamId = atom_to_list(?FUNCTION_NAME),
+    {State0, [_N1, _N2, N3]} = writer_lost_epoch_chunks(StreamId),
+    {State1, ok, _} = apply_cmd(meta(?LINE),
+                                member_stopped_cmd(StreamId, N3, {2, 5}, State0),
+                                State0),
+    ?assertMatch(#{StreamId := #stream{epoch = 3,
+                                       members = #{N3 := #member{role = {writer, 3}}}}},
+                 streams(State1)),
+    ok.
+
+%% Failed writer starts have moved the stream from epoch 2, the last one N2 ran
+%% in, to epoch 4.
+election_waits_after_failed_writer_starts(_) ->
+    E = 4,
+    StreamId = atom_to_list(?FUNCTION_NAME),
+    LeaderPid = fake_pid(n1),
+    [Replica1, Replica2] = ReplicaPids = [fake_pid(n2), fake_pid(n3)],
+    N1 = node(LeaderPid),
+    N2 = node(Replica1),
+    N3 = node(Replica2),
+    S0 = started_stream(StreamId, LeaderPid, ReplicaPids),
+    Members = #{N1 => #member{role = {writer, E},
+                              state = {stopped, E, {1, 4}},
+                              last_running_epoch = 2},
+                N2 => #member{role = {replica, E},
+                              state = {running, 2, Replica1},
+                              current = {stopping, 10},
+                              target = stopped,
+                              last_running_epoch = 2},
+                N3 => #member{role = {replica, E},
+                              state = {ready, E},
+                              current = {stopping, 11},
+                              target = stopped,
+                              last_running_epoch = 1}},
+    State0 = coordinator_state_with(StreamId, S0#stream{epoch = E,
+                                                        mnesia = {updated, E},
+                                                        members = Members}),
+    {State1, ok, _} = apply_cmd(meta(?LINE),
+                                {member_stopped, StreamId, #{node => N3,
+                                                             index => 11,
+                                                             epoch => E,
+                                                             tail => {1, 5}}},
+                                State0),
+    ?assertMatch(#{StreamId := #stream{epoch = E}}, streams(State1)),
+    {State2, ok, _} = apply_cmd(meta(?LINE),
+                                {member_stopped, StreamId, #{node => N2,
+                                                             index => 10,
+                                                             epoch => E,
+                                                             tail => {2, 5}}},
+                                State1),
+    ?assertMatch(#{StreamId := #stream{epoch = 5,
+                                       members = #{N2 := #member{role = {writer, 5}}}}},
+                 streams(State2)),
+    ok.
+
+listener_kept_on_noconnection(_) ->
+    StreamId = atom_to_list(?FUNCTION_NAME),
+    LeaderPid = fake_pid(n1),
+    [Replica1, _] = ReplicaPids = [fake_pid(n2), fake_pid(n3)],
+    N2 = node(Replica1),
+    #stream{queue_ref = QRef} = S0 = started_stream(StreamId, LeaderPid,
+                                                    ReplicaPids),
+    State0 = coordinator_state_with(StreamId, S0),
+    MemberL = fake_pid(n2),
+    LeaderL = fake_pid(n2),
+    {State1, ok, _} = apply_cmd(meta(?LINE),
+                                {register_listener, #{pid => MemberL,
+                                                      stream_id => StreamId,
+                                                      node => N2,
+                                                      type => local_member}},
+                                State0),
+    {State2, ok, _} = apply_cmd(meta(?LINE),
+                                {register_listener, #{pid => LeaderL,
+                                                      stream_id => StreamId,
+                                                      type => leader}},
+                                State1),
+    {State2, ok, Effs2} = apply_cmd(meta(?LINE), {nodeup, N2}, State2),
+    ?assertEqual([], [E || {send_msg, _, _, _} = E <- Effs2]),
+    {State3, ok, _} = apply_cmd(meta(?LINE), {down, MemberL, noconnection},
+                                State2),
+    {State4, ok, Effs4} = apply_cmd(meta(?LINE), {down, LeaderL, noconnection},
+                                    State3),
+    ?assert(lists:member({monitor, node, N2}, Effs4)),
+    Listeners = #{{MemberL, member} => {N2, Replica1},
+                  {LeaderL, leader} => LeaderPid},
+    ?assertMatch(#{StreamId := #stream{listeners = Listeners}},
+                 streams(State4)),
+    {State5, ok, Effs5} = apply_cmd(meta(?LINE), {nodeup, N2}, State4),
+    ?assertMatch(#{StreamId := #stream{listeners = Listeners}},
+                 streams(State5)),
+    ?assertEqual(lists:sort([{monitor, process, MemberL},
+                             {monitor, process, LeaderL},
+                             {send_msg, MemberL,
+                              {queue_event, QRef,
+                               {stream_local_member_change, Replica1}}, cast},
+                             {send_msg, LeaderL,
+                              {queue_event, QRef,
+                               {stream_leader_change, LeaderPid}}, cast}]),
+                 lists:sort([E || E <- Effs5,
+                                  element(1, E) == monitor orelse
+                                  element(1, E) == send_msg])),
+    {_, ok, Effs5b} = apply_cmd(meta(?LINE), {nodeup, N2}, State5),
+    ?assertEqual([], [E || {send_msg, _, _, _} = E <- Effs5b]),
+    #{StreamId := #stream{members = Members} = S5} = streams(State5),
+    NewReplica = fake_pid(n2),
+    #{N2 := M2} = Members,
+    S6 = S5#stream{members = Members#{N2 => M2#member{state = {running, 1, NewReplica}}}},
+    ?assertMatch({_, [{send_msg, MemberL,
+                       {queue_event, QRef,
+                        {stream_local_member_change, NewReplica}}, cast}]},
+                 rabbit_stream_coordinator:eval_listeners(
+                   rabbit_stream_coordinator:version(), S6, [])),
+    {State7, ok, _} = apply_cmd(meta(?LINE), {down, MemberL, noproc}, State5),
+    ?assertMatch(#{StreamId := #stream{listeners = #{{LeaderL, leader} := _} = L}}
+                   when not is_map_key({MemberL, member}, L),
+                 streams(State7)),
+    ok.
+
+machine_version_upgrade_to_10(_) ->
+    ?assertEqual(rabbit_stream_coordinator_v9,
+                 rabbit_stream_coordinator:which_module(9)),
+    ?assertEqual(rabbit_stream_coordinator,
+                 rabbit_stream_coordinator:which_module(10)),
+    StreamId = atom_to_list(?FUNCTION_NAME),
+    LeaderPid = fake_pid(n1),
+    [Replica1, Replica2] = ReplicaPids = [fake_pid(n2), fake_pid(n3)],
+    N1 = node(LeaderPid),
+    N2 = node(Replica1),
+    N3 = node(Replica2),
+    #stream{members = Members0} = S0 = started_stream(StreamId, LeaderPid,
+                                                      ReplicaPids),
+    Members1 = Members0#{N3 => #member{role = {replica, 1},
+                                       state = {ready, 1}}},
+    V9Members = maps:map(fun (_, M) ->
+                                 erlang:delete_element(tuple_size(M), M)
+                         end, Members1),
+    Base = rabbit_stream_coordinator:init(#{}),
+    State0 = Base#rabbit_stream_coordinator{
+               streams = #{StreamId => S0#stream{members = V9Members}}},
+    ?assertEqual({ok, #{N1 => {LeaderPid, writer},
+                        N2 => {Replica1, replica},
+                        N3 => {undefined, replica}}},
+                 rabbit_stream_coordinator:query_members(StreamId, State0)),
+    ?assertEqual({ok, LeaderPid},
+                 rabbit_stream_coordinator:query_writer_pid(StreamId, State0)),
+    ?assertEqual({ok, Replica1},
+                 rabbit_stream_coordinator:query_local_pid(StreamId, N2, State0)),
+    ?assertMatch({ok, #{members := #{N3 := #{state := {ready, 1}}}}},
+                 rabbit_stream_coordinator:query_stream_overview(StreamId,
+                                                                 State0)),
+    {State1, ok, _} = apply_cmd(meta(?LINE), {machine_version, 9, 10}, State0),
+    ?assertMatch(#{StreamId := #stream{members = #{N1 := #member{last_running_epoch = 1},
+                                                   N2 := #member{last_running_epoch = 1},
+                                                   N3 := #member{last_running_epoch = undefined}}}},
+                 streams(State1)),
+    ok.
+
+%% rabbitmq/rabbitmq-server#18515: the epoch 2 writer N1 has lost its epoch 2
+%% chunks, N2 ran as an epoch 2 replica and has a start in flight, N3 never ran
+%% in epoch 2. N1 has stopped and N3 has a stop in flight.
+writer_lost_epoch_chunks(StreamId) ->
+    E = 2,
+    LeaderPid = fake_pid(n1),
+    [Replica1, Replica2] = ReplicaPids = [fake_pid(n2), fake_pid(n3)],
+    N1 = node(LeaderPid),
+    N2 = node(Replica1),
+    N3 = node(Replica2),
+    #stream{members = Members0} = S0 = started_stream(StreamId, LeaderPid,
+                                                      ReplicaPids),
+    Members = maps:map(
+                fun (N, #member{role = {R, _}} = M) when N == N3 ->
+                        M#member{role = {R, E},
+                                 state = {ready, E},
+                                 current = {sleeping, nodeup}};
+                    (_, #member{role = {R, _}, state = {running, _, P}} = M) ->
+                        M#member{role = {R, E},
+                                 state = {running, E, P},
+                                 last_running_epoch = E}
+                end, Members0),
+    S1 = S0#stream{epoch = E, mnesia = {updated, E}, members = Members},
+    S2 = update_stream(meta(?LINE), {down, Replica1, boom}, S1),
+    {S3, [{aux, {start_replica, _, #{node := N2}, _}}]} =
+        evaluate_stream(meta(?LINE), S2, []),
+    S4 = update_stream(meta(?LINE), {down, LeaderPid, boom}, S3),
+    {S5, [{aux, {stop, _, #{node := N1}, _}}]} =
+        evaluate_stream(meta(?LINE), S4, []),
+    State0 = coordinator_state_with(StreamId, S5),
+    {State1, ok, _} = apply_cmd(meta(?LINE),
+                                member_stopped_cmd(StreamId, N1, {1, 4}, State0),
+                                State0),
+    {State2, ok, Effs2} = apply_cmd(meta(?LINE), {nodeup, N3}, State1),
+    ?assertMatch([_], stop_actions(Effs2, N3)),
+    ?assertMatch(#{StreamId := #stream{epoch = E,
+                                       members = #{N1 := #member{state = {stopped, E, {1, 4}}},
+                                                   N2 := #member{state = {down, E},
+                                                                 current = {starting, _}},
+                                                   N3 := #member{current = {stopping, _}}}}},
+                 streams(State2)),
+    {State2, [N1, N2, N3]}.
+
+member_stopped_cmd(StreamId, Node, Tail, State) ->
+    {member_stopped, StreamId, #{node => Node,
+                                 index => current_index(StreamId, Node, State),
+                                 epoch => 2,
+                                 tail => Tail}}.
+
+current_index(StreamId, Node, State) ->
+    #{StreamId := #stream{members = #{Node := #member{current = {_, Idx}}}}} =
+        streams(State),
+    Idx.
+
+stop_actions(Effs, Node) ->
+    [A || {aux, {stop, _, #{node := N}, _}} = A <- Effs, N == Node].
+
 coordinator_state_with(StreamId, #stream{conf = Conf, members = Members} = Stream) ->
     %% the full apply pipeline runs eval_retention, which requires a retention
     %% in the stream conf and map-valued member confs
@@ -2352,12 +2656,14 @@ started_stream(StreamId, LeaderPid, ReplicaPids) ->
                       virtual_host = VHost},
     Members0 = #{node(LeaderPid) => #member{role = {writer, E},
                                             state = {running, E, LeaderPid},
-                                            current = undefined}},
+                                            current = undefined,
+                                            last_running_epoch = E}},
     Members = lists:foldl(fun (R, Acc) ->
                                   N = node(R),
                                   Acc#{N => #member{role = {replica, E},
                                                     state = {running, E, R},
-                                                    current = undefined}}
+                                                    current = undefined,
+                                                    last_running_epoch = E}}
                           end, Members0, ReplicaPids),
 
 

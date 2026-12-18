@@ -630,7 +630,7 @@ machine_version_upgrade_to_9_test(_) ->
               ?assertEqual((csr(self(), 0, active))#consumer{ts = 0}, Consumer)
       end, [{4, rabbit_stream_coordinator_v7},
             {7, rabbit_stream_coordinator_v7},
-            {8, rabbit_stream_coordinator}]),
+            {8, rabbit_stream_coordinator_v9}]),
     ok.
 
 import_state_v4_empty_test(_) ->

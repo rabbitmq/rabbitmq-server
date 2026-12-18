@@ -36,6 +36,7 @@ all() ->
      {group, cluster_size_3_1},
      {group, cluster_size_3_2},
      {group, cluster_size_3_3},
+     {group, cluster_size_3_4},
      {group, cluster_size_3_parallel_1},
      {group, cluster_size_3_parallel_2},
      {group, cluster_size_3_parallel_3},
@@ -84,6 +85,7 @@ groups() ->
                              declare_with_node_down_1,
                              declare_with_node_down_2]},
      {cluster_size_3_3, [], [consume_while_deleting_replica]},
+     {cluster_size_3_4, [], [forget_stopped_node_with_replica]},
      {cluster_size_3_parallel_1, [parallel], [
                                               delete_replica,
                                               delete_last_replica,
@@ -240,6 +242,7 @@ init_per_group1(Group, Config) ->
                       cluster_size_3_1 -> 3;
                       cluster_size_3_2 -> 3;
                       cluster_size_3_3 -> 3;
+                      cluster_size_3_4 -> 3;
                       unclustered_size_3_1 -> 3;
                       unclustered_size_3_2 -> 3;
                       unclustered_size_3_3 -> 3;
@@ -258,7 +261,8 @@ init_per_group1(Group, Config) ->
                                             {tcp_ports_base},
                                             {rmq_nodes_clustered, Clustered}]),
     Config1b = case Group of
-                   unclustered_size_3_4 ->
+                   G when G == unclustered_size_3_4 orelse
+                          G == cluster_size_3_4 ->
                        rabbit_ct_helpers:merge_app_env(
                          Config1, {rabbit, [{stream_tick_interval, 5000}]});
                    _ ->
@@ -309,10 +313,20 @@ end_per_group(_, Config) ->
                                 rabbit_ct_broker_helpers:teardown_steps()).
 
 init_per_testcase(TestCase, Config) ->
-    Config1 = rabbit_ct_helpers:testcase_started(Config, TestCase),
-    Q = rabbit_data_coercion:to_binary(TestCase),
-    Config2 = rabbit_ct_helpers:set_config(Config1, [{queue_name, Q}]),
-    rabbit_ct_helpers:run_steps(Config2, rabbit_ct_client_helpers:setup_steps()).
+    case TestCase == add_replica andalso rabbit_ct_helpers:is_mixed_versions() of
+        true ->
+            %% Until the secondary umbrella has the fix in `add_member/3`, its
+            %% coordinator leader starts members of joining nodes at their own
+            %% machine version, and their state diverges.
+            {skip, "an older coordinator leader adds members at the wrong "
+                   "machine version"};
+        false ->
+            Config1 = rabbit_ct_helpers:testcase_started(Config, TestCase),
+            Q = rabbit_data_coercion:to_binary(TestCase),
+            Config2 = rabbit_ct_helpers:set_config(Config1, [{queue_name, Q}]),
+            rabbit_ct_helpers:run_steps(Config2,
+                                        rabbit_ct_client_helpers:setup_steps())
+    end.
 
 merge_app_env(Config) ->
       rabbit_ct_helpers:merge_app_env(Config,
@@ -803,6 +817,27 @@ shrink_coordinator_cluster(Config) ->
                   _ ->
                       false
               end
+      end, 60000),
+    rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, delete_testcase_queue, [Q]).
+
+forget_stopped_node_with_replica(Config) ->
+    [Server0, Server1, Server2] =
+        rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+    Q = ?config(queue_name, Config),
+    ?assertEqual({'queue.declare_ok', Q, 0, 0},
+                 declare(Config, Server0, Q, [{<<"x-queue-type">>, longstr, <<"stream">>}])),
+    check_leader_and_replicas(Config, [Server0, Server1, Server2]),
+    QName = rabbit_misc:r(<<"/">>, queue, Q),
+    StreamId = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, get_stream_id, [QName]),
+
+    ok = rabbit_ct_broker_helpers:stop_node(Config, Server2),
+    ok = rabbit_control_helper:command(forget_cluster_node, Server0,
+                                       [atom_to_list(Server2)], []),
+    rabbit_ct_helpers:await_condition(
+      fun() ->
+              {ok, Members} = rpc:call(Server0, rabbit_stream_coordinator,
+                                       members, [StreamId]),
+              not maps:is_key(Server2, Members)
       end, 60000),
     rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, delete_testcase_queue, [Q]).
 
