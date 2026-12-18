@@ -11,12 +11,7 @@
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("eunit/include/eunit.hrl").
-<<<<<<< HEAD
-=======
 -include_lib("rabbitmq_ct_helpers/include/rabbit_assert.hrl").
--include_lib("rabbit_common/include/rabbit.hrl").
--include_lib("rabbitmq_stomp/include/rabbit_stomp_frame.hrl").
->>>>>>> babf005 (Web STOMP: test that connections report `client_properties`)
 
 all() ->
     [{group, integration},
@@ -28,11 +23,7 @@ groups() ->
      {integration, [],
         [
             connection_fails,
-<<<<<<< HEAD
-=======
-            tracked_before_connected,
             client_properties,
->>>>>>> babf005 (Web STOMP: test that connections report `client_properties`)
             pubsub,
             pubsub_binary,
             sub_non_existent,
@@ -111,30 +102,6 @@ connection_fails(Config) ->
     {close, _} = rfc6455_client:close(WS),
     ok.
 
-<<<<<<< HEAD
-=======
-tracked_before_connected(Config) ->
-    Test = self(),
-    rabbit_ct_broker_helpers:setup_meck(Config, [?MODULE]),
-    Mod = rabbit_stomp_frame,
-    ok = rabbit_ct_broker_helpers:rpc(Config, meck, new, [Mod, [passthrough, no_link]]),
-    Serialize = fun(Frame = #stomp_frame{command = "CONNECTED"}, LF) ->
-                        Tracked = rabbit_connection_tracking:list_of_user(<<"guest">>),
-                        Test ! {connected, lists:keymember(self(), #tracked_connection.pid, Tracked)},
-                        meck:passthrough([Frame, LF]);
-                   (Frame, LF) ->
-                        meck:passthrough([Frame, LF])
-                end,
-    try
-        ok = rabbit_ct_broker_helpers:rpc(Config, meck, expect, [Mod, serialize, Serialize]),
-        stomp_tcp_connect(Config),
-        assert_tracked_at_reply(),
-        connection_with_explicitly_provided_correct_credentials(Config),
-        assert_tracked_at_reply()
-    after
-        ok = rabbit_ct_broker_helpers:rpc(Config, meck, unload, [Mod])
-    end.
-
 client_properties(Config) ->
     PortStr = rabbit_ws_test_util:get_web_stomp_port_str(Config),
     Protocol = ?config(protocol, Config),
@@ -149,19 +116,6 @@ client_properties(Config) ->
                  proplists:get_value(client_properties, Infos)),
     {close, _} = rfc6455_client:close(WS).
 
-stomp_tcp_connect(Config) ->
-    Port = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_stomp),
-    {ok, Sock} = gen_tcp:connect(localhost, Port, [binary, {active, false}]),
-    ok = gen_tcp:send(Sock, stomp:marshal("CONNECT", [{"login", "guest"}, {"passcode", "guest"}])),
-    {ok, _} = gen_tcp:recv(Sock, 0, 5000),
-    ok = gen_tcp:close(Sock).
-
-assert_tracked_at_reply() ->
-    receive {connected, Tracked} -> ?assert(Tracked)
-    after 5000 -> ct:fail(missing_connected)
-    end.
-
->>>>>>> babf005 (Web STOMP: test that connections report `client_properties`)
 connection_with_explicitly_provided_correct_credentials(Config) ->
     PortStr = rabbit_ws_test_util:get_web_stomp_port_str(Config),
     Protocol = ?config(protocol, Config),
