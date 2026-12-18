@@ -268,6 +268,8 @@ all_tests() ->
      cancel_consumer_gh_12424,
      queue_declare_passive_consumer_count,
      cancel_and_consume_with_same_tag,
+     cancel_during_delete,
+     cancel_after_delete,
      validate_messages_on_queue,
      amqpl_headers,
      priority_queue_fifo,
@@ -441,7 +443,8 @@ init_per_testcase(Testcase, Config) ->
       rabbit_ct_broker_helpers:do_nodes_run_same_ra_machine_version(
         Config, khepri_machine)),
     NoDeletingState = (
-      lists:member(Testcase, [restart_after_queue_reincarnation
+      lists:member(Testcase, [restart_after_queue_reincarnation,
+                              cancel_after_delete
                               | deleting_state_tests()]) andalso
       not rabbit_ct_broker_helpers:is_feature_flag_enabled(
             Config, quorum_queue_deleting_state)),
@@ -7029,6 +7032,111 @@ cancel_and_consume_with_same_tag(Config) ->
 
 
     ok.
+
+cancel_during_delete(Config) ->
+    %% https://github.com/rabbitmq/rabbitmq-server/issues/18709
+    QQ = ?config(queue_name, Config),
+    Server = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
+    Conn = rabbit_ct_client_helpers:open_unmanaged_connection(Config, Server),
+    {ok, Ch} = amqp_connection:open_channel(Conn),
+    ?assertEqual({'queue.declare_ok', QQ, 0, 0},
+                 declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>}])),
+    ok = subscribe(Ch, QQ, false),
+
+    {ok, _, {RaName, LeaderNode}} =
+        rpc:call(Server, ra, members, [{ra_name(QQ), Server}]),
+    Leader = rpc:call(LeaderNode, erlang, whereis, [RaName]),
+    ok = rpc:call(LeaderNode, sys, suspend, [Leader]),
+    Self = self(),
+    DeleteCh = rabbit_ct_client_helpers:open_channel(Config, Server),
+    spawn(fun() ->
+                  Self ! {delete,
+                          catch amqp_channel:call(
+                                  DeleteCh, #'queue.delete'{queue = QQ})}
+          end),
+    ?awaitMatch(true,
+                has_leader_call(LeaderNode, Leader,
+                                fun({'$ra_cluster', delete, _}) -> true;
+                                   (_) -> false
+                                end),
+                ?DEFAULT_AWAIT),
+    spawn(fun() ->
+                  Self ! {cancel,
+                          catch amqp_channel:call(
+                                  Ch, #'basic.cancel'{consumer_tag = <<"ctag">>})}
+          end),
+    ?awaitMatch(true,
+                has_leader_call(LeaderNode, Leader,
+                                fun({'$usr', {checkout, _, cancel, _}, _}) -> true;
+                                   (_) -> false
+                                end),
+                ?DEFAULT_AWAIT),
+    ok = rpc:call(LeaderNode, sys, resume, [Leader]),
+
+    receive {delete, DeleteRes} -> ?assertMatch(#'queue.delete_ok'{}, DeleteRes)
+    after ?TIMEOUT -> ct:fail(no_delete_reply)
+    end,
+    receive {cancel, CancelRes} ->
+                ?assertEqual(#'basic.cancel_ok'{consumer_tag = <<"ctag">>},
+                             CancelRes)
+    after ?TIMEOUT -> ct:fail(no_cancel_reply)
+    end,
+    ?assertEqual(#'basic.qos_ok'{}, amqp_channel:call(Ch, #'basic.qos'{})),
+    ok = amqp_connection:close(Conn).
+
+cancel_after_delete(Config) ->
+    %% https://github.com/rabbitmq/rabbitmq-server/issues/18709
+    QQ = ?config(queue_name, Config),
+    Server = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
+    ChsBefore = rpc:call(Server, rabbit_channel, list, []),
+    Conn = rabbit_ct_client_helpers:open_unmanaged_connection(Config, Server),
+    {ok, Ch} = amqp_connection:open_channel(Conn),
+    [ChPid] = rpc:call(Server, rabbit_channel, list, []) -- ChsBefore,
+    ?assertEqual({'queue.declare_ok', QQ, 0, 0},
+                 declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>}])),
+    ok = subscribe(Ch, QQ, false),
+
+    ok = rpc:call(Server, sys, suspend, [ChPid]),
+    Self = self(),
+    spawn(fun() ->
+                  Self ! {cancel,
+                          catch amqp_channel:call(
+                                  Ch, #'basic.cancel'{consumer_tag = <<"ctag">>})}
+          end),
+    ?awaitMatch(true,
+                begin
+                    {messages, Msgs} = rpc:call(Server, erlang, process_info,
+                                                [ChPid, messages]),
+                    lists:any(fun({'$gen_cast', {method, #'basic.cancel'{}, _, _}}) ->
+                                      true;
+                                 (_) ->
+                                      false
+                              end, Msgs)
+                end,
+                ?DEFAULT_AWAIT),
+    DeleteCh = rabbit_ct_client_helpers:open_channel(Config, Server),
+    ?assertMatch(#'queue.delete_ok'{},
+                 amqp_channel:call(DeleteCh, #'queue.delete'{queue = QQ})),
+    ?assertEqual({error, not_found},
+                 rpc:call(Server, rabbit_amqqueue, lookup,
+                          [rabbit_misc:r(<<"/">>, queue, QQ)])),
+    ok = rpc:call(Server, sys, resume, [ChPid]),
+
+    receive {cancel, CancelRes} ->
+                ?assertEqual(#'basic.cancel_ok'{consumer_tag = <<"ctag">>},
+                             CancelRes)
+    after ?TIMEOUT -> ct:fail(no_cancel_reply)
+    end,
+    ?assertEqual(#'basic.qos_ok'{}, amqp_channel:call(Ch, #'basic.qos'{})),
+    ok = amqp_connection:close(Conn).
+
+has_leader_call(Node, Pid, IsCmd) ->
+    {messages, Msgs} = rpc:call(Node, erlang, process_info, [Pid, messages]),
+    lists:any(fun({'$gen_call', _, {leader_call, {command, _, Cmd}}}) ->
+                      IsCmd(Cmd);
+                 (_) ->
+                      false
+              end, Msgs).
 
 validate_messages_on_queue(Config) ->
     QQ = ?config(queue_name, Config),
