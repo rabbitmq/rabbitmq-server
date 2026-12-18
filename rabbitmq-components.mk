@@ -98,6 +98,7 @@ RABBITMQ_BUILTIN = \
 	rabbitmq_management \
 	rabbitmq_management_agent \
 	rabbitmq_mqtt \
+	rabbitmq_mqtt_prometheus \
 	rabbitmq_peer_discovery_aws \
 	rabbitmq_peer_discovery_common \
 	rabbitmq_peer_discovery_consul \

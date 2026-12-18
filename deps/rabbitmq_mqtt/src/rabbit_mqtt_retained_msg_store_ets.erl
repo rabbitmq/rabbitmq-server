@@ -11,7 +11,8 @@
 
 -include("rabbit_mqtt_packet.hrl").
 
--export([new/2, recover/2, insert/3, lookup/2, delete/2, info/1, terminate/1]).
+-export([new/2, recover/2, store_batch/2, lookup/2, purge/1, info/1, terminate/1,
+         metrics_reader/1]).
 
 -record(store_state, {
           table :: ets:tid(),
@@ -43,10 +44,20 @@ recover(Dir, VHost) ->
             {error, uninitialized}
     end.
 
--spec insert(topic(), mqtt_msg(), store_state()) -> ok.
-insert(Topic, Msg, #store_state{table = T}) ->
-  true = ets:insert(T, #retained_message{topic = Topic, mqtt_msg = Msg}),
-  ok.
+-spec store_batch([rabbit_mqtt_retained_msg_store:write()], store_state()) ->
+    {store_state(), [rabbit_mqtt_retained_msg_store:write_completion()]}.
+store_batch(Writes, State = #store_state{table = T}) ->
+  {State, [{Ref, write(T, Topic, Msg)} || #{ref := Ref, topic := Topic, message := Msg} <- Writes]}.
+
+write(T, Topic, Msg) ->
+  try
+    case Msg of
+      undefined -> ets:delete(T, Topic);
+      _ -> ets:insert(T, #retained_message{topic = Topic, mqtt_msg = Msg})
+    end,
+    ok
+  catch error:Reason -> {error, {error, Reason}}
+  end.
 
 -spec lookup(topic(), store_state()) -> mqtt_msg() | mqtt_msg_v0() | undefined.
 lookup(Topic, #store_state{table = T}) ->
@@ -55,9 +66,9 @@ lookup(Topic, #store_state{table = T}) ->
     [#retained_message{mqtt_msg = Msg}] -> Msg
   end.
 
--spec delete(topic(), store_state()) -> ok.
-delete(Topic, #store_state{table = T}) ->
-  true = ets:delete(T, Topic),
+-spec purge(store_state()) -> ok | {error, term()}.
+purge(#store_state{table = T}) ->
+  true = ets:delete_all_objects(T),
   ok.
 
 -spec info(store_state()) -> rabbit_mqtt_retained_msg_store:store_info().
@@ -68,3 +79,6 @@ info(#store_state{table = T}) ->
 -spec terminate(store_state()) -> ok.
 terminate(#store_state{table = T, filename = Path}) ->
   ok = ets:tab2file(T, Path, [{extended_info, [object_count]}]).
+
+metrics_reader(State) ->
+    {?MODULE, info, [State]}.

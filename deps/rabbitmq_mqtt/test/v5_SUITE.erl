@@ -445,9 +445,6 @@ message_expiry_retained_message(Config) ->
                             <<"m3.1">>, [{retain, true}, {qos, 1}]),
     {ok, _} = emqtt:publish(Pub, <<"topic4">>, #{'Message-Expiry-Interval' => 100},
                             <<"m4">>, [{retain, true}, {qos, 1}]),
-    %% A value close to the timestamp the retainer records for the publish
-    %% above. The retainer handles the retain cast after the PUBACK, so a
-    %% reading taken before the publish can be a full round trip too early.
     Start = os:system_time(second),
 
     {ok, _} = emqtt:publish(Pub, <<"topic1">>, #{'Message-Expiry-Interval' => 2},
@@ -456,8 +453,6 @@ message_expiry_retained_message(Config) ->
                             <<>>, [{retain, true}, {qos, 1}]),
     {ok, _} = emqtt:publish(Pub, <<"topic3">>, #{},
                             <<"m3.2">>, [{retain, true}, {qos, 1}]),
-    %% The retainer starts the expiry timer when it processes the retain cast,
-    %% which lands after the PUBACK the publisher waits for.
     timer:sleep(timer:seconds(4)),
     %% Expectations:
     %% topic1 expired because more than 2 seconds elapsed
@@ -1323,7 +1318,8 @@ subscription_options_modify(Config) ->
     end,
 
     %% remove Subscription Identifier
-    {ok, _, [1]} = emqtt:subscribe(C, Topic, qos1),
+    %% Retain Handling 2, because a replay still in progress could deliver m5 a second time.
+    {ok, _, [1]} = emqtt:subscribe(C, Topic, [{rh, 2}, {qos, 1}]),
     {ok, _} = emqtt:publish(C, Topic, <<"m5">>, [{retain, true}, {qos, 1}]),
     receive {publish, #{payload := <<"m5">>,
                         retain := false,

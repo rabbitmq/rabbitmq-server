@@ -291,8 +291,8 @@ websocket_info({{'DOWN', _QName}, _MRef, process, _Pid, _Reason} = Evt,
     case rabbit_mqtt_processor:handle_down(Evt, PState0) of
         {ok, PState} ->
             handle_credits(State#state{proc_state = PState});
-        {error, Reason} ->
-            stop(State, ?CLOSE_NORMAL, Reason)
+        {error, Reason, PState} ->
+            stop(State#state{proc_state = PState}, ?CLOSE_NORMAL, Reason)
     end;
 websocket_info({'DOWN', _MRef, process, QPid, _Reason}, State) ->
     rabbit_amqqueue_common:notify_sent_queue_down(QPid),
@@ -451,9 +451,19 @@ stop_mqtt_protocol_error(State, Reason, ConnName) ->
 stop(State) ->
     stop(State, ?CLOSE_NORMAL, "MQTT died").
 
+stop(State, CloseCode, Error) when is_tuple(Error) ->
+    Text = unicode:characters_to_binary(io_lib:format("~0P", [Error, 5], [{chars_limit, 100}])),
+    stop(State, CloseCode, Text);
 stop(State, CloseCode, Error0) ->
     Error = rabbit_data_coercion:to_binary(Error0),
-    {[{close, CloseCode, Error}], State}.
+    {pending_replies([]) ++ [{close, CloseCode, Error}], State}.
+
+%% `send_reply/1` queues MQTT packets, including DISCONNECT, in this process.
+pending_replies(Acc) ->
+    receive
+        {reply, Data} -> pending_replies([{binary, Data} | Acc])
+    after 0 -> lists:reverse(Acc)
+    end.
 
 count_ping(State = #state{pings = {Second, N}}) ->
     case erlang:monotonic_time(second) of
@@ -473,12 +483,16 @@ handle_credits(State0) ->
              end,
     {[{active, Active}], State, hibernate}.
 
-control_throttle(State = #state{connection_state = ConnState,
-                                blocked_by = BlockedBy,
-                                proc_state = PState,
-                                keepalive = KState
-                               }) ->
+control_throttle(State0 = #state{connection_state = ConnState,
+                                 blocked_by = BlockedBy,
+                                 proc_state = PState0,
+                                 keepalive = KState}) ->
     Conserve = not sets:is_empty(BlockedBy),
+    PState = case PState0 of
+                 connect_packet_unprocessed -> PState0;
+                 _ -> rabbit_mqtt_processor:resume_retained(BlockedBy, PState0)
+             end,
+    State = State0#state{proc_state = PState},
     Throttle = case PState of
                    connect_packet_unprocessed -> Conserve;
                    _ -> rabbit_mqtt_processor:throttle(Conserve, PState)

@@ -11,10 +11,16 @@
 -include("rabbit_mqtt_packet.hrl").
 
 all() ->
-    [connect_reserved_flag, fixed_header_flags, publish_fixed_header_flags,
-     connect_will_flags, connect_password_flag,
-     utf8_strings, publish_utf8, topic_names_and_filters,
-     subscription_payloads, subscription_identifier_zero].
+    [connect_reserved_flag,
+     fixed_header_flags,
+     publish_fixed_header_flags,
+     connect_will_flags,
+     connect_password_flag,
+     utf8_strings,
+     publish_utf8,
+     topic_names_and_filters,
+     subscription_payloads,
+     subscription_identifier_zero].
 
 init_per_suite(Config) ->
     persistent_term:put(?PERSISTENT_TERM_MAX_PACKET_SIZE_UNAUTHENTICATED, 65_536),

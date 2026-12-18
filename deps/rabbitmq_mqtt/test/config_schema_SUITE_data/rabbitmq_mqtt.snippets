@@ -212,6 +212,28 @@
    [{rabbitmq_mqtt,[{tcp_listen_options, []}]}],
    [rabbitmq_mqtt]},
 
+  {retained_replay_limit,
+   "mqtt.retained_message_store.replay_limit = 37",
+   [{rabbitmq_mqtt,[{retained_message_store_replay_limit, 37}]}],
+   [rabbitmq_mqtt]},
+
+  {retained_replay_limit_infinity,
+   "mqtt.retained_message_store.replay_limit = infinity",
+   [{rabbitmq_mqtt,[{retained_message_store_replay_limit, infinity}]}],
+   [rabbitmq_mqtt]},
+
+  {retained_replay_limit_zero,
+   "mqtt.retained_message_store.replay_limit = 0",
+   [{rabbitmq_mqtt,[{retained_message_store_replay_limit, 0}]}],
+   [rabbitmq_mqtt]},
+
+  {retained_write_admission,
+   "mqtt.retained_message_store.max_in_flight = 512
+    mqtt.retained_message_store.max_in_flight_bytes = 1048576",
+   [{rabbitmq_mqtt,[{retained_message_store_max_in_flight, 512},
+                    {retained_message_store_max_in_flight_bytes, 1048576}]}],
+   [rabbitmq_mqtt]},
+
   {retained_message_store_limits,
    "mqtt.retained_message_store.max_messages = 5000
     mqtt.retained_message_store.max_size_bytes = 1000000",
@@ -226,6 +248,11 @@
    [{rabbitmq_mqtt,[{retained_message_store, rabbit_mqtt_retained_msg_store_ets},
                     {retained_message_store_max_messages, infinity},
                     {retained_message_store_max_size_bytes, infinity}]}],
+   [rabbitmq_mqtt]},
+
+  {classic_queue_priorities,
+   "mqtt.classic_queue_priorities = true",
+   [{rabbitmq_mqtt,[{classic_queue_priorities, true}]}],
    [rabbitmq_mqtt]}
 
 ].

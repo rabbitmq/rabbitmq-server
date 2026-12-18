@@ -332,21 +332,15 @@ public class MqttV5Test implements MqttCallback {
     MqttClient client = newConnectedClient(info);
     client.setCallback(this);
     clearRetained(client, retainedTopic);
-    client.subscribe(retainedTopic, 1);
 
+    byte[] lastPayload = "retain 2".getBytes(StandardCharsets.UTF_8);
     publishRetained(client, retainedTopic, 1, "retain 1".getBytes(StandardCharsets.UTF_8));
-    publishRetained(client, retainedTopic, 1, "retain 2".getBytes(StandardCharsets.UTF_8));
-
-    waitAtMost(() -> receivedMessagesSize() == 2);
-    MqttMessage lastMsg = receivedMessages.get(1);
-
-    client.unsubscribe(retainedTopic);
-    receivedMessages.clear();
+    publishRetained(client, retainedTopic, 1, lastPayload);
 
     client.subscribe(retainedTopic, 1);
     waitAtMost(() -> receivedMessagesSize() == 1);
     final MqttMessage retainedMsg = firstMessage();
-    assertThat(retainedMsg.getPayload()).isEqualTo(lastMsg.getPayload());
+    assertThat(retainedMsg.getPayload()).isEqualTo(lastPayload);
 
     disconnect(client);
   }
@@ -357,21 +351,16 @@ public class MqttV5Test implements MqttCallback {
     MqttClient client = newConnectedClient(info);
     client.setCallback(this);
     clearRetained(client, retainedTopic);
-    client.subscribe(retainedTopic, 1);
 
-    publishRetained(client, retainedTopic, 1, "retain 1".getBytes(StandardCharsets.UTF_8));
+    byte[] lastPayload = "retain 1".getBytes(StandardCharsets.UTF_8);
+    publishRetained(client, retainedTopic, 1, lastPayload);
 
-    waitAtMost(() -> receivedMessagesSize() == 1);
-    MqttMessage lastMsg = firstMessage();
-
-    client.unsubscribe(retainedTopic);
-    receivedMessages.clear();
     final int subscribeQoS = 0;
     client.subscribe(retainedTopic, subscribeQoS);
 
     waitAtMost(() -> receivedMessagesSize() == 1);
     final MqttMessage retainedMsg = firstMessage();
-    assertThat(retainedMsg.getPayload()).isEqualTo(lastMsg.getPayload());
+    assertThat(retainedMsg.getPayload()).isEqualTo(lastPayload);
     assertThat(retainedMsg.getQos()).isEqualTo(subscribeQoS);
 
     disconnect(client);
@@ -382,15 +371,8 @@ public class MqttV5Test implements MqttCallback {
       throws MqttException, InterruptedException {
     MqttClient client = newConnectedClient(info);
     client.setCallback(this);
-    clearRetained(client, retainedTopic);
-    client.subscribe(retainedTopic, 1);
-
     publishRetained(client, retainedTopic, 1, "retain 1".getBytes(StandardCharsets.UTF_8));
     publishRetained(client, retainedTopic, 1, "retain 2".getBytes(StandardCharsets.UTF_8));
-
-    waitAtMost(() -> receivedMessagesSize() == 2);
-    client.unsubscribe(retainedTopic);
-    receivedMessages.clear();
 
     clearRetained(client, retainedTopic);
     client.subscribe(retainedTopic, 1);

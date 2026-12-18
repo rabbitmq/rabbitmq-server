@@ -11,7 +11,7 @@
          handle_down/2, handle_queue_event/2,
          proto_version_tuple/1, throttle/2, format_status/1,
          remove_duplicate_client_id_connections/3,
-         update_trace/2, send_disconnect/2]).
+         update_trace/2, send_disconnect/2, resume_retained/2]).
 
 -ifdef(TEST).
 -export([get_vhost_username/1,
@@ -33,6 +33,13 @@
 -include_lib("rabbit/include/mc.hrl").
 -include("rabbit_mqtt.hrl").
 -include("rabbit_mqtt_packet.hrl").
+
+%% Subscription replays must retain the RETAIN flag regardless of Retain As Published.
+-define(ANN_MQTT_RETAINED, mqtt_retained).
+-define(RETAINED_PAGE_SIZE, 512).
+-define(MAX_RETAINED_WRITES, 32).
+%% Above the priority that quorum queues give messages without one.
+-define(RETAINED_PRIORITY, 5).
 
 -define(MAX_PERMISSION_CACHE_SIZE, 12).
 -define(CONSUMER_TAG, <<"mqtt">>).
@@ -71,7 +78,7 @@
          %% Did the client ever sent us a PUBLISH packet?
          published = false :: boolean(),
          ssl_login_name :: none | binary(),
-         retainer_pid :: pid(),
+         retainer_pid :: pid() | undefined,
          delivery_flow :: flow | noflow,
          trace_state :: rabbit_trace:state(),
          prefetch :: non_neg_integer(),
@@ -92,13 +99,22 @@
          msg_interceptor_ctx :: rabbit_msg_interceptor:context()
         }).
 
+-record(retained_replay, {filter :: topic_filter(),
+                          qos :: qos(),
+                          cursor = start :: rabbit_mqtt_retainer:continuation(),
+                          messages = [] :: [{topic(), mqtt_msg()}],
+                          remaining = infinity :: non_neg_integer() | infinity,
+                          retainer :: undefined | pid(),
+                          fetch :: undefined | reference(),
+                          metrics :: {rabbit_types:vhost(), Started :: integer()}}).
+
 -record(state,
         {cfg :: #cfg{},
          queue_states = rabbit_queue_type:init() :: rabbit_queue_type:state(),
          %% Packet IDs published to queues but not yet confirmed.
          unacked_client_pubs = rabbit_mqtt_confirms:init() :: rabbit_mqtt_confirms:state(),
          %% Packet IDs published to MQTT subscribers but not yet acknowledged.
-         unacked_server_pubs = #{} :: #{packet_id() => QueueMsgId :: non_neg_integer()},
+         unacked_server_pubs = #{} :: #{packet_id() => QueueMsgId :: rabbit_amqqueue:msg_id()},
          %% Packet ID of next PUBLISH packet (with QoS > 0) sent from server to client.
          %% (Not to be confused with packet IDs sent from client to server which can be the
          %% same IDs because client and server assign IDs independently of each other.)
@@ -111,7 +127,13 @@
          %% quorum queues and streams whose soft limit has been exceeded
          queues_soft_limit_exceeded = sets:new([{version, 2}]) :: sets:set(),
          qos0_messages_dropped = 0 :: non_neg_integer(),
-         topic_aliases = {#{}, #{}} :: topic_aliases()
+         topic_aliases = {#{}, #{}} :: topic_aliases(),
+         retained_replays = queue:new() :: queue:queue(#retained_replay{}),
+         retained_replay_pending = false :: boolean(),
+         retained_replay_alarms = sets:new([{version, 2}]) :: sets:set(rabbit_alarm:resource_alarm_source()),
+         %% Correlations of retained writes without a result, with the retainer that got them.
+         retained_writes = #{} :: #{term() => pid()},
+         retained_monitors = #{} :: #{pid() => reference()}
         }).
 
 -opaque state() :: #state{}.
@@ -207,6 +229,10 @@ process_connect(
         ok ?= check_user_connection_limit(Username),
         {ok, AuthzCtx} ?= check_vhost_access(VHost, User, ClientId, PeerIp),
         ok ?= check_user_loopback(Username, PeerIp),
+        Retainer = case rabbit_mqtt_retainer_sup:start_child_for_vhost(VHost) of
+                       Pid when is_pid(Pid) -> Pid;
+                       {error, _} -> undefined
+                   end,
         rabbit_core_metrics:auth_attempt_succeeded(PeerIp, Username, mqtt),
         ok = register_client_id(VHost, ClientId, CleanStart, WillProps),
         ok ?= fence(),
@@ -237,7 +263,7 @@ process_connect(
                           peer_port = PeerPort,
                           send_fun = SendFun,
                           exchange = Exchange,
-                          retainer_pid = rabbit_mqtt_retainer_sup:start_child_for_vhost(VHost),
+                          retainer_pid = Retainer,
                           vhost = VHost,
                           client_id = ClientId,
                           user_prop = maps:get('User-Property', ConnectProps, []),
@@ -490,80 +516,9 @@ process_request(?SUBSCRIBE,
                                  packet_id  = SubscribePktId,
                                  subscriptions = Subscriptions},
                    payload = undefined},
-                State0 = #state{cfg = #cfg{proto_ver = ProtoVer}}) ->
+                State) ->
     ?LOG_DEBUG("Received a SUBSCRIBE with subscription(s) ~p", [Subscriptions]),
-    DisconnectOnUnauthorized = rabbit_mqtt_util:env(disconnect_on_unauthorized),
-    {ResultRev, RetainedRev, State1} =
-    lists:foldl(
-      fun(_Subscription, {[{error, Reason} = E | _] = L, R, S})
-            when Reason =/= access_refused orelse
-                 Reason =:= access_refused andalso DisconnectOnUnauthorized ->
-              %% Once a subscription failed, mark all following subscriptions
-              %% as failed instead of creating bindings because we are going
-              %% to close the client connection anyway.
-              {[E | L], R, S};
-         (#mqtt_subscription{topic_filter = TopicFilter0,
-                             options = Opts0 = #mqtt_subscription_opts{
-                                                  qos = Qos0,
-                                                  retain_handling = RetainHandling}},
-          {L0, R0, S0}) ->
-              TopicFilter = subscription_key(TopicFilter0),
-              QoS = maybe_downgrade_qos(Qos0),
-              Opts = Opts0#mqtt_subscription_opts{qos = QoS},
-              L = [QoS | L0],
-              SubscriptionExists = maps:is_key(TopicFilter, S0#state.subscriptions),
-              SendRetained = case RetainHandling of
-                                 0 -> true;
-                                 1 -> not SubscriptionExists;
-                                 2 -> false
-                             end,
-              R = case SendRetained of
-                      true -> [{TopicFilter, QoS} | R0];
-                      false -> R0
-                  end,
-              case S0#state.subscriptions of
-                  #{TopicFilter := Opts} ->
-                      {L, R, S0};
-                  _ ->
-                      maybe
-                          {ok, Q} ?= ensure_queue(QoS, S0),
-                          QName = amqqueue:get_name(Q),
-                          BindingArgs = binding_args_for_proto_ver(ProtoVer, TopicFilter, Opts),
-                          ok ?= add_subscription(TopicFilter, BindingArgs, QName, S0),
-                          ok ?= maybe_delete_old_subscription(TopicFilter, Opts, S0),
-                          Subs = maps:put(TopicFilter, Opts, S0#state.subscriptions),
-                          S1 = S0#state{subscriptions = Subs},
-                          maybe_increment_consumer(S0, S1),
-                          case self_consumes(Q) of
-                              false ->
-                                  case consume(Q, QoS, S1) of
-                                      {ok, S2} ->
-                                          {L, R, S2};
-                                      {error, _} = E1 ->
-                                          {[E1 | L0], R, S1}
-                                  end;
-                              true ->
-                                  {L, R, S1}
-                          end
-                      else
-                          {error, _} = E2 -> {[E2 | L0], R0, S0}
-                      end
-              end
-      end, {[], [], State0}, Subscriptions),
-    ReasonCodesRev = subscribe_result_to_reason_codes(ResultRev, ProtoVer),
-    Reply = #mqtt_packet{fixed    = #mqtt_packet_fixed{type = ?SUBACK},
-                         variable = #mqtt_packet_suback{
-                                       packet_id = SubscribePktId,
-                                       reason_codes = lists:reverse(ReasonCodesRev)}},
-    _ = send(Reply, State1),
-    case hd(ResultRev) of
-        {error, Reason} when Reason =/= access_refused orelse
-                             Reason =:= access_refused andalso DisconnectOnUnauthorized ->
-            {error, subscribe_error, State1};
-        _ ->
-            State = send_retained_messages(lists:reverse(RetainedRev), State1),
-            {ok, State}
-    end;
+    subscribe_next(SubscribePktId, Subscriptions, [], State);
 
 process_request(?UNSUBSCRIBE,
                 #mqtt_packet{variable = #mqtt_packet_unsubscribe{packet_id  = PacketId,
@@ -582,7 +537,7 @@ process_request(?UNSUBSCRIBE,
                       case delete_subscription(
                              TopicFilter, BindingArgs, Opts#mqtt_subscription_opts.qos, S0) of
                           ok ->
-                              S = S0#state{subscriptions = Subs},
+                              S = cancel_retained_replays(TopicFilter, S0#state{subscriptions = Subs}),
                               maybe_decrement_consumer(S0, S),
                               {[?RC_SUCCESS | L], S};
                           {error, access_refused} ->
@@ -877,6 +832,76 @@ get_queue(QoS, State) ->
             Err
     end.
 
+subscribe_next(PacketId, [], Results, State) ->
+    finish_subscribe(PacketId, Results, State);
+subscribe_next(PacketId, [#mqtt_subscription{topic_filter = Filter0, options = Opts0} | Rest], Results, State0) ->
+    Filter = subscription_key(Filter0),
+    Opts = Opts0#mqtt_subscription_opts{qos = maybe_downgrade_qos(Opts0#mqtt_subscription_opts.qos)},
+    {Result, State} = subscribe_one(Filter, Opts, replay_requested(Filter, Opts, State0), State0),
+    Disconnect = rabbit_mqtt_util:env(disconnect_on_unauthorized),
+    case Result of
+        {error, Reason} when Reason =/= access_refused orelse Disconnect ->
+            {ok, State1} = finish_subscribe(PacketId, lists:duplicate(length(Rest), Result) ++ [Result | Results], State),
+            {error, subscribe_error, State1};
+        _ -> subscribe_next(PacketId, Rest, [Result | Results], State)
+    end.
+
+replay_requested(Filter, #mqtt_subscription_opts{retain_handling = Rh}, State) ->
+    Requested = case Rh of
+                    0 -> true;
+                    1 -> not maps:is_key(Filter, State#state.subscriptions);
+                    2 -> false
+                end,
+    case Requested andalso replay_limit() =/= 0 of
+        false -> false;
+        true ->
+            case binary:match(Filter, [<<"+">>, <<"#">>]) of
+                nomatch -> true;
+                _ -> rabbit_mqtt_retained_msg_store:wildcard_replay()
+            end
+    end.
+
+subscribe_one(Filter, Opts = #mqtt_subscription_opts{qos = QoS}, Replay, State0) ->
+    Result = case State0#state.subscriptions of
+        #{Filter := Opts} when Replay -> {ok, cancel_retained_replays(Filter, State0)};
+        #{Filter := Opts} -> {ok, State0};
+        _ ->
+            maybe
+                {ok, Q} ?= ensure_queue(QoS, State0),
+                QName = amqqueue:get_name(Q),
+                BindingArgs = binding_args_for_proto_ver(State0#state.cfg#cfg.proto_ver, Filter, Opts),
+                ok ?= add_subscription(Filter, BindingArgs, QName, State0),
+                ok ?= maybe_delete_old_subscription(Filter, Opts, State0),
+                Subs = maps:put(Filter, Opts, State0#state.subscriptions),
+                State1 = case is_map_key(Filter, State0#state.subscriptions) of
+                             true -> cancel_retained_replays(Filter, State0#state{subscriptions = Subs});
+                             false -> State0#state{subscriptions = Subs}
+                         end,
+                maybe_increment_consumer(State0, State1),
+                case self_consumes(Q) of
+                    false ->
+                        case consume(Q, QoS, State1) of
+                            {ok, _} = Success -> Success;
+                            {error, Reason} -> {error, Reason, State1}
+                        end;
+                    true -> {ok, State1}
+                end
+            else
+                {error, Failure} -> {error, Failure, State0}
+            end
+    end,
+    case Result of
+        {ok, State} -> {QoS, send_retained_messages(Filter, QoS, Replay, State)};
+        {error, Error, State} -> {{error, Error}, State}
+    end.
+
+finish_subscribe(PacketId, Results, State = #state{cfg = #cfg{proto_ver = ProtoVer}}) ->
+    Reply = #mqtt_packet{fixed = #mqtt_packet_fixed{type = ?SUBACK},
+                         variable = #mqtt_packet_suback{packet_id = PacketId,
+                             reason_codes = lists:reverse(subscribe_result_to_reason_codes(Results, ProtoVer))}},
+    _ = send(Reply, State),
+    {ok, State}.
+
 -spec subscribe_result_to_reason_codes(nonempty_list(qos() | {error, term()}),
                                        protocol_version_atom()) ->
     nonempty_list(reason_code()).
@@ -1022,54 +1047,218 @@ hand_off_to_retainer(RetainerPid, Topic0, Msg = #mqtt_msg{payload = Payload}) ->
             rabbit_mqtt_retainer:retain(RetainerPid, Topic, Msg)
     end.
 
--spec send_retained_messages([{topic_filter(), qos()}], state()) -> state().
-send_retained_messages(Subscriptions, State) ->
-    lists:foldl(fun({TopicFilter, Qos}, S) ->
-                        send_retained_message(TopicFilter, Qos, S)
-                end, State, Subscriptions).
+send_retained_messages(_Filter, _Qos, false, State) -> State;
+send_retained_messages(Filter, Qos, true, State = #state{cfg = #cfg{vhost = VHost},
+                                                    retained_replays = Replays}) ->
+    Replay = #retained_replay{filter = Filter, qos = Qos, remaining = replay_limit(),
+                              metrics = {VHost, erlang:monotonic_time(microsecond)}},
+    State#state{retained_replays = queue:in(Replay, Replays)}.
 
--spec send_retained_message(topic_filter(), qos(), state()) -> state().
-send_retained_message(TopicFilter, SubscribeQos,
-                      State0 = #state{packet_id = PacketId0,
-                                      cfg = #cfg{retainer_pid = RPid}}) ->
-    case rabbit_mqtt_retainer:fetch(RPid, TopicFilter) of
-        undefined ->
-            State0;
-        #mqtt_msg{qos = MsgQos,
-                  retain = Retain,
-                  payload = Payload,
-                  props = Props0} ->
-            Qos = effective_qos(MsgQos, SubscribeQos),
-            %% Wildcards are currently not supported when fetching retained
-            %% messages. Therefore, TopicFilter must be a topic name.
-            Props1 = maybe_add_subscription_ids(
-                       [TopicFilter], maps:remove('Will-Delay-Interval', Props0), State0),
-            {Topic, Props, State1} = process_topic_alias_outbound(TopicFilter, Props1, State0),
-            {PacketId, State} = case Qos of
-                                    ?QOS_0 ->
-                                        {undefined, State1};
-                                    ?QOS_1 ->
-                                        {PacketId0,
-                                         State1#state{packet_id = increment_packet_id(PacketId0)}}
-                                end,
-            Packet = #mqtt_packet{
-                        fixed = #mqtt_packet_fixed{
-                                   type = ?PUBLISH,
-                                   qos  = Qos,
-                                   dup  = false,
-                                   retain = Retain
-                                  },
-                        variable = #mqtt_packet_publish{
-                                      packet_id = PacketId,
-                                      topic_name = Topic,
-                                      props = Props
-                                     },
-                        payload = Payload},
-            case send(Packet, State) of
-                ok -> State;
-                {error, packet_too_large} -> State0
+replay_limit() ->
+    rabbit_mqtt_util:env(retained_message_store_replay_limit).
+
+-spec resume_retained(sets:set(rabbit_alarm:resource_alarm_source()), state()) -> state().
+resume_retained(Alarms, State) ->
+    resume_retained(State#state{retained_replay_alarms = Alarms}).
+
+resume_retained(State = #state{retained_replays = Replays}) ->
+    case queue:is_empty(Replays) of
+        true -> State;
+        false ->
+            case State#state.retained_replay_pending orelse
+                 (queue:get(Replays))#retained_replay.fetch =/= undefined orelse
+                 retained_replay_blocked(State) of
+                true -> State;
+                false ->
+                    gen_server:cast(self(), {queue_event, retained_replay, continue}),
+                    State#state{retained_replay_pending = true}
             end
     end.
+
+retained_replay_blocked(State = #state{retained_replay_alarms = Alarms,
+                                       retained_replays = Replays}) ->
+    sets:is_element(disk, Alarms) orelse
+    (sets:is_element(memory, Alarms) andalso replay_needs_fetch(queue:peek(Replays))) orelse
+    throttle(false, State).
+
+replay_needs_fetch({value, #retained_replay{messages = [], cursor = Cursor, remaining = Remaining}}) ->
+    Cursor =/= done andalso Remaining =/= 0;
+replay_needs_fetch(_) ->
+    false.
+
+continue_retained(State = #state{retained_replays = Replays,
+                                 subscriptions = Subs}) ->
+    case retained_replay_blocked(State) of
+        true -> {ok, State};
+        false ->
+            case queue:out(Replays) of
+                {empty, _} -> {ok, State};
+                {{value, Replay = #retained_replay{remaining = 0}}, Rest} ->
+                    finish_retained_replay(Replay, limited),
+                    {ok, resume_retained(State#state{retained_replays = Rest})};
+                {{value, Replay = #retained_replay{filter = Filter, qos = Qos}}, Rest} ->
+                    case {Subs, Replay#retained_replay.fetch} of
+                        {#{Filter := #mqtt_subscription_opts{qos = Qos}}, undefined} ->
+                            replay_page(Replay, Rest, State);
+                        {#{Filter := #mqtt_subscription_opts{qos = Qos}}, _} ->
+                            {ok, State};
+                        _ ->
+                            finish_retained_replay(Replay, cancelled),
+                            {ok, resume_retained(State#state{retained_replays = Rest})}
+                    end
+            end
+    end.
+
+replay_page(Replay = #retained_replay{cursor = done, messages = []}, Rest, State) ->
+    finish_replay_page(Replay, Rest, State);
+replay_page(Replay = #retained_replay{messages = []}, Rest, State0) ->
+    case replay_retainer(Replay, State0) of
+        {ok, RPid, State} -> fetch_replay_page(Replay#retained_replay{retainer = RPid}, Rest, State);
+        {error, Reason} -> retained_replay_failed(Reason, State0)
+    end;
+replay_page(Replay, Rest, State) ->
+    finish_replay_page(Replay, Rest, State).
+
+%% A continuation belongs to the retainer that returned it.
+replay_retainer(#retained_replay{retainer = undefined}, State0) ->
+    case ensure_retainer(true, State0) of
+        {ok, State = #state{cfg = #cfg{retainer_pid = RPid}}} -> {ok, RPid, State};
+        {error, _} = Error -> Error
+    end;
+replay_retainer(#retained_replay{retainer = RPid}, State) ->
+    {ok, RPid, State}.
+
+fetch_replay_page(Replay = #retained_replay{filter = Filter, cursor = Cursor, retainer = RPid,
+                                           remaining = Remaining}, Rest, State) ->
+    Limit = case Remaining of
+                infinity -> ?RETAINED_PAGE_SIZE;
+                _ -> min(?RETAINED_PAGE_SIZE, Remaining)
+            end,
+    case rabbit_mqtt_retainer:fetch_page(RPid, Filter, #{limit => Limit}, Cursor) of
+        {ok, Ref} ->
+            Replays = queue:in_r(Replay#retained_replay{fetch = Ref}, Rest),
+            {ok, monitor_retainer(RPid, State#state{retained_replays = Replays})};
+        {error, Reason} ->
+            retained_replay_failed(Reason, State)
+    end.
+
+retained_page(Ref, Result, State = #state{retained_replays = Replays}) ->
+    case queue:out(Replays) of
+        {{value, Replay = #retained_replay{fetch = Ref}}, Rest} ->
+            case Result of
+                {ok, Msgs, Next} ->
+                    Updated = Replay#retained_replay{cursor = Next, messages = Msgs, fetch = undefined},
+                    continue_retained(State#state{retained_replays = queue:in_r(Updated, Rest)});
+                {error, Reason} ->
+                    retained_replay_failed(Reason, State)
+            end;
+        _ -> {ok, State}
+    end.
+
+retained_replay_failed(Reason, State = #state{retained_replays = Replays}) ->
+    case queue:out(Replays) of
+        {{value, Replay = #retained_replay{qos = ?QOS_0, filter = Filter}}, Rest} ->
+            ?LOG_WARNING("Failed to replay MQTT retained messages for QoS 0 subscription ~ts: ~p",
+                         [Filter, Reason]),
+            replay_metric(Replay, error),
+            {ok, resume_retained(State#state{retained_replays = Rest})};
+        {{value, Replay}, Rest} ->
+            replay_metric(Replay, error),
+            ?LOG_ERROR("Failed to replay MQTT retained messages: ~p", [Reason]),
+            send_disconnect(?RC_IMPLEMENTATION_SPECIFIC_ERROR, State),
+            {error, {shutdown, {retained_replay_failed, Reason}}, State#state{retained_replays = Rest}}
+    end.
+
+finish_replay_page(Replay = #retained_replay{filter = Filter, qos = Qos,
+                                           messages = Msgs, remaining = Limit}, Rest,
+                   State0) ->
+    {Result, State, Count} = case replay_targets(Qos, Filter, Msgs, State0) of
+                                 {error, _} = Error -> {Error, State0, 0};
+                                 Qs -> enqueue_retained_messages(Qs, Msgs, Limit, State0, 0)
+                             end,
+    rabbit_mqtt_retained_metrics:increment(State#state.cfg#cfg.vhost, replay_messages_total, none, Count),
+    case Result of
+        {error, Reason} -> retained_replay_failed({queue_delivery, Reason}, State);
+        {ok, Remaining, LimitLeft} -> finish_replay_page(Replay, Rest, Remaining, LimitLeft, State)
+    end.
+
+finish_replay_page(Replay = #retained_replay{cursor = Cursor}, Rest, Remaining, LimitLeft, State) ->
+    Outcome = case {Cursor, Remaining, LimitLeft} of
+                  {done, [], _} -> completed;
+                  {_, _, 0} -> limited;
+                  _ -> continue
+              end,
+    Replays = case Outcome of
+                  continue -> queue:in_r(Replay#retained_replay{messages = Remaining, remaining = LimitLeft}, Rest);
+                  _ -> finish_retained_replay(Replay, Outcome), Rest
+              end,
+    {ok, resume_retained(State#state{retained_replays = Replays})}.
+
+replay_targets(_Qos, _Filter, [], _State) -> [];
+replay_targets(Qos, Filter, _Msgs, State) ->
+    QName = queue_name(Qos, State),
+    case rabbit_db_queue:get_targets([{QName, #{binding_keys => #{mqtt_to_amqp(Filter) => true}}}]) of
+        [] -> {error, {target_queue_not_found, QName}};
+        Qs -> Qs
+    end.
+
+enqueue_retained_messages(_Qs, Msgs, 0, State, Count) -> {{ok, Msgs, 0}, State, Count};
+enqueue_retained_messages(_Qs, [], Limit, State, Count) -> {{ok, [], Limit}, State, Count};
+enqueue_retained_messages(Qs, [{Topic, Msg} | Rest] = Msgs, Limit, State, Count) ->
+    case throttle(false, State) of
+        true -> {{ok, Msgs, Limit}, State, Count};
+        false ->
+            case rabbit_mqtt_retained_msg_store:expired(Msg) of
+                true -> enqueue_retained_messages(Qs, Rest, Limit, State, Count);
+                false ->
+                    case enqueue_retained_message(Qs, Topic, Msg, State) of
+                        {ok, State1} ->
+                            LimitLeft = case Limit of infinity -> infinity; _ -> Limit - 1 end,
+                            enqueue_retained_messages(Qs, Rest, LimitLeft, State1, Count + 1);
+                        {error, Reason, State1} ->
+                            {{error, Reason}, State1, Count}
+                    end
+            end
+    end.
+
+finish_retained_replay(#retained_replay{retainer = RPid, fetch = Ref} = Replay, Outcome) ->
+    replay_metric(Replay, Outcome),
+    case Ref of
+        undefined -> ok;
+        _ -> rabbit_mqtt_retainer:cancel_fetch(RPid, Ref)
+    end.
+
+cancel_retained_replays(Filter, State = #state{retained_replays = Replays0}) ->
+    Replays = queue:filter(fun(Replay = #retained_replay{filter = TopicFilter}) ->
+                                  case TopicFilter =:= Filter of
+                                      true -> finish_retained_replay(Replay, cancelled), false;
+                                      false -> true
+                                  end
+                          end, Replays0),
+    State#state{retained_replays = Replays}.
+
+enqueue_retained_message(Qs, Topic, MqttMsg,
+                      State0 = #state{cfg = #cfg{exchange = #resource{name = ExchangeNameBin},
+                                                 delivery_flow = Flow}}) ->
+    Anns = #{?ANN_EXCHANGE => ExchangeNameBin,
+             ?ANN_ROUTING_KEYS => [mqtt_to_amqp(Topic)],
+             ?ANN_MQTT_RETAINED => true,
+             ?ANN_PRIORITY => ?RETAINED_PRIORITY},
+    %% Reduce the interval before enqueueing; the queue accounts for subsequent waiting.
+    Props = maps:remove('Will-Delay-Interval', MqttMsg#mqtt_msg.props),
+    Msg = mc:init(mc_mqtt, reduce_expiry_interval(MqttMsg#mqtt_msg{topic = Topic, props = Props}),
+                  Anns, mc_env()),
+    deliver_to_queues(Msg, maps_put_truthy(flow, Flow, #{}), Qs, State0).
+
+reduce_expiry_interval(Msg = #mqtt_msg{props = Props =
+                                           #{'Message-Expiry-Interval' := Interval},
+                                       timestamp = Timestamp})
+  when is_integer(Interval) andalso is_integer(Timestamp) ->
+    Waited = os:system_time(second) - Timestamp,
+    Remaining = max(0, Interval - Waited),
+    Msg#mqtt_msg{props = Props#{'Message-Expiry-Interval' => Remaining}};
+reduce_expiry_interval(Msg) ->
+    Msg.
 
 clear_will_msg(#state{cfg = #cfg{vhost = Vhost,
                                  client_id = ClientId}} = State) ->
@@ -1557,15 +1746,23 @@ queue_owner(0) ->
 queue_owner(_) ->
     none.
 
-queue_args(_, 0) ->
+queue_args(?QOS_0, 0) ->
     [];
+queue_args(?QOS_1, 0) ->
+    classic_queue_args([]);
 queue_args(QoS, SessionExpiry) ->
     Args = queue_ttl_args(SessionExpiry),
     case {QoS, rabbit_mqtt_util:env(durable_queue_type)} of
         {?QOS_1, quorum} ->
             [{<<"x-queue-type">>, longstr, <<"quorum">>} | Args];
         _ ->
-            Args
+            classic_queue_args(Args)
+    end.
+
+classic_queue_args(Args) ->
+    case rabbit_mqtt_util:env(classic_queue_priorities) of
+        true -> [{<<"x-max-priority">>, byte, 1} | Args];
+        _ -> Args
     end.
 
 queue_ttl_args(infinity) ->
@@ -1736,8 +1933,7 @@ binding_action(ExchangeName, TopicFilter, QName, BindingArgs,
     BindingFun(Binding, Username).
 
 publish_to_queues(
-  #mqtt_msg{topic = Topic,
-            packet_id = PacketId} = MqttMsg,
+  #mqtt_msg{topic = Topic} = MqttMsg, Correlation,
   #state{cfg = #cfg{exchange = ExchangeName = #resource{name = ExchangeNameBin},
                     delivery_flow = Flow,
                     conn_name = ConnName,
@@ -1753,8 +1949,8 @@ publish_to_queues(
             QNames0 = rabbit_exchange:route(Exchange, Msg, #{return_binding_keys => true}),
             QNames = drop_local(QNames0, State),
             rabbit_trace:tap_in(Msg, QNames, ConnName, Username, TraceState),
-            Opts = maps_put_truthy(flow, Flow, maps_put_truthy(correlation, PacketId, #{})),
-            deliver_to_queues(Msg, Opts, QNames, State);
+            Opts = maps_put_truthy(flow, Flow, maps_put_truthy(correlation, Correlation, #{})),
+            deliver_to_queues(Msg, Opts, rabbit_db_queue:get_targets(QNames), State);
         {error, not_found} ->
             ?LOG_ERROR("~s not found", [rabbit_misc:rs(ExchangeName)]),
             {error, exchange_not_found, State}
@@ -1796,10 +1992,9 @@ drop_local(QNames, _) ->
 
 deliver_to_queues(Message,
                   Options,
-                  RoutedToQNames,
+                  Qs0,
                   State0 = #state{queue_states = QStates0,
                                   cfg = #cfg{proto_ver = ProtoVer}}) ->
-    Qs0 = rabbit_db_queue:get_targets(RoutedToQNames),
     Qs = rabbit_amqqueue:prepend_extra_bcc(Qs0),
     case rabbit_queue_type:deliver(Qs, Message, Options, QStates0) of
         {ok, QStates, Actions} ->
@@ -1811,7 +2006,7 @@ deliver_to_queues(Message,
             {ok, handle_queue_actions(Actions, State)};
         {error, Reason} ->
             Corr = maps:get(correlation, Options, undefined),
-            ?LOG_ERROR("Failed to deliver message with packet_id=~p to queues: ~p",
+            ?LOG_ERROR("Failed to deliver message with correlation=~p to queues: ~p",
                        [Corr, Reason]),
             {error, Reason, State0}
     end.
@@ -1826,19 +2021,22 @@ process_routing_confirm(#{correlation := ?WILL_MSG_QOS_1_CORRELATION},
     %% unroutable will message with QoS 1
     rabbit_global_counters:messages_unroutable_dropped(ProtoVer, 1),
     State;
-process_routing_confirm(#{correlation := PktId},
+process_routing_confirm(#{correlation := {PktId, _}},
                         [], State = #state{cfg = #cfg{proto_ver = ProtoVer}}) ->
     rabbit_global_counters:messages_unroutable_returned(ProtoVer, 1),
-    send_puback(PktId, ?RC_NO_MATCHING_SUBSCRIBERS, State),
+    case rabbit_mqtt_confirms:contains(PktId, State#state.unacked_client_pubs) of
+        true -> ok;
+        false -> send_puback(PktId, ?RC_NO_MATCHING_SUBSCRIBERS, State)
+    end,
     State;
 process_routing_confirm(#{correlation := ?WILL_MSG_QOS_1_CORRELATION},
                         [_|_], State) ->
     %% routable will message with QoS 1
     State;
-process_routing_confirm(#{correlation := PktId},
+process_routing_confirm(#{correlation := Corr},
                         Qs, State = #state{unacked_client_pubs = U0}) ->
     QNames = rabbit_amqqueue:queue_names(Qs),
-    U = rabbit_mqtt_confirms:insert(PktId, QNames, U0),
+    U = rabbit_mqtt_confirms:insert(Corr, QNames, U0),
     State#state{unacked_client_pubs = U};
 process_routing_confirm(#{}, _, State) ->
     State.
@@ -1910,7 +2108,10 @@ send_disconnect(_, _) ->
     ok.
 
 -spec terminate(boolean(), rabbit_event:event_props(), state()) -> ok.
-terminate(SendWill, Infos, State = #state{queue_states = QStates}) ->
+terminate(SendWill, Infos, State = #state{queue_states = QStates,
+                                         retained_replays = Replays}) ->
+    lists:foreach(fun(Replay) -> finish_retained_replay(Replay, cancelled) end,
+                  queue:to_list(Replays)),
     rabbit_queue_type:close(QStates),
     rabbit_core_metrics:connection_closed(self()),
     rabbit_event:notify(connection_closed, Infos),
@@ -2007,7 +2208,7 @@ maybe_send_will(
     end;
 maybe_send_will(true, State = #state{cfg = #cfg{will_msg = WillMsg = #mqtt_msg{topic = Topic},
                                                 client_id = ClientId}}) ->
-    case publish_to_queues_with_checks(WillMsg, State) of
+    case publish_to_queues_with_checks(WillMsg, State, will) of
         {ok, _} ->
             ?LOG_DEBUG("sent Will Message to topic ~s for MQTT client ID ~s",
                        [Topic, ClientId]);
@@ -2094,7 +2295,19 @@ handle_pre_hibernate() ->
     ok.
 
 -spec handle_down(term(), state()) ->
-    {ok, state()} | {error, Reason :: any()}.
+    {ok, state()} | {error, Reason :: any(), state()}.
+handle_down({{'DOWN', retainer}, _MRef, process, Pid, Reason},
+            State0 = #state{retained_writes = Writes, retained_monitors = Monitors}) ->
+    State = State0#state{retained_monitors = maps:remove(Pid, Monitors)},
+    Failed = [Corr || Corr := WritePid <- Writes, WritePid =:= Pid],
+    Result = lists:foldl(fun(Corr, {ok, S}) ->
+                                 handle_queue_event({queue_event, retained, {Corr, {error, retainer_down}}}, S);
+                            (_, Error) -> Error
+                         end, {ok, State}, Failed),
+    case Result of
+        {ok, State1} -> replay_retainer_down(Pid, Reason, State1);
+        Error -> Error
+    end;
 handle_down({{'DOWN', QName}, _MRef, process, QPid, Reason},
             State0 = #state{queue_states = QStates0,
                             unacked_client_pubs = U0}) ->
@@ -2106,7 +2319,7 @@ handle_down({{'DOWN', QName}, _MRef, process, QPid, Reason},
                 State ->
                     {ok, State}
             catch throw:consuming_queue_down ->
-                    {error, consuming_queue_down}
+                    {error, consuming_queue_down, State1}
             end;
         {eol, QStates1, QRef} ->
             {ConfirmPktIds, U} = rabbit_mqtt_confirms:remove_queue(QRef, U0),
@@ -2118,13 +2331,53 @@ handle_down({{'DOWN', QName}, _MRef, process, QPid, Reason},
                 State ->
                     {ok, State}
             catch throw:consuming_queue_down ->
-                    {error, consuming_queue_down}
+                    {error, consuming_queue_down, State}
             end
     end.
 
+replay_retainer_down(Pid, Reason, State = #state{retained_replays = Replays}) ->
+    case queue:peek(Replays) of
+        {value, #retained_replay{retainer = Pid, cursor = Cursor}} when Cursor =/= done ->
+            retained_replay_failed({retainer_down, Reason}, State);
+        _ -> {ok, State}
+    end.
+
 -spec handle_queue_event(
-        {queue_event, rabbit_amqqueue:name() | ?QUEUE_TYPE_QOS_0, term()}, state()) ->
+        {queue_event, rabbit_amqqueue:name() | ?QUEUE_TYPE_QOS_0 | retained | retained_replay, term()}, state()) ->
     {ok, state()} | {error, Reason :: any(), state()}.
+handle_queue_event({queue_event, retained, {{qos0, _} = Corr, _Result}}, State) ->
+    {ok, retained_write_finished(Corr, State)};
+handle_queue_event({queue_event, retained_replay, {page, Ref, Result}}, State) ->
+    retained_page(Ref, Result, State);
+handle_queue_event({queue_event, retained_replay, continue}, State) ->
+    continue_retained(State#state{retained_replay_pending = false});
+handle_queue_event({queue_event, retained, {{PktId, _} = Corr, Result}},
+                   State0 = #state{unacked_client_pubs = U0}) ->
+    State = retained_write_finished(Corr, State0),
+    case rabbit_mqtt_confirms:awaiting(Corr, retained, U0) of
+        false ->
+            {ok, State};
+        true when Result =:= ok ->
+            confirm_retained(Corr, State);
+        true when State#state.cfg#cfg.proto_ver =:= ?MQTT_PROTO_V5 ->
+            ReasonCode = case Result of
+                             {error, quota_exceeded} -> ?RC_QUOTA_EXCEEDED;
+                             {error, overloaded} -> ?RC_QUOTA_EXCEEDED;
+                             _ -> ?RC_IMPLEMENTATION_SPECIFIC_ERROR
+                         end,
+            {Rejected, U} = rabbit_mqtt_confirms:reject([Corr], U0),
+            send_puback(Rejected, ReasonCode, State),
+            {ok, State#state{unacked_client_pubs = U}};
+        %% MQTT 3.1.1 has no negative PUBACK. A resend would be rejected again,
+        %% so these publishes are acknowledged and the retainer logs the rejection.
+        true when Result =:= {error, quota_exceeded};
+                  Result =:= {error, overloaded} ->
+            confirm_retained(Corr, State);
+        true ->
+            ?LOG_ERROR("Failed to retain MQTT publish ~b: ~p", [PktId, Result]),
+            send_disconnect(?RC_IMPLEMENTATION_SPECIFIC_ERROR, State),
+            {error, {shutdown, {retained_store_failed, Result}}, State}
+    end;
 handle_queue_event({queue_event, ?QUEUE_TYPE_QOS_0, {eol, QName}},
                    State0) ->
     try handle_queue_down(QName, State0) of
@@ -2183,14 +2436,14 @@ handle_queue_actions(Actions, #state{} = State0) ->
     lists:foldl(
       fun ({deliver, ?CONSUMER_TAG, Ack, Msgs}, S) ->
               deliver_to_client(Msgs, Ack, S);
-          ({settled, QName, PktIds}, S = #state{unacked_client_pubs = U0}) ->
-              {ConfirmPktIds, U} = rabbit_mqtt_confirms:confirm(PktIds, QName, U0),
+          ({settled, QName, Correlations}, S = #state{unacked_client_pubs = U0}) ->
+              {ConfirmPktIds, U} = rabbit_mqtt_confirms:confirm(Correlations, QName, U0),
               send_puback(ConfirmPktIds, ?RC_SUCCESS, S),
               S#state{unacked_client_pubs = U};
-          ({rejected, _QName, Reason, PktIds},
+          ({rejected, _QName, Reason, Correlations},
            #state{unacked_client_pubs = U0,
                   cfg = #cfg{proto_ver = ProtoVer}} = S0) ->
-              {RejectPktIds, U} = rabbit_mqtt_confirms:reject(PktIds, U0),
+              {RejectPktIds, U} = rabbit_mqtt_confirms:reject(Correlations, U0),
               S = S0#state{unacked_client_pubs = U},
               %% Negative acks are supported only in MQTT v5. In MQTT v3 and v4 we ignore
               %% rejected messages since we can only (but must not) send a positive ack.
@@ -2279,7 +2532,8 @@ maybe_publish_to_client(
                            type = ?PUBLISH,
                            qos = QoS,
                            dup = Redelivered,
-                           retain = retain(Retain, MatchedTopicFilters, State)},
+                           retain = retained_delivery(Mc) orelse
+                                    retain(Retain, MatchedTopicFilters, State)},
                 variable = #mqtt_packet_publish{
                               packet_id = PacketId,
                               topic_name = Topic,
@@ -2319,6 +2573,9 @@ maybe_add_subscription_ids(TopicFilters, Props, #state{subscriptions = Subs}) ->
         [] -> Props;
         _ -> maps:put('Subscription-Identifier', Ids, Props)
     end.
+
+retained_delivery(Mc) ->
+    mc:get_annotation(?ANN_MQTT_RETAINED, Mc) =:= true.
 
 %% "Bit 3 of the Subscription Options represents the Retain As Published option.
 %% If 1, Application Messages forwarded using this subscription keep the RETAIN
@@ -2390,23 +2647,69 @@ trace_tap_out(Msg0 = {?QUEUE_TYPE_QOS_0, _, _, _, _},
 
 -spec publish_to_queues_with_checks(mqtt_msg(), state()) ->
     {ok, state()} | {error, any(), state()}.
-publish_to_queues_with_checks(#mqtt_msg{qos = QoS,
-                                        topic = Topic,
-                                        packet_id = PacketId,
-                                        retain = Retain} = Msg,
-                              #state{cfg = #cfg{exchange = Exchange,
-                                                retainer_pid = RPid}} = State) ->
+publish_to_queues_with_checks(Msg, State) -> publish_to_queues_with_checks(Msg, State, normal).
+
+publish_to_queues_with_checks(#mqtt_msg{retain = Retain} = Msg, State0, Mode) ->
+    case ensure_retainer(Retain, State0) of
+        {ok, State} -> publish_to_queues_with_retainer(Msg, State, Mode);
+        {error, Reason} when Mode =:= will ->
+            ?LOG_WARNING("Will Message to topic ~ts is not retained, "
+                         "MQTT retainer is not available: ~p", [Msg#mqtt_msg.topic, Reason]),
+            Cfg = State0#state.cfg,
+            publish_to_queues_with_retainer(
+              Msg, State0#state{cfg = Cfg#cfg{retainer_pid = undefined}}, Mode);
+        {error, Reason} ->
+            ?LOG_ERROR("MQTT retainer is not available: ~p", [Reason]),
+            send_disconnect(?RC_IMPLEMENTATION_SPECIFIC_ERROR, State0),
+            {error, retained_store_unavailable, State0}
+    end.
+
+ensure_retainer(false, State) -> {ok, State};
+ensure_retainer(true, #state{cfg = #cfg{vhost = VHost, retainer_pid = Current} = Cfg} = State) ->
+    case is_pid(Current) andalso is_process_alive(Current) of
+        true -> {ok, State};
+        false ->
+            case rabbit_mqtt_retainer:whereis(VHost) of
+                undefined -> {error, retainer_not_running};
+                Pid -> {ok, State#state{cfg = Cfg#cfg{retainer_pid = Pid}}}
+            end
+    end.
+
+publish_to_queues_with_retainer(#mqtt_msg{qos = QoS, topic = Topic, packet_id = PacketId,
+                                         retain = Retain} = Msg,
+                                #state{cfg = #cfg{exchange = Exchange,
+                                                  retainer_pid = RPid}} = State, Mode) ->
     case check_publish_permitted(Exchange, Topic, State) of
         ok ->
-            case publish_to_queues(Msg, State) of
-                {ok, _} = Ok ->
-                    case Retain of
-                        false ->
-                            ok;
-                        true ->
-                            hand_off_to_retainer(RPid, Topic, Msg)
+            Correlation = case PacketId of
+                              Id when is_integer(Id), Id > 0 -> {Id, make_ref()};
+                              _ -> PacketId
+                          end,
+            ConfirmRetained = Retain andalso is_tuple(Correlation),
+            State1 = case ConfirmRetained of
+                         true ->
+                             U = rabbit_mqtt_confirms:insert(Correlation, [retained], State#state.unacked_client_pubs),
+                             State#state{unacked_client_pubs = U};
+                         false -> State
+                     end,
+            case publish_to_queues(Msg, Correlation, State1) of
+                {ok, State2} ->
+                    State3 = case {Retain, Mode} of
+                        {false, _} -> State2;
+                        {true, will} when is_pid(RPid) ->
+                            hand_off_to_retainer(RPid, Topic, Msg), State2;
+                        {true, will} -> State2;
+                        {true, normal} ->
+                            StoredMsg = case Msg#mqtt_msg.payload of
+                                            <<>> -> undefined;
+                                            _ -> Msg
+                                        end,
+                            {_, Corr} = rabbit_mqtt_retainer:store(
+                                     RPid, subscription_key(Topic), StoredMsg, ConfirmRetained, Correlation),
+                            monitor_retainer(RPid, State2#state{
+                              retained_writes = (State2#state.retained_writes)#{Corr => RPid}})
                     end,
-                    Ok;
+                    {ok, State3};
                 Error ->
                     Error
             end;
@@ -2526,9 +2829,27 @@ is_socket_busy(Socket) ->
             false
     end.
 
+confirm_retained(Corr, State = #state{unacked_client_pubs = U0}) ->
+    {Confirmed, U} = rabbit_mqtt_confirms:confirm([Corr], retained, U0),
+    send_puback(Confirmed, ?RC_SUCCESS, State),
+    {ok, State#state{unacked_client_pubs = U}}.
+
+monitor_retainer(Pid, State = #state{retained_monitors = Monitors}) ->
+    case Monitors of
+        #{Pid := _} -> State;
+        _ ->
+            Ref = erlang:monitor(process, Pid, [{tag, {'DOWN', retainer}}]),
+            State#state{retained_monitors = Monitors#{Pid => Ref}}
+    end.
+
+retained_write_finished(Corr, State = #state{retained_writes = Writes}) ->
+    State#state{retained_writes = maps:remove(Corr, Writes)}.
+
 -spec throttle(boolean(), state()) -> boolean().
 throttle(Conserve, #state{queues_soft_limit_exceeded = QSLE,
+                          retained_writes = RetainedWrites,
                           cfg = #cfg{published = Published}}) ->
+    map_size(RetainedWrites) >= ?MAX_RETAINED_WRITES orelse
     Conserve andalso Published orelse
     not sets:is_empty(QSLE) orelse
     credit_flow:blocked().
@@ -2798,4 +3119,11 @@ mc_env() ->
             #{};
         MqttX ->
             #{mqtt_x => MqttX}
+    end.
+
+replay_metric(#retained_replay{metrics = {VHost, Started}}, Outcome) ->
+    rabbit_mqtt_retained_metrics:increment(VHost, replays_total, Outcome, 1),
+    case Outcome =:= completed orelse Outcome =:= limited of
+        true -> rabbit_mqtt_retained_metrics:observe(VHost, replay_duration_seconds, Started);
+        false -> ok
     end.
