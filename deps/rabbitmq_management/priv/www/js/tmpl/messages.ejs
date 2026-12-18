@@ -47,6 +47,13 @@
       <sub>Encoding: <%= fmt_string(msg.payload_encoding) %></sub>
     </th>
     <td>
+      <div class="copy-message" data-message="<%= fmt_escape_html0(JSON.stringify(msg)) %>">
+<% for (var key in COPY_FORMATS) { var copy_format = COPY_FORMATS[key];
+     if (copy_format.applies(msg)) { %>
+        <button onclick="copy_message(this, '<%= key %>')"><%= copy_format.label %></button>
+<%   }
+   } %>
+      </div>
       <pre class="msg-payload"><%= fmt_maybe_wrap(msg.payload, msg.payload_encoding) %></pre>
     </td>
   </tr>

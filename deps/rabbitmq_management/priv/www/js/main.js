@@ -1622,6 +1622,119 @@ function get_msgs(params0) {
         });
 }
 
+// The formats a message fetched by "Get messages" can be copied as. The
+// messages template renders one button per format that applies to a message,
+// so adding a format here is all it takes to offer it in the UI.
+var COPY_FORMATS = {
+    'payload': {
+        label:   'Copy payload',
+        applies: function(msg) { return true; },
+        render:  function(msg) { return msg.payload; }
+    },
+    'json': {
+        label:   'Copy JSON',
+        applies: function(msg) { return json_payload(msg) !== null; },
+        render:  function(msg) { return JSON.stringify(json_payload(msg), null, 2); }
+    },
+    'base64': {
+        label:   'Copy base64',
+        // A base64 payload is already base64 under 'payload'.
+        applies: function(msg) { return msg.payload_encoding != 'base64'; },
+        render:  function(msg) { return b64_encode_utf8(msg.payload); }
+    },
+    'message': {
+        label:   'Copy message',
+        applies: function(msg) { return true; },
+        render:  function(msg) { return JSON.stringify(message_envelope(msg), null, 2); }
+    }
+};
+
+// Copies a message fetched by "Get messages" to the clipboard. The message is
+// read back from the data-message attribute written by the messages template,
+// nothing is re-fetched and no queue state is touched.
+function copy_message(button, format) {
+    var msg = JSON.parse(button.parentNode.getAttribute('data-message'));
+    copy_to_clipboard(COPY_FORMATS[format].render(msg), function() {
+        flash_button(button, 'Copied!');
+    });
+}
+
+// The payload parsed as JSON, or null when it is not a JSON object or array.
+// A payload that is not JSON at all, or that is a bare number or string, gains
+// nothing from being pretty-printed and is left to the other formats.
+function json_payload(msg) {
+    try {
+        var parsed = JSON.parse(msg.payload);
+        return typeof parsed === 'object' ? parsed : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+// Everything the broker returned about the message, minus the queue depth it
+// reports alongside it, which is not part of the message itself.
+function message_envelope(msg) {
+    var envelope = {};
+    for (var key in msg) {
+        if (key != 'message_count') envelope[key] = msg[key];
+    }
+    return envelope;
+}
+
+// Briefly shows a different label on a button to confirm what it just did.
+function flash_button(button, label) {
+    var original = button.innerHTML;
+    button.innerHTML = label;
+    button.disabled = true;
+    setTimeout(function() {
+        button.innerHTML = original;
+        button.disabled = false;
+    }, 1500);
+}
+
+function copy_to_clipboard(text, on_copied) {
+    // The Clipboard API is only available in secure contexts, fall back to a
+    // hidden textarea when the UI is served over plain HTTP.
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(on_copied, function() {
+            if (copy_to_clipboard0(text)) on_copied();
+        });
+    } else {
+        if (copy_to_clipboard0(text)) on_copied();
+    }
+}
+
+function copy_to_clipboard0(text) {
+    var textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.left = '-1000px';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    var copied = false;
+    try {
+        copied = document.execCommand('copy');
+    } catch (e) {
+        copied = false;
+    }
+    document.body.removeChild(textarea);
+    return copied;
+}
+
+// btoa() only accepts code points below 256, so encode the payload as UTF-8
+// bytes first. Built one character at a time rather than with an apply/spread
+// so that large payloads cannot overflow the call stack.
+function b64_encode_utf8(str) {
+    var bytes = new TextEncoder().encode(str);
+    var binary = '';
+    for (var i = 0; i < bytes.length; i++) {
+        binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary);
+}
+
 function with_reqs(reqs, acc, fun) {
     if (keys(reqs).length > 0) {
         var key = keys(reqs)[0];

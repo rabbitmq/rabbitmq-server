@@ -339,6 +339,9 @@ input[type=submit]:hover, button:hover, a.button:hover {
 input[type=submit][disabled], button[disabled], a.button.disabled { pointer-events: none; background: var(--button-disabled-background-color); }
 input[type=submit][disabled]:hover, button[disabled]:hover, a.button.disabled { background: var(--button-disabled-hover-background-color); }
 
+.copy-message { margin: 0 0 5px 0; }
+.copy-message button { display: inline-block; padding: 3px 7px; margin: 0 5px 0 0; font-size: 0.9em; }
+
 h3 { padding: 0 0 2px 0; margin: 1em 0 1em 0; font-size: 1em; border-bottom: 1px solid var(--h3-bottom-border-color); font-weight: normal; }
 
 abbr { background: var(--abbr-background-color); padding: 2px 4px; border-radius: 5px; -moz-border-radius: 5px; border: none; cursor: default; text-decoration: none; }
