@@ -25,11 +25,13 @@
         ,list_queues_offline/1
         ,list_queues_online/1
         ,list_queues_stopped/1
+        ,dot_erlang_is_not_evaluated/1
         ]).
 
 all() ->
     [
-        {group, list_queues}
+        {group, list_queues},
+        dot_erlang_is_not_evaluated
     ].
 
 groups() ->
@@ -156,6 +158,16 @@ list_queues_stopped(Config) ->
         ReplicaStates = lists:usort([State|| [_Name, State] <- Listed]),
         ReplicaStates =:= [<<"down">>, <<"running">>, <<"stopped">>]
     end, 30_000).
+
+dot_erlang_is_not_evaluated(Config0) ->
+    Config = rabbit_ct_helpers:ensure_rabbitmqctl_cmd(Config0),
+    Home = ?config(priv_dir, Config),
+    ok = file:write_file(filename:join(Home, ".erlang"),
+                         <<"io:format(\"dot_erlang_evaluated~n\").\n">>),
+    {ok, Output} = rabbit_ct_helpers:exec(
+                     [?config(rabbitmqctl_cmd, Config), "version"],
+                     [{env, [{"HOME", Home}]}]),
+    ?assertEqual(nomatch, string:find(Output, "dot_erlang_evaluated")).
 
 %%----------------------------------------------------------------------------
 %% Helpers
