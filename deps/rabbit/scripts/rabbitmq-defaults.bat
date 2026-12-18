@@ -1,7 +1,7 @@
 @echo off
 
 set SASL_BOOT_FILE=start_sasl
-set CLEAN_BOOT_FILE=start_clean
+set CLEAN_BOOT_FILE=no_dot_erlang
 set BOOT_MODULE=rabbit
 
 if "!RABBITMQ_BASE!"=="" (
