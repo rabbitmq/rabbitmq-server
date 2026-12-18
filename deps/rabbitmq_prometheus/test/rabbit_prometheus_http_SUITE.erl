@@ -573,7 +573,12 @@ global_metrics_present_test(Config) ->
     ?assertEqual(match, re:run(Body, "^rabbitmq_global_messages_redelivered_total{", [{capture, none}, multiline])),
     ?assertEqual(match, re:run(Body, "^rabbitmq_global_messages_acknowledged_total{", [{capture, none}, multiline])),
     ?assertEqual(match, re:run(Body, "^rabbitmq_global_publishers{", [{capture, none}, multiline])),
-    ?assertEqual(match, re:run(Body, "^rabbitmq_global_consumers{", [{capture, none}, multiline])).
+    ?assertEqual(match, re:run(Body, "^rabbitmq_global_consumers{", [{capture, none}, multiline])),
+    ?assertEqual(match, re:run(Body, "^rabbitmq_global_transactions_declared_total{protocol=\"amqp10\"}", [{capture, none}, multiline])),
+    ?assertEqual(match, re:run(Body, "^rabbitmq_global_transactions_committed_total{protocol=\"amqp10\"}", [{capture, none}, multiline])),
+    ?assertEqual(match, re:run(Body, "^rabbitmq_global_transactions_rolled_back_total{protocol=\"amqp10\"}", [{capture, none}, multiline])),
+    ?assertEqual(match, re:run(Body, "^rabbitmq_global_transactions_failed_total{protocol=\"amqp10\"}", [{capture, none}, multiline])),
+    ?assertEqual(nomatch, re:run(Body, "^rabbitmq_global_transactions_declared_total{protocol=\"amqp091\"}", [{capture, none}, multiline])).
 
 message_size_metrics_present(Config) ->
     {_Headers, Body} = http_get_with_pal(Config, [], 200),

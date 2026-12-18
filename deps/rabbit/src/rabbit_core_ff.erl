@@ -284,6 +284,7 @@
                          {rabbit_khepri, queue_target_projection_v2_post_enable}}
      }}).
 
+%% Also gates AMQP 1.0 transactions.
 -rabbit_feature_flag(
    {'rabbitmq_5.0.0',
     #{desc          => "Allows rolling upgrades to 5.0.x",

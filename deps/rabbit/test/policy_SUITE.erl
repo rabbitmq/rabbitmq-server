@@ -37,6 +37,7 @@
          is_supported_operator_policy_max_in_memory_length/1,
          is_supported_operator_policy_max_in_memory_bytes/1,
          is_supported_operator_policy_delivery_limit/1,
+         is_supported_operator_policy_acquired_limit/1,
          is_supported_operator_policy_target_group_size/1,
          is_supported_operator_policy_overflow/1,
          policy_name_and_definition_limits/1,
@@ -70,6 +71,7 @@ all_tests() ->
      is_supported_operator_policy_max_in_memory_length,
      is_supported_operator_policy_max_in_memory_bytes,
      is_supported_operator_policy_delivery_limit,
+     is_supported_operator_policy_acquired_limit,
      is_supported_operator_policy_target_group_size,
      is_supported_operator_policy_overflow,
      policy_name_and_definition_limits,
@@ -319,6 +321,11 @@ is_supported_operator_policy_delivery_limit(Config) ->
     Value = 3,
     effective_operator_policy_per_queue_type(
       Config, <<"delivery-limit">>, Value, undefined, Value, undefined).
+
+is_supported_operator_policy_acquired_limit(Config) ->
+    Value = 3,
+    effective_operator_policy_per_queue_type(
+      Config, <<"acquired-limit">>, Value, undefined, Value, undefined).
 
 is_supported_operator_policy_target_group_size(Config) ->
     Value = 5,

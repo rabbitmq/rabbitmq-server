@@ -43,6 +43,7 @@ register() ->
                           {policy_validator, <<"queue-version">>},
                           {policy_validator, <<"overflow">>},
                           {policy_validator, <<"delivery-limit">>},
+                          {policy_validator, <<"acquired-limit">>},
                           {policy_validator, <<"max-age">>},
                           {policy_validator, <<"stream-max-segment-size-bytes">>},
                           {policy_validator, <<"stream-filter-size-bytes">>},
@@ -55,6 +56,7 @@ register() ->
                           {operator_policy_validator, <<"max-in-memory-length">>},
                           {operator_policy_validator, <<"max-in-memory-bytes">>},
                           {operator_policy_validator, <<"delivery-limit">>},
+                          {operator_policy_validator, <<"acquired-limit">>},
                           {operator_policy_validator, <<"queue-version">>},
                           {operator_policy_validator, <<"overflow">>},
                           {policy_merge_strategy, <<"expires">>},
@@ -64,6 +66,7 @@ register() ->
                           {policy_merge_strategy, <<"max-in-memory-length">>},
                           {policy_merge_strategy, <<"max-in-memory-bytes">>},
                           {policy_merge_strategy, <<"delivery-limit">>},
+                          {policy_merge_strategy, <<"acquired-limit">>},
                           {policy_merge_strategy, <<"queue-version">>},
                           {policy_merge_strategy, <<"overflow">>}]],
     ok.
@@ -177,6 +180,12 @@ validate_policy0(<<"delivery-limit">>, Value)
 validate_policy0(<<"delivery-limit">>, Value) ->
     {error, "~tp is not a valid delivery limit", [Value]};
 
+validate_policy0(<<"acquired-limit">>, Value)
+  when is_integer(Value), Value >= 0 ->
+    ok;
+validate_policy0(<<"acquired-limit">>, Value) ->
+    {error, "~tp is not a valid acquired limit", [Value]};
+
 validate_policy0(<<"max-age">>, Value) ->
     case rabbit_amqqueue:check_max_age(Value) of
         {error, _} ->
@@ -239,6 +248,8 @@ merge_policy_value(<<"delivery-limit">>, Val, OpVal) ->
             %% else choose the lower value
             min(Val, OpVal)
     end;
+merge_policy_value(<<"acquired-limit">>, Val, OpVal) ->
+    min(Val, OpVal);
 merge_policy_value(<<"queue-version">>, _Val, OpVal) ->
     OpVal;
 merge_policy_value(<<"overflow">>, _Val, OpVal) ->

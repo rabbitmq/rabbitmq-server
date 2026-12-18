@@ -42,7 +42,13 @@
                            MessageAnnotations :: #{amqp10_msg:annotations_key() => term()}
                            } |
                           received |
-                          released.
+                          released |
+                          {rejected, #'v1_0.error'{}} |
+                          %% outcome of a declare on a control link [4.5.5]
+                          {declared, TxnId :: binary()} |
+                          %% [4.5.6]
+                          {transactional_state, TxnId :: binary(),
+                           Outcome :: delivery_state() | undefined}.
 
 -type amqp_error() :: internal_error | not_found | unauthorized_access |
                       decode_error | resource_limit_exceeded |

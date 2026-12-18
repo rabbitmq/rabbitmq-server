@@ -9,7 +9,7 @@
 
 -export([new/0, max_active_priority/1, inactive/1, all/1, all/3, count/0,
          unacknowledged_message_count/0, add/9, remove/4, erase_ch/2,
-         deliver/5, record_ack/3, subtract_acks/3,
+         deliver/5, record_ack/3, subtract_acks/3, has_acks/3,
          possibly_unblock/3,
          resume_fun/0, notify_sent_fun/1, activate_limit_fun/0,
          drained/3, process_credit/5, get_link_state/2,
@@ -363,6 +363,29 @@ record_ack(ChPid, LimiterPid, AckTag) ->
     C = #cr{acktags = ChAckTags} = ch_record(ChPid, LimiterPid),
     update_ch_record(C#cr{acktags = ?QUEUE:in({AckTag, none}, ChAckTags)}),
     ok.
+
+%% Whether the deliveries are still unacknowledged by the consumer.
+-spec has_acks(ch(), rabbit_types:ctag(), [ack()]) -> boolean().
+has_acks(ChPid, CTag, AckTags) ->
+    case lookup_ch(ChPid) of
+        not_found ->
+            false;
+        #cr{acktags = ChAckTags} ->
+            find_acks(CTag, maps:from_keys(AckTags, ok), ChAckTags)
+    end.
+
+find_acks(_CTag, AckTags, _AckQ)
+  when map_size(AckTags) =:= 0 ->
+    true;
+find_acks(CTag, AckTags, AckQ) ->
+    case ?QUEUE:out(AckQ) of
+        {{value, {AckTag, CTag}}, QTail} ->
+            find_acks(CTag, maps:remove(AckTag, AckTags), QTail);
+        {{value, _}, QTail} ->
+            find_acks(CTag, AckTags, QTail);
+        {empty, _} ->
+            false
+    end.
 
 -spec subtract_acks(ch(), [ack()], state()) ->
                            'not_found' | 'unchanged' |

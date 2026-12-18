@@ -1,5 +1,32 @@
 -define(NUM_PROTOCOL_COUNTERS, 8).
 
+%% AMQP 1.0 transaction counters, registered as extra protocol counters of amqp10.
+-define(TXN_DECLARED, ?NUM_PROTOCOL_COUNTERS + 1).
+-define(TXN_COMMITTED, ?NUM_PROTOCOL_COUNTERS + 2).
+-define(TXN_ROLLED_BACK, ?NUM_PROTOCOL_COUNTERS + 3).
+-define(TXN_FAILED, ?NUM_PROTOCOL_COUNTERS + 4).
+
+-define(AMQP10_TXN_COUNTERS,
+        [
+         {
+          transactions_declared_total, ?TXN_DECLARED, counter,
+          "Total number of transactions declared"
+         },
+         {
+          transactions_committed_total, ?TXN_COMMITTED, counter,
+          "Total number of transactions committed"
+         },
+         {
+          transactions_rolled_back_total, ?TXN_ROLLED_BACK, counter,
+          "Total number of transactions rolled back by the client, or because the "
+          "control link or session ended while they were open"
+         },
+         {
+          transactions_failed_total, ?TXN_FAILED, counter,
+          "Total number of transactions whose commit was rejected"
+         }
+        ]).
+
 %% Dead Letter counters:
 %%
 %% The following two counters are mutually exclusive because

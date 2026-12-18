@@ -20,6 +20,7 @@ var KNOWN_ARGS = {'alternate-exchange':        {'short': 'AE',  'type': 'string'
                   'x-max-length':              {'short': 'Lim', 'type': 'int'},
                   'x-max-length-bytes':        {'short': 'Lim B', 'type': 'int'},
                   'x-delivery-limit':          {'short': 'DlL', 'type': 'int'},
+                  'x-acquired-limit':          {'short': 'AcL', 'type': 'int'},
                   'x-overflow':                {'short': 'Ovfl', 'type': 'string'},
                   'x-dead-letter-exchange':    {'short': 'DLX', 'type': 'string'},
                   'x-dead-letter-routing-key': {'short': 'DLK', 'type': 'string'},
@@ -218,6 +219,9 @@ var HELP = {
     'delivery-limit':
       'The number of allowed unsuccessful delivery attempts. Once a message has been delivered unsuccessfully more than this many times it will be dropped or dead-lettered, depending on the queue configuration. The default is always 20. A value of -1 sets the limit to "unlimited".',
 
+    'acquired-limit':
+      'The number of times a message can be returned to the queue for any reason, such as a requeue, a consumer timeout or a consumer that goes away. Once a message has been returned more than this many times it will be dropped or dead-lettered, depending on the queue configuration. Unlimited by default.',
+
     'exchange-auto-delete':
       'If yes, the exchange will delete itself after at least one queue or exchange has been bound to this one, and then all queues or exchanges have been unbound.',
 
@@ -317,8 +321,24 @@ var HELP = {
     'queue-dead-lettered':
       'Applies to messages dead-lettered with dead-letter-strategy <code>at-least-once</code>.',
 
+    'queue-pending-transactions':
+      'Number of local transactions or XA branches for which this queue holds pending work, ' +
+      'including open and prepared transactions. A committed transaction remains pending here ' +
+      'until this queue applies its outcome. Each XA branch is counted separately.',
+
+    'queue-pending-posts':
+      'Messages held by this queue for transactional posting. They are not available to consumers. ' +
+      'The queue applies these posts on commit and discards them on rollback.',
+
+    'queue-pending-retirements':
+      'Delivered messages whose transactional outcome, such as acceptance, rejection or release, ' +
+      'has not yet been applied. The queue applies the outcome on commit and cancels it on rollback.',
+
     'queue-delivery-limit':
       'The maximum number of failed delivery attempts before the message is dead-lettered (if configured) or dropped.',
+
+    'queue-acquired-limit':
+      'The maximum number of times a message can be returned to the queue before it is dead-lettered (if configured) or dropped.',
 
     'queue-message-body-bytes':
       '<p>The sum total of the sizes of the message bodies in this queue. This only counts message bodies; it does not include message properties (including headers) or metadata used by the queue.</p><p>Note that some messages can be in memory and on disk at the same time.</p><p>For classic queues, if a message larger than <code>queue_index_embed_msgs_below</code> (4KB by default) is routed to multiple queues, its body will be stored only once and shared between queues. The value shown here does not take this optimization into account.</p>',

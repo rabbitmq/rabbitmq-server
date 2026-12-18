@@ -10,7 +10,7 @@
 -include_lib("rabbit_common/include/rabbit_framing.hrl").
 -include_lib("rabbit_common/include/rabbit.hrl").
 
--define(MACHINE_VERSION, 9).
+-define(MACHINE_VERSION, 10).
 
 %%%===================================================================
 %%% Common Test callbacks
@@ -86,7 +86,8 @@ all_tests() ->
      two_nodes_same_otp_version,
      two_nodes_different_otp_version,
      ingress_bytes_by_node_accumulation,
-     deferral_claims
+     deferral_claims,
+     transactions
     ].
 
 groups() ->
@@ -772,16 +773,44 @@ snapshots(_Config) ->
     run_proper(
       fun () ->
               ?FORALL({Length, Bytes, SingleActiveConsumer,
-                       DeliveryLimit, Overflow, DeadLetterHandler},
-                      frequency([{10, {0, 0, false, 0, drop_head, undefined}},
+                       DeliveryLimit, AcquiredLimit, Overflow, DeadLetterHandler},
+                      frequency([{10, {0, 0, false, 0, undefined, drop_head, undefined}},
                                  {5, {oneof([range(1, 10), undefined]),
                                       oneof([range(1, 1000), undefined]),
                                       boolean(),
                                       oneof([range(1, 3), undefined]),
+                                      oneof([range(0, 3), undefined]),
                                       oneof([drop_head, reject_publish]),
                                       oneof([undefined,
                                              {at_most_once, {?MODULE, banana, []}}])
                                      }}]),
+                      begin
+                          Config0 = config(?FUNCTION_NAME,
+                                           Length,
+                                           Bytes,
+                                           SingleActiveConsumer,
+                                           DeliveryLimit,
+                                           Overflow,
+                                           DeadLetterHandler),
+                          Config = Config0#{acquired_limit => AcquiredLimit},
+                          ?FORALL(O, ?LET(Ops, log_gen(256), expand(Ops, Config)),
+                                  collect({log_size, length(O)},
+                                          snapshots_prop(Config, O)))
+                      end)
+      end, [], 256).
+
+transactions(_Config) ->
+    meck:expect(rabbit_feature_flags, is_enabled, fun (_) -> true end),
+    Size = 256,
+    run_proper(
+      fun () ->
+              ?FORALL({Length, Bytes, SingleActiveConsumer, DeliveryLimit, Overflow},
+                      frequency([{10, {0, 0, false, 0, drop_head}},
+                                 {5, {oneof([range(1, 10), undefined]),
+                                      oneof([range(1, 1000), undefined]),
+                                      boolean(),
+                                      oneof([range(1, 3), undefined]),
+                                      oneof([drop_head, reject_publish])}}]),
                       begin
                           Config = config(?FUNCTION_NAME,
                                           Length,
@@ -789,33 +818,36 @@ snapshots(_Config) ->
                                           SingleActiveConsumer,
                                           DeliveryLimit,
                                           Overflow,
-                                          DeadLetterHandler),
-                          ?FORALL(O, ?LET(Ops, log_gen(256), expand(Ops, Config)),
+                                          {at_most_once, {?MODULE, banana, []}}),
+                          ?FORALL(O, ?LET(Ops, log_gen_txn(Size), expand(Ops, Config)),
                                   collect({log_size, length(O)},
-                                          snapshots_prop(Config, O)))
+                                          transactions_prop(Config, O)))
                       end)
-      end, [], 256).
+      end, [], Size).
 
 snapshots_dlx(_Config) ->
     meck:expect(rabbit_feature_flags, is_enabled, fun (_) -> true end),
     Size = 256,
     run_proper(
       fun () ->
-              ?FORALL({Length, Bytes, SingleActiveConsumer, DeliveryLimit},
-                      frequency([{10, {0, 0, false, 0}},
+              ?FORALL({Length, Bytes, SingleActiveConsumer, DeliveryLimit,
+                       AcquiredLimit},
+                      frequency([{10, {0, 0, false, 0, undefined}},
                                  {5, {oneof([range(1, 10), undefined]),
                                       oneof([range(1, 1000), undefined]),
                                       boolean(),
-                                      oneof([range(1, 1000), undefined])
+                                      oneof([range(1, 1000), undefined]),
+                                      oneof([range(0, 3), undefined])
                                      }}]),
                       begin
-                          Config = config(?FUNCTION_NAME,
-                                          Length,
-                                          Bytes,
-                                          SingleActiveConsumer,
-                                          DeliveryLimit,
-                                          reject_publish,
-                                          at_least_once),
+                          Config0 = config(?FUNCTION_NAME,
+                                           Length,
+                                           Bytes,
+                                           SingleActiveConsumer,
+                                           DeliveryLimit,
+                                           reject_publish,
+                                           at_least_once),
+                          Config = Config0#{acquired_limit => AcquiredLimit},
                           ?FORALL(O, ?LET(Ops, log_gen_dlx(Size), expand(Ops, Config)),
                                   collect({log_size, length(O)},
                                           snapshots_prop(Config, O)))
@@ -880,19 +912,21 @@ messages_total(_Config) ->
     Size = 256,
     run_proper(
       fun () ->
-              ?FORALL({Length, Bytes, DeliveryLimit, SingleActive},
-                      frequency([{5, {undefined, undefined, undefined, false}},
+              ?FORALL({Length, Bytes, DeliveryLimit, AcquiredLimit, SingleActive},
+                      frequency([{5, {undefined, undefined, undefined, undefined, false}},
                                  {5, {oneof([range(1, 10), undefined]),
                                       oneof([range(1, 1000), undefined]),
                                       oneof([range(1, 3), undefined]),
+                                      oneof([range(0, 3), undefined]),
                                       oneof([true, false])
                                      }}]),
                       begin
-                          Config  = config(?FUNCTION_NAME,
+                          Config0 = config(?FUNCTION_NAME,
                                            Length,
                                            Bytes,
                                            SingleActive,
                                            DeliveryLimit),
+                          Config = Config0#{acquired_limit => AcquiredLimit},
                       ?FORALL(O, ?LET(Ops, log_gen(Size), expand(Ops, Config)),
                               collect({log_size, length(O)},
                                       messages_total_prop(Config, O)))
@@ -1651,27 +1685,37 @@ messages_total_prop(Conf, Commands) ->
 
 messages_total_invariant() ->
     fun(#rabbit_fifo{messages = M,
+                     service_queue = SQ,
                      consumers = C,
                      returns = R,
                      dlx = #rabbit_fifo_dlx{discards = D,
-                                            consumer = DlxCon}} = S) ->
+                                            consumer = DlxCon},
+                     txns = #txns{by_owner = ByOwner}} = S) ->
             Base = rabbit_fifo_pq:len(M) + lqueue:len(R),
             Tot0 = maps:fold(fun (_, #consumer{checked_out = Ch}, Acc) ->
                                      Acc + map_size(Ch)
                             end, Base, C),
             Tot1 = Tot0 + lqueue:len(D),
-            Tot = case DlxCon of
-                      undefined ->
-                          Tot1;
-                      #dlx_consumer{checked_out = DlxChecked} ->
-                          Tot1 + map_size(DlxChecked)
-                  end,
+            Tot2 = case DlxCon of
+                       undefined ->
+                           Tot1;
+                       #dlx_consumer{checked_out = DlxChecked} ->
+                           Tot1 + map_size(DlxChecked)
+                   end,
+            %% messages with a pending settlement whose consumer was removed
+            Tot = maps:fold(fun(_, #pending_txn{orphans = Orphans}, Acc) ->
+                                    Acc + length(Orphans)
+                            end, Tot2, ByOwner),
             QTot = rabbit_fifo:query_messages_total(S),
-            case Tot == QTot of
-                true -> true;
-                false ->
+            SQKeys = [K || {_, K} <- priority_queue:to_list(SQ)],
+            case {Tot == QTot, length(SQKeys) == length(lists:usort(SQKeys))} of
+                {true, true} -> true;
+                {false, _} ->
                     ct:pal("message invariant failed Expected ~b Got ~b",
                            [Tot, QTot]),
+                    false;
+                {_, false} ->
+                    ct:pal("service queue has duplicate keys: ~tp", [SQKeys]),
                     false
             end
     end.
@@ -1722,8 +1766,8 @@ valid_simple_prefetch(_, _, _, _, _) ->
     true.
 
 upgrade_prop(Conf, Commands) ->
-    FromVersion = 8,
-    ToVersion = 9,
+    FromVersion = 9,
+    ToVersion = 10,
     FromMod = rabbit_fifo:which_module(FromVersion),
     ToMod = rabbit_fifo:which_module(ToVersion),
     Indexes = lists:seq(1, length(Commands)),
@@ -1791,6 +1835,93 @@ dump_generated(Conf, Commands) ->
     ct:pal("Commands: ~tp~nConf~tp~n", [Commands, Conf]),
     true.
 
+transactions_prop(Conf, Commands) ->
+    Indexes = lists:seq(1, length(Commands)),
+    Entries = lists:zip(Indexes, Commands),
+    Unlimited = maps:get(max_length, Conf) =:= undefined andalso
+                maps:get(max_bytes, Conf) =:= undefined,
+    try lists:foldl(fun(Entry, Acc) -> txn_step(Unlimited, Entry, Acc) end,
+                    {test_init(Conf), []}, Entries) of
+        _ -> true
+    catch
+        Err ->
+            ct:pal("Commands: ~tp~nConf~tp~n", [Commands, Conf]),
+            ct:pal("Err: ~tp~n", [Err]),
+            false
+    end.
+
+%% Takes a snapshot after every command. Ra then keeps only the live indexes,
+%% so a later command must not read the body of any other Raft index.
+txn_step(Unlimited, {Idx, Entry}, {S0, Retained0}) ->
+    {Meta, Cmd} = case Entry of
+                      {M, C} when is_map(M) -> {maps:merge(meta(Idx), M), C};
+                      _ -> {meta(Idx), Entry}
+                  end,
+    {S, Effs} = case rabbit_fifo:apply(Meta, Cmd, S0) of
+                    {S1, _, E} -> {S1, lists:flatten([E])};
+                    {S1, _} -> {S1, []}
+                end,
+    MessagesTotal = messages_total_invariant(),
+    case MessagesTotal(S) andalso live_indexes_invariant(S) of
+        true -> ok;
+        false -> throw({invariant, Idx, Cmd})
+    end,
+    Available = ordsets:add_element(Idx, Retained0),
+    case [Read || Eff <- Effs,
+                  Read <- read_indexes(Eff),
+                  not ordsets:is_element(Read, Available)] of
+        [] -> ok;
+        Truncated -> throw({truncated, Idx, Cmd, Truncated})
+    end,
+    {ra_seq, Seq} = rabbit_fifo:live_indexes(S),
+    Live = ordsets:from_list(ra_seq:expand(Seq)),
+    ok = check_discharge(Unlimited, Cmd, S0, Live),
+    {S, ordsets:intersection(Available, Live)}.
+
+read_indexes({log, Idxs, _}) -> Idxs;
+read_indexes({log, Idxs, _, _}) -> Idxs;
+read_indexes({log_ext, Idxs, _, _}) -> Idxs;
+read_indexes(_) -> [].
+
+%% An abort drops the pending enqueues. A commit makes them available, unless
+%% a length limit drops them straight away.
+check_discharge(Unlimited, Cmd, #rabbit_fifo{txns = #txns{owners = Owners,
+                                                          by_owner = ByOwner}},
+                Live) ->
+    case rabbit_fifo:txn_command(Cmd) of
+        {discharge, TxnId} when is_map_key(TxnId, Owners) ->
+            #{TxnId := Owner} = Owners,
+            #{Owner := #pending_txn{enqueues = Enqs}} = ByOwner,
+            EnqIdxs = [element(1, Enq) || Enq <- Enqs],
+            NumLive = length([I || I <- EnqIdxs, ordsets:is_element(I, Live)]),
+            IsCommit = Cmd =:= rabbit_fifo:make_tx_discharge(TxnId, commit),
+            case {IsCommit, NumLive} of
+                {true, _} when not Unlimited -> ok;
+                {true, N} when N =:= length(EnqIdxs) -> ok;
+                {false, 0} -> ok;
+                _ -> throw({discharge, TxnId, IsCommit, EnqIdxs, Live})
+            end;
+        _ ->
+            ok
+    end.
+
+%% Ra requires the live indexes to be ordered. Every message in the queue,
+%% including a pending transactional enqueue, holds one Raft index.
+live_indexes_invariant(S) ->
+    {ra_seq, Seq} = rabbit_fifo:live_indexes(S),
+    Idxs = ra_seq:expand(Seq),
+    #{num_pending_txn_posts := NumPending} = rabbit_fifo:overview(S),
+    Expected = rabbit_fifo:query_messages_total(S) + NumPending,
+    case Seq =:= ra_seq:from_list(Idxs) andalso
+         length(Idxs) =:= Expected of
+        true ->
+            true;
+        false ->
+            ct:pal("live indexes invariant failed: ~w, expected ~b indexes",
+                   [Seq, Expected]),
+            false
+    end.
+
 snapshots_prop(Conf, Commands) ->
     try run_snapshot_test(Conf, Commands) of
         _ -> true
@@ -1819,6 +1950,37 @@ log_gen(Size) ->
                                            {2, requeue}])}},
                           {2, checkout_gen(oneof(CPids))},
                           {1, checkout_cancel_gen(oneof(CPids))},
+                          {1, down_gen(oneof(EPids ++ CPids))},
+                          {1, nodeup_gen(Nodes)},
+                          {1, purge}
+                         ]))))).
+
+log_gen_txn(Size) ->
+    Nodes = [node(),
+             fakenode@fake,
+             fakenode@fake2
+            ],
+    ?LET(EPids, vector(2, pid_gen(Nodes)),
+         ?LET(CPids, vector(2, pid_gen(Nodes)),
+              resize(Size,
+                     list(
+                       frequency(
+                         [{10, enqueue_gen(oneof(EPids))},
+                          {10, txn_enqueue_gen(oneof(EPids))},
+                          {4, txn_discharge_gen(oneof(EPids ++ CPids))},
+                          {30, {input_event,
+                                frequency([{10, settle},
+                                           {2, return},
+                                           {2, discard},
+                                           {2, requeue}])}},
+                          {10, {input_event,
+                                {txn, frequency([{10, settle},
+                                                 {2, return},
+                                                 {2, discard},
+                                                 {2, {modify, boolean(), boolean()}}])}}},
+                          {2, checkout_gen(oneof(CPids))},
+                          {1, checkout_cancel_gen(oneof(CPids))},
+                          {1, {disconnected_timeout, oneof(CPids)}},
                           {1, down_gen(oneof(EPids ++ CPids))},
                           {1, nodeup_gen(Nodes)},
                           {1, purge}
@@ -2020,6 +2182,12 @@ enqueue_gen(Pid) ->
 enqueue_gen(Pid, _Enq, _Del) ->
     ?LET(E, {enqueue, Pid, enqueue, msg_gen()}, E).
 
+txn_enqueue_gen(Pid) ->
+    ?LET(E, {txn_enqueue, Pid, msg_gen()}, E).
+
+txn_discharge_gen(Pid) ->
+    ?LET(E, {txn_discharge, Pid, oneof([commit, abort])}, E).
+
 msg_gen() ->
     ?LET(Bin, binary(),
          mc:prepare(
@@ -2056,6 +2224,8 @@ checkout_gen(Pid) ->
             log = [] :: list(),
             down = #{} :: #{pid() => noproc | noconnection},
             enq_cmds = #{} :: #{ra:index() => rabbit_fifo:enqueue()},
+            %% the pending transaction of each enqueuer
+            txns = #{} :: #{pid() => binary()},
             is_v4 = false :: boolean()
            }).
 
@@ -2119,6 +2289,38 @@ handle_op({enqueue, Pid, When, Data},
                         enq_body_fun = {EnqSt, Fun}}
             end
     end;
+handle_op({txn_enqueue, Pid, Data},
+          #t{enqueuers = Enqs0,
+             enq_body_fun = {EnqSt0, Fun},
+             down = Down,
+             txns = Txns} = T) ->
+    case Down of
+        #{Pid := _} ->
+            T;
+        _ ->
+            %% Transactional and non-transactional enqueues share the sequence.
+            Enqs = maps:update_with(Pid, fun (Seq) -> Seq + 1 end, 1, Enqs0),
+            MsgSeq = maps:get(Pid, Enqs),
+            {EnqSt, Msg} = Fun({EnqSt0, Data}),
+            TxnId = case Txns of
+                        #{Pid := Id} ->
+                            Id;
+                        _ ->
+                            integer_to_binary(erlang:unique_integer([positive]))
+                    end,
+            Cmd = rabbit_fifo:make_tx(TxnId, rabbit_fifo:make_enqueue(Pid, MsgSeq, Msg)),
+            do_apply({#{reply_mode => {notify, MsgSeq, Pid}}, Cmd},
+                     T#t{enqueuers = Enqs,
+                         enq_body_fun = {EnqSt, Fun},
+                         txns = Txns#{Pid => TxnId}})
+    end;
+handle_op({txn_discharge, Pid, Outcome}, #t{txns = Txns0} = T) ->
+    case maps:take(Pid, Txns0) of
+        {TxnId, Txns} ->
+            do_apply(rabbit_fifo:make_tx_discharge(TxnId, Outcome), T#t{txns = Txns});
+        error ->
+            T
+    end;
 handle_op({checkout, Pid, cancel}, #t{consumers  = Cons0} = T) ->
     case maps:keys(
            maps:filter(fun ({_, P}, _) when P == Pid -> true;
@@ -2175,6 +2377,33 @@ handle_op({claim, Pid, Token}, #t{consumers = Cons} = T) ->
         _ ->
             T
     end;
+handle_op({input_event, {txn, Settlement}} = Op,
+          #t{effects = Effs,
+             consumers = Cons,
+             is_v4 = IsV4,
+             txns = Txns} = T) ->
+    case queue:out(Effs) of
+        {{value, {settle, {_, Pid} = CId, MsgIds}}, Q} ->
+            CKey = case maps:get(CId, Cons, undefined) of
+                       K when is_integer(K) andalso IsV4 ->
+                           K;
+                       _ ->
+                           CId
+                   end,
+            Cmd = settlement_cmd(Settlement, CKey, MsgIds),
+            %% The consumer process owns the transaction.
+            TxnId = case Txns of
+                        #{Pid := Id} ->
+                            Id;
+                        _ ->
+                            integer_to_binary(erlang:unique_integer([positive]))
+                    end,
+            do_apply({#{reply_mode => {notify, 0, Pid}}, rabbit_fifo:make_tx(TxnId, Cmd)},
+                     T#t{effects = Q,
+                         txns = Txns#{Pid => TxnId}});
+        _ ->
+            handle_op(setelement(2, Op, Settlement), T)
+    end;
 handle_op({input_event, requeue}, #t{effects = Effs} = T) ->
     %% this simulates certain settlements arriving out of order
     case queue:out(Effs) of
@@ -2209,14 +2438,7 @@ handle_op({input_event, Settlement}, #t{effects = Effs,
                        _ ->
                            CId
                    end,
-            Cmd = case Settlement of
-                      settle ->
-                          rabbit_fifo:make_settle(CKey, MsgIds);
-                      return ->
-                          rabbit_fifo:make_return(CKey, MsgIds);
-                      discard ->
-                          rabbit_fifo:make_discard(CKey, MsgIds)
-                  end,
+            Cmd = settlement_cmd(Settlement, CKey, MsgIds),
             do_apply(Cmd, T#t{effects = Q});
         {{value, {enqueue, Pid, _, _} = Cmd}, Q} ->
             case maps:is_key(Pid, Down) of
@@ -2233,6 +2455,18 @@ handle_op({input_event, Settlement}, #t{effects = Effs,
         _ ->
             T
     end;
+handle_op({disconnected_timeout, Pid}, #t{consumers = Cons,
+                                           is_v4 = IsV4} = T) ->
+    case [{CId, K} || {{_, P} = CId, K} <- maps:to_list(Cons), P =:= Pid] of
+        [{CId, K} | _] ->
+            CKey = case is_integer(K) andalso IsV4 of
+                       true -> K;
+                       false -> CId
+                   end,
+            do_apply({timeout, {consumer_disconnected_timeout, CKey}}, T);
+        [] ->
+            T
+    end;
 handle_op(purge, T) ->
     do_apply(rabbit_fifo:make_purge(), T);
 handle_op({update_config, Changes}, #t{config = Conf} = T) ->
@@ -2244,11 +2478,17 @@ handle_op({checkout_dlx, Prefetch},
     do_apply(Cmd, T).
 
 
-do_apply(Cmd, #t{effects = Effs,
-                 index = Index, state = S0,
-                 down = Down,
-                 enq_cmds = EnqCmds0,
-                 log = Log} = T) ->
+do_apply(Entry, #t{effects = Effs,
+                   index = Index, state = S0,
+                   down = Down,
+                   enq_cmds = EnqCmds0,
+                   log = Log} = T) ->
+    {Meta, Cmd} = case Entry of
+                      {M, C} when is_map(M) ->
+                          {maps:merge(meta(Index), M), C};
+                      _ ->
+                          {meta(Index), Entry}
+                  end,
     case Cmd of
         {enqueue, Pid, _, _Msg} when is_map_key(Pid, Down) ->
             %% down
@@ -2258,10 +2498,15 @@ do_apply(Cmd, #t{effects = Effs,
                           {enqueue, _Pid, _, _Msg} ->
                               EnqCmds0#{Index => Cmd};
                           _ ->
-                              EnqCmds0
+                              case rabbit_fifo:txn_command(Cmd) of
+                                  {enqueue, _} ->
+                                      EnqCmds0#{Index => Cmd};
+                                  _ ->
+                                      EnqCmds0
+                              end
                       end,
 
-            {St, Effects} = case rabbit_fifo:apply(meta(Index), Cmd, S0) of
+            {St, Effects} = case rabbit_fifo:apply(Meta, Cmd, S0) of
                                 {S, _, E} when is_list(E) ->
                                     {S, E};
                                 {S, _, E} ->
@@ -2274,8 +2519,17 @@ do_apply(Cmd, #t{effects = Effs,
                 index = Index + 1,
                 enq_cmds = EnqCmds,
                 effects = enq_effs(Effects, Effs, EnqCmds),
-                log = [Cmd | Log]}
+                log = [Entry | Log]}
     end.
+
+settlement_cmd(settle, CKey, MsgIds) ->
+    rabbit_fifo:make_settle(CKey, MsgIds);
+settlement_cmd(return, CKey, MsgIds) ->
+    rabbit_fifo:make_return(CKey, MsgIds);
+settlement_cmd(discard, CKey, MsgIds) ->
+    rabbit_fifo:make_discard(CKey, MsgIds);
+settlement_cmd({modify, DelFailed, Undel}, CKey, MsgIds) ->
+    rabbit_fifo:make_modify(CKey, MsgIds, DelFailed, Undel, #{}).
 
 enq_effs([], Q, _) -> Q;
 enq_effs([{send_msg, P, {delivery, CTag, Msgs}, _Opts} | Rem], Q, Cmds) ->
