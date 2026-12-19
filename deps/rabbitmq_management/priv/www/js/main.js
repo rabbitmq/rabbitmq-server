@@ -2212,6 +2212,17 @@ function is_stream(queue) {
     return get_queue_type(queue) === "stream";
 }
 
+function is_mqtt_protocol(protocol) {
+    return typeof protocol === 'string' &&
+        (protocol.startsWith('MQTT ') || protocol.startsWith('Web MQTT '));
+}
+
+function is_feature_flag_enabled(name) {
+    return JSON.parse(sync_get('/feature-flags') || '[]').some(function(feature_flag) {
+        return feature_flag.name === name && feature_flag.state === 'enabled';
+    });
+}
+
 function is_classic(queue) {
     return get_queue_type(queue) === "classic";
 }

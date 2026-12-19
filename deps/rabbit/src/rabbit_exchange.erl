@@ -28,7 +28,10 @@
 -type name() :: rabbit_types:exchange_name().
 -type type() :: rabbit_types:exchange_type().
 -type route_opts() :: #{return_binding_keys => boolean()}.
--type route_infos() :: #{binding_keys => #{rabbit_types:binding_key() => true}}.
+-type route_infos() :: #{binding_keys => #{rabbit_types:binding_key() => true},
+                         %% Set by exchange types for destinations that
+                         %% are not stored in the database.
+                         target => amqqueue:target()}.
 -type route_return() :: list(rabbit_amqqueue:name() |
                              {rabbit_amqqueue:name(), route_infos()}).
 
@@ -404,7 +407,7 @@ info_all(VHostPath, Items, Ref, AggregatorPid) ->
       AggregatorPid, Ref, fun(X) -> info(X, Items) end, list(VHostPath)).
 
 -spec route(rabbit_types:exchange(), mc:state()) ->
-    [rabbit_amqqueue:name()].
+    route_return().
 route(Exchange, Message) ->
     route(Exchange, Message, #{}).
 
@@ -422,14 +425,20 @@ route(X = #exchange{name = XName,
                     decorators = Decorators},
       Message, Opts) ->
     Decs = rabbit_exchange_decorator:select(route, Decorators),
-    QNamesToBKeys = route1(Message, Decs, Opts, {[X], XName, #{}}),
+    QNames = route1(Message, Decs, Opts, {[X], XName, #{}}),
     case Opts of
         #{return_binding_keys := true} ->
-            maps:fold(fun(QName, BindingKeys, L) ->
-                              [{QName, #{binding_keys => BindingKeys}} | L]
-                      end, [], QNamesToBKeys);
+            maps:fold(fun(QName, #{} = BindingKeys, L) ->
+                              [{QName, #{binding_keys => BindingKeys}} | L];
+                         (QName, Target, L) ->
+                              [{QName, #{target => Target}} | L]
+                      end, [], QNames);
         _ ->
-            maps:keys(QNamesToBKeys)
+            maps:fold(fun(QName, #{}, L) ->
+                              [QName | L];
+                         (QName, Target, L) ->
+                              [{QName, #{target => Target}} | L]
+                      end, [], QNames)
     end.
 
 route1(_, _, _, {[], _, QNames}) ->
@@ -482,6 +491,9 @@ process_route(#resource{kind = queue} = QName,
                  #{} -> QNames0#{QName => #{}}
              end,
     {WorkList, SeenXs, QNames};
+process_route({#resource{kind = queue} = QName, #{target := Target}},
+              {WorkList, SeenXs, QNames}) ->
+    {WorkList, SeenXs, QNames#{QName => Target}};
 process_route({#resource{kind = queue} = QName, BindingKey},
               {WorkList, SeenXs, QNames0})
   when is_binary(BindingKey) ->

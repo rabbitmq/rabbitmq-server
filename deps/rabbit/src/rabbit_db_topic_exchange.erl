@@ -43,9 +43,7 @@ match(#resource{virtual_host = VHost, name = XName} = X, RoutingKey, Opts) ->
                        _ -> {root, XSrc}
                    end,
             try
-                {_Seen, Acc} = trie_match(XSrc, TrieTab, BindingTab, Root,
-                                          Words, BKeys, 0, {no_memo, []}),
-                Acc
+                rabbit_topic_trie:match(TrieTab, BindingTab, XSrc, Root, Words, BKeys)
             catch
                 error:badarg ->
                     []
@@ -71,129 +69,6 @@ split_topic_key_binary(RoutingKey) ->
             P
     end,
     binary:split(RoutingKey, Pattern, [global]).
-
-%% ==============================================================
-%% Trie-based routing
-%%
-%% Uses two ETS tables:
-%%
-%% 1. Trie edges table (set): {Key, ChildNodeId, ChildCount}
-%%    Key = {XSrc, ParentNodeId, Word}
-%%    Navigation: ets:lookup_element/4 for O(1) edge traversal.
-%%
-%% 2. Leaf bindings table (ordered_set): {{NodeId, BindingKey, Dest}}
-%%    Collection: ets:next/2 probes for fanout 0-2 (fast path), then
-%%    ets:select/2 with a partially bound key for fanout > 2 (does an
-%%    O(log N) seek followed by O(F) range scan).
-%%
-%% Routing walks the trie (branching on literal word, <<"*">>, <<"#">>)
-%% then collects destinations from the bindings table at each matching
-%% leaf. This is O(depth * 3) for the trie walk, plus O(log N) per
-%% leaf for fanout 0-2, or O(log N + F) per leaf for fanout F > 2.
-%% ==============================================================
-
-%% With two or more '#' edges on the path, the walk can reach the same
-%% {node, remaining words} state many times, and the number of such repeats
-%% grows combinatorially with the routing key length. Seen states are
-%% therefore recorded and skipped. Hashes counts the '#' edges taken so far;
-%% with fewer than two, states cannot repeat and no bookkeeping is done.
-trie_match(XSrc, TrieTab, BindTab, Node, Words, BKeys, Hashes, State)
-  when Hashes < 2 ->
-    trie_match1(XSrc, TrieTab, BindTab, Node, Words, BKeys, Hashes, State);
-trie_match(XSrc, TrieTab, BindTab, Node, Words, BKeys, Hashes, {no_memo, Acc}) ->
-    trie_match(XSrc, TrieTab, BindTab, Node, Words, BKeys, Hashes, {#{}, Acc});
-trie_match(XSrc, TrieTab, BindTab, Node, Words, BKeys, Hashes, {Seen, Acc} = State) ->
-    case Seen of
-        #{{Node, Words} := _} ->
-            State;
-        _ ->
-            trie_match1(XSrc, TrieTab, BindTab, Node, Words, BKeys, Hashes,
-                        {Seen#{{Node, Words} => []}, Acc})
-    end.
-
-trie_match1(XSrc, TrieTab, BindTab, Node, [], BKeys, Hashes, {Seen, Acc0}) ->
-    Acc1 = trie_bindings(BindTab, Node, BKeys, Acc0),
-    trie_match_try(XSrc, TrieTab, BindTab, Node, <<"#">>,
-                   fun trie_match_skip_any/8,
-                   [], BKeys, Hashes + 1, {Seen, Acc1});
-trie_match1(XSrc, TrieTab, BindTab, Node, [W | RestW] = Words, BKeys, Hashes, State0) ->
-    State1 = trie_match_try(XSrc, TrieTab, BindTab, Node, W,
-                            fun trie_match/8,
-                            RestW, BKeys, Hashes, State0),
-    State2 = trie_match_try(XSrc, TrieTab, BindTab, Node, <<"*">>,
-                            fun trie_match/8,
-                            RestW, BKeys, Hashes, State1),
-    trie_match_try(XSrc, TrieTab, BindTab, Node, <<"#">>,
-                   fun trie_match_skip_any/8,
-                   Words, BKeys, Hashes + 1, State2).
-
-trie_match_try(XSrc, TrieTab, BindTab, Node, Word, MatchFun, RestW, BKeys, Hashes,
-               State) ->
-    case ets:lookup_element(TrieTab, {XSrc, Node, Word}, 2, undefined) of
-        undefined ->
-            State;
-        NextNode ->
-            MatchFun(XSrc, TrieTab, BindTab, NextNode, RestW, BKeys, Hashes, State)
-    end.
-
-trie_match_skip_any(XSrc, TrieTab, BindTab, Node, [], BKeys, Hashes, State) ->
-    trie_match(XSrc, TrieTab, BindTab, Node, [], BKeys, Hashes, State);
-trie_match_skip_any(XSrc, TrieTab, BindTab, Node, [_ | RestW] = Words, BKeys,
-                    Hashes, State) ->
-    trie_match_skip_any(
-      XSrc, TrieTab, BindTab, Node, RestW, BKeys, Hashes,
-      trie_match(XSrc, TrieTab, BindTab, Node, Words, BKeys, Hashes, State)).
-
-%% Collect all destinations bound at the given trie node.
-%%
-%% Uses ets:next/2 for up to two elements (fast path for the common
-%% fanout 0-2 cases), then switches to ets:select/2 when fanout > 2.
-%%
-%% ets:select/2 occurs the expensive match spec compilation overhead.
-%% For larger fanouts, the cost for compiling the match spec amortises.
-%% ets:select/2 occurs an O(log N) seek followed by an O(F) range scan,
-%% which is cheaper than F individual ets:next/2 calls
-%% (each O(log N) due to CATree fresh-stack allocation).
-trie_bindings(BindingTab, NodeId, BKeys, Acc) ->
-    StartKey = {NodeId, <<>>, {}},
-    case ets:next(BindingTab, StartKey) of
-        {NodeId, BKey1, Dest1} = Key1 ->
-            case ets:next(BindingTab, Key1) of
-                {NodeId, BKey2, Dest2} = Key2 ->
-                    case ets:next(BindingTab, Key2) of
-                        {NodeId, _, _} ->
-                            collect_select(BindingTab, NodeId, BKeys, Acc);
-                        _ ->
-                            Acc1 = collect_binding(Dest1, BKey1, BKeys, Acc),
-                            collect_binding(Dest2, BKey2, BKeys, Acc1)
-                    end;
-                _ ->
-                    collect_binding(Dest1, BKey1, BKeys, Acc)
-            end;
-        _ ->
-            Acc
-    end.
-
-collect_binding(#resource{kind = queue} = Dest, BindingKey, true, Acc) ->
-    [{Dest, BindingKey} | Acc];
-collect_binding(Dest, _BindingKey, _ReturnBindingKeys, Acc) ->
-    [Dest | Acc].
-
-collect_select(BindingTab, NodeId, false, Acc) ->
-    Dests = ets:select(BindingTab,
-                       [{{{NodeId, '_', '$1'}}, [], ['$1']}]),
-    Dests ++ Acc;
-collect_select(BindingTab, NodeId, true, Acc) ->
-    DestsAndBKeys = ets:select(BindingTab,
-                               [{{{NodeId, '$1', '$2'}}, [], [{{'$2', '$1'}}]}]),
-    format_dest_bkeys(DestsAndBKeys, Acc).
-
-format_dest_bkeys([], Acc) ->
-    Acc;
-format_dest_bkeys([{#resource{kind = queue} = Dest, BKey} | Rest], Acc) ->
-    format_dest_bkeys(Rest, [{Dest, BKey} | Acc]);
-format_dest_bkeys([{Dest, _BKey} | Rest], Acc) ->
-    format_dest_bkeys(Rest, [Dest | Acc]).
 
 %% ==============================================================
 %% Old v3 Khepri topic graph.

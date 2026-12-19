@@ -31,14 +31,29 @@
 all() ->
     [
      {group, v4},
-     {group, v5}
+     {group, v5},
+     {group, qos0_registry_disabled}
     ].
 
 groups() ->
     [
      {v4, [], sub_groups()},
-     {v5, [], sub_groups()}
+     {v5, [], sub_groups()},
+     {qos0_registry_disabled, [],
+      [{v4, [], qos0_registry_disabled_sub_groups()},
+       {v5, [], qos0_registry_disabled_sub_groups()}]}
     ].
+
+%% Test cases with QoS 0 subscriptions of clean sessions, which use QoS 0 queues
+%% when the registry is disabled.
+qos0_registry_disabled_sub_groups() ->
+    [{client_id_propagation, [], [client_id_propagation]},
+     {authz, [],
+      [queue_bind_permission,
+       queue_consume_permission,
+       queue_declare_permission,
+       topic_read_permission]},
+     {limit, [], [vhost_queue_limit]}].
 
 sub_groups() ->
     [{anonymous_ssl_user, [shuffle],
@@ -152,6 +167,8 @@ init_per_group(G, Config)
   when G =:= v4;
        G =:= v5 ->
     rabbit_ct_helpers:set_config(Config, {mqtt_version, G});
+init_per_group(qos0_registry_disabled, Config) ->
+    rabbit_ct_helpers:merge_app_env(Config, {rabbitmq_mqtt, [{qos0_registry, false}]});
 init_per_group(authz, Config0) ->
     User = <<"mqtt-user">>,
     Password = <<"mqtt-password">>,
@@ -212,7 +229,8 @@ init_per_group(Group, Config) ->
 
 end_per_group(G, Config)
   when G =:= v4;
-       G =:= v5 ->
+       G =:= v5;
+       G =:= qos0_registry_disabled ->
     Config;
 end_per_group(_, Config) ->
     rabbit_ct_helpers:run_teardown_steps(Config,
@@ -815,8 +833,7 @@ queue_bind_permission(Config) ->
     ["MQTT resource access refused: write access to queue "
      "'mqtt-subscription-mqtt-userqos0' in vhost 'mqtt-vhost' "
      "refused for user 'mqtt-user'",
-     "Failed to add binding between exchange 'amq.topic' in vhost 'mqtt-vhost' and queue "
-     "'mqtt-subscription-mqtt-userqos0' in vhost 'mqtt-vhost' for topic filter test/topic: access_refused"
+     subscribe_failed_log(Config)
     ],
     test_subscribe_permissions_combination(<<".*">>, <<"">>, <<".*">>, Config, ExpectedLogs).
 
@@ -1374,8 +1391,7 @@ topic_read_permission(Config) ->
              [?FAIL_IF_CRASH_LOG,
               {["MQTT topic access refused: read access to topic 'test.topic' in exchange "
                 "'amq.topic' in vhost 'mqtt-vhost' refused for user 'mqtt-user'",
-                "Failed to add binding between exchange 'amq.topic' in vhost 'mqtt-vhost' and queue "
-                "'mqtt-subscription-mqtt-userqos0' in vhost 'mqtt-vhost' for topic filter test/topic: access_refused"
+                subscribe_failed_log(Config)
                ],
                fun () -> stop end}
              ]),
@@ -1535,6 +1551,10 @@ open_mqtt_connection(Config, Opts) ->
     C.
 
 test_subscribe_permissions_combination(PermConf, PermWrite, PermRead, Config, ExtraLogChecks) ->
+    %% Earlier test cases, also of other groups on the same node, can leave
+    %% topic permissions behind.
+    ok = rpc(Config, 0, rabbit_auth_backend_internal, clear_topic_permissions,
+             [?config(mqtt_user, Config), ?config(mqtt_vhost, Config), <<"acting-user">>]),
     rabbit_ct_broker_helpers:set_permissions(Config,
                                              ?config(mqtt_user, Config),
                                              ?config(mqtt_vhost, Config),
@@ -1640,7 +1660,12 @@ count_connections_per_vhost(Config)  ->
 
 
 vhost_queue_limit(Config) ->
-    ok = rabbit_ct_broker_helpers:set_vhost_limit(Config, 0, <<"/">>, max_queues, 1),
+    %% QoS 0 subscriptions in the registry don't count towards the limit.
+    MaxQueues = case util:qos0_registry_enabled(Config) of
+                    true -> 0;
+                    false -> 1
+                end,
+    ok = rabbit_ct_broker_helpers:set_vhost_limit(Config, 0, <<"/">>, max_queues, MaxQueues),
     {ok, C} = connect_anonymous(Config),
     {ok, _} = emqtt:connect(C),
     process_flag(trap_exit, true),
@@ -1751,6 +1776,16 @@ suback_error_code(ReasonCode, Config) ->
             ?SUBACK_FAILURE;
         v5 ->
             ReasonCode
+    end.
+
+subscribe_failed_log(Config) ->
+    case util:qos0_registry_enabled(Config) of
+        true ->
+            "Failed to add QoS 0 subscription to exchange 'amq.topic' in vhost 'mqtt-vhost' "
+            "for topic filter test/topic: access_refused";
+        false ->
+            "Failed to add binding between exchange 'amq.topic' in vhost 'mqtt-vhost' and queue "
+            "'mqtt-subscription-mqtt-userqos0' in vhost 'mqtt-vhost' for topic filter test/topic: access_refused"
     end.
 
 wait_log(Config, Clauses) ->

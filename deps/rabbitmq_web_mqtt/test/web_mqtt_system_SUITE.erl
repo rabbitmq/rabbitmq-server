@@ -152,7 +152,7 @@ pipelined_packet_cleanup(Config) ->
         ok = rabbit_ct_broker_helpers:rpc(Config, meck, expect,
                                           [rabbit_mqtt_processor, process_packet, FailPing]),
         Data = <<(rabbit_ws_test_util:mqtt_3_1_1_connect_packet())/binary,
-                 (packet_fragment_SUITE:subscribe_packet(1, 4))/binary,
+                 (subscribe_qos1_packet())/binary,
                  (packet_fragment_SUITE:pingreq_packet())/binary>>,
         lists:foreach(fun(Transport) -> assert_pipelined_packet_cleanup(Transport, Data, Config) end,
                       [tcp, websocket])
@@ -170,8 +170,12 @@ assert_pipelined_packet_cleanup(Transport, Data, Config) ->
     eventually(?_assertEqual({false, false, false},
                              rabbit_ct_broker_helpers:rpc(Config, ?MODULE, session_state, [Reader]))).
 
+subscribe_qos1_packet() ->
+    Body = <<1:16, 1:16, "a", 1>>,
+    <<?SUBSCRIBE:4, 2:4, (byte_size(Body)), Body/binary>>.
+
 session_state(Reader) ->
-    QName = rabbit_misc:r(<<"/">>, queue, rabbit_mqtt_util:queue_name_bin(<<"TestConsumer">>, 0)),
+    QName = rabbit_misc:r(<<"/">>, queue, rabbit_mqtt_util:queue_name_bin(<<"TestConsumer">>, 1)),
     Exchange = rabbit_misc:r(<<"/">>, exchange, <<"amq.topic">>),
     Tracked = rabbit_connection_tracking:list_of_user(<<"guest">>),
     {rabbit_amqqueue:exists(QName),

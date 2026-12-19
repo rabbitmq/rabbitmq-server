@@ -2298,15 +2298,11 @@ deliver_to_queues(XName,
                 fine ->
                     ?INCR_STATS(exchange_stats, XName, 1, publish),
                     lists:foreach(
-                      fun(#resource{name = QNameBin} = QName) ->
-                              case rabbit_volatile_queue:is(QNameBin) of
-                                  true ->
-                                      ok;
-                                  false ->
-                                      ?INCR_STATS(queue_exchange_stats,
-                                                  {QName, XName}, 1, publish)
-                              end
-                      end, QueueNames);
+                      fun({Q, RouteInfos}) when is_map(RouteInfos) ->
+                              incr_queue_exchange_stats(Q, XName);
+                         (Q) ->
+                              incr_queue_exchange_stats(Q, XName)
+                      end, Qs);
                 _ ->
                     ok
             end,
@@ -2326,6 +2322,18 @@ deliver_to_queues(XName,
               resource_error,
               "failed to deliver message: ~tp",
               [Reason])
+    end.
+
+%% Volatile queues and destinations with route data are not stored in the
+%% database.
+incr_queue_exchange_stats(Q, XName) ->
+    #resource{name = QNameBin} = QName = amqqueue:get_name(Q),
+    case rabbit_volatile_queue:is(QNameBin) orelse
+         amqqueue:get_route_data(Q) =/= undefined of
+        true ->
+            ok;
+        false ->
+            ?INCR_STATS(queue_exchange_stats, {QName, XName}, 1, publish)
     end.
 
 process_routing_mandatory(_Mandatory = true,

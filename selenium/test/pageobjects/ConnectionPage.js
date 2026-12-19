@@ -9,6 +9,8 @@ const INCOMING_LINKS_TABLE = By.css('div.section#connection-sessions-section tab
 const OUTCOMING_LINKS_TABLE = By.css('div.section#connection-sessions-section table.list#outgoing-links')
 const CONNECTION_NAME = By.css('div#main h2')
 const DETAILS_TABLES = By.css('div#connection-overview-section table.facts')
+const MQTT_DETAILS_TABLES = By.css('div#connection-mqtt-section table.facts')
+const SUBSCRIPTIONS_TABLE = By.css('div#connection-subscriptions-section table.list')
 
 
 module.exports = class ConnectionPage extends BasePage {
@@ -22,6 +24,12 @@ module.exports = class ConnectionPage extends BasePage {
   // (Node/Container ID/Username/Protocol/..., State/Heartbeat/Frame max/Channel limit).
   async getDetails() {
     return this.getFactsTables(DETAILS_TABLES)
+  }
+  async getMqttDetails() {
+    return this.getFactsTables(MQTT_DETAILS_TABLES)
+  }
+  async getSubscriptions() {
+    return this.getTable(SUBSCRIPTIONS_TABLE)
   }
   async getSessions() {
     await this.waitForDisplayed(SESSIONS_SECTION)
