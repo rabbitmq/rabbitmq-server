@@ -65,6 +65,11 @@ build_simple_content_frames(ChannelInt, Content, FrameMax) ->
                                 ContentPropertiesBin]),
     [HeaderFrame | ContentFrames].
 
+build_content_frames([Frag] = Frags, FrameMax, ChannelInt)
+  when byte_size(Frag) > 0,
+       FrameMax == 0 orelse byte_size(Frag) + ?EMPTY_FRAME_SIZE =< FrameMax ->
+    Size = byte_size(Frag),
+    {Size, [[<<?FRAME_BODY:8, ChannelInt:16, Size:32>>, Frags, ?FRAME_END]]};
 build_content_frames(FragsRev, FrameMax, ChannelInt) ->
     BodyPayloadMax = if FrameMax == 0 -> iolist_size(FragsRev);
                         true          -> FrameMax - ?EMPTY_FRAME_SIZE
