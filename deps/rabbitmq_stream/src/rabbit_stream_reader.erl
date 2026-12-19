@@ -1165,7 +1165,6 @@ open(cast,
                   connection =
                       #stream_connection{stream_subscriptions =
                                              StreamSubscriptions,
-                                         send_file_oct = SendFileOct,
                                          deliver_version = DeliverVersion} =
                           Connection,
                   connection_state =
@@ -1202,8 +1201,7 @@ open(cast,
                                            {_, _} ->
                                                case send_chunks(DeliverVersion,
                                                                 Transport,
-                                                                Consumer,
-                                                                SendFileOct)
+                                                                Consumer)
                                                of
                                                    {error, closed} ->
                                                        ?LOG_INFO("Stream protocol connection has been closed by "
@@ -2231,7 +2229,6 @@ handle_frame_post_auth(Transport,
     end;
 handle_frame_post_auth(Transport,
                        #stream_connection{socket = S,
-                                          send_file_oct = SendFileOct,
                                           deliver_version = DeliverVersion} =
                            Connection,
                        #stream_connection_state{consumers = Consumers} = State,
@@ -2262,8 +2259,7 @@ handle_frame_post_auth(Transport,
                              Transport,
                              Consumer,
                              AvailableCredit + Credit,
-                             LLO,
-                             SendFileOct)
+                             LLO)
             of
                 {error, closed} ->
                     ?LOG_INFO("Stream protocol connection has been closed by "
@@ -2798,6 +2794,7 @@ handle_frame_post_auth(Transport,
 
                         Segment =
                             init_reader(ConnTransport,
+                                        SendFileOct,
                                         LocalMemberPid,
                                         QueueResource,
                                         SubscriptionId,
@@ -2820,8 +2817,7 @@ handle_frame_post_auth(Transport,
                         Consumer2 =
                             case send_chunks(DeliverVersion,
                                              Transport,
-                                             Consumer1,
-                                             SendFileOct)
+                                             Consumer1)
                             of
                                 {error, closed} ->
                                     ?LOG_INFO("Stream protocol connection has been closed by "
@@ -3183,6 +3179,7 @@ process_client_command_api(C, _) ->
     C.
 
 init_reader(ConnectionTransport,
+            SendFileOct,
             LocalMemberPid,
             QueueResource,
             SubscriptionId,
@@ -3190,7 +3187,8 @@ init_reader(ConnectionTransport,
             OffsetSpec) ->
     CounterSpec = {{?MODULE, QueueResource, SubscriptionId, self()}, []},
     Options0 = #{transport => ConnectionTransport,
-                 read_ahead => rabbit_stream_queue:read_ahead()},
+                 read_ahead => rabbit_stream_queue:read_ahead(),
+                 sendfile_counter => SendFileOct},
 
     Options1 = maps:merge(Options0, reader_options(Properties)),
     {ok, Segment} = osiris:init_reader(LocalMemberPid, OffsetSpec,
@@ -3221,15 +3219,13 @@ maybe_dispatch_on_subscription(Transport,
                                Stream,
                                SubscriptionId,
                                SubscriptionProperties,
-                               SendFileOct,
                                false = _Sac) ->
     ?LOG_DEBUG("Distributing existing messages to subscription "
                      "~tp on ~tp",
                      [SubscriptionId, Stream]),
     case send_chunks(DeliverVersion,
                      Transport,
-                     ConsumerState,
-                     SendFileOct)
+                     ConsumerState)
     of
         {error, closed} ->
             ?LOG_INFO("Stream protocol connection has been closed by "
@@ -3277,7 +3273,6 @@ maybe_dispatch_on_subscription(_Transport,
                                Stream,
                                SubscriptionId,
                                SubscriptionProperties,
-                               _SendFileOct,
                                true = _Sac) ->
     ?LOG_DEBUG("No initial dispatch for subscription ~tp for "
                      "now, waiting for consumer update response from "
@@ -3329,6 +3324,7 @@ handle_subscription(Transport,#stream_connection{
                           undefined;
                       false ->
                           init_reader(ConnTransport,
+                                      SendFileOct,
                                       LocalMemberPid,
                                       QueueResource,
                                       SubscriptionId,
@@ -3371,7 +3367,6 @@ handle_subscription(Transport,#stream_connection{
                                                     Stream,
                                                     SubscriptionId,
                                                     Properties,
-                                                    SendFileOct,
                                                     Sac),
             StreamSubscriptions1 =
             case StreamSubscriptions of
@@ -3944,8 +3939,7 @@ send_file_callback(?VERSION_1,
                    _Log,
                    #consumer{configuration =
                                  #consumer_configuration{subscription_id = SubId,
-                                                         counters = Counters}},
-                   Counter) ->
+                                                         counters = Counters}}) ->
     fun(#{chunk_id := FirstOffsetInChunk, num_entries := NumEntries},
         Size) ->
        FrameSize = 2 + 2 + 1 + Size,
@@ -3955,7 +3949,6 @@ send_file_callback(?VERSION_1,
              ?COMMAND_DELIVER:15,
              ?VERSION_1:16,
              SubId:8/unsigned>>,
-       atomics:add(Counter, 1, Size),
        increase_messages_consumed(Counters, NumEntries),
        set_consumer_offset(Counters, FirstOffsetInChunk + NumEntries - 1),
        FrameBeginning
@@ -3964,8 +3957,7 @@ send_file_callback(?VERSION_2,
                    Log,
                    #consumer{configuration =
                                  #consumer_configuration{subscription_id = SubId,
-                                                         counters = Counters}},
-                   Counter) ->
+                                                         counters = Counters}}) ->
     fun(#{chunk_id := FirstOffsetInChunk, num_entries := NumEntries},
         Size) ->
        FrameSize = 2 + 2 + 1 + 8 + Size,
@@ -3977,7 +3969,6 @@ send_file_callback(?VERSION_2,
              ?VERSION_2:16,
              SubId:8/unsigned,
              CommittedChunkId:64>>,
-       atomics:add(Counter, 1, Size),
        increase_messages_consumed(Counters, NumEntries),
        set_consumer_offset(Counters, FirstOffsetInChunk + NumEntries - 1),
        FrameBeginning
@@ -3985,34 +3976,29 @@ send_file_callback(?VERSION_2,
 
 -spec send_chunks(rabbit_stream_core:command_version(),
                   module(),
-                  #consumer{},
-                  atomics:atomics_ref()) ->
+                  #consumer{}) ->
     {ok, #consumer{}} | {error, term()}.
 send_chunks(DeliverVersion,
             Transport,
             #consumer{credit = Credit, last_listener_offset = LastLstOffset} =
-                Consumer,
-            Counter) ->
+                Consumer) ->
     send_chunks(DeliverVersion,
                 Transport,
                 Consumer,
                 Credit,
-                LastLstOffset,
-                Counter).
+                LastLstOffset).
 
 -spec send_chunks(rabbit_stream_core:command_version(),
                   module(),
                   #consumer{},
                   non_neg_integer(),
-                  undefined | osiris:offset(),
-                  atomics:atomics_ref()) ->
+                  undefined | osiris:offset()) ->
     {ok, #consumer{}} | {error, term()}.
 send_chunks(_DeliverVersion,
             _Transport,
             #consumer{send_limit = SendLimit} = Consumer,
             Credit,
-            LastLstOffset,
-            _Counter) when Credit =< SendLimit ->
+            LastLstOffset) when Credit =< SendLimit ->
     %% there are fewer credits than the credit limit so we won't enter
     %% the send_chunks loop until we have more than the limit available.
     %% Once we have that we are able to consume all credits all the way down
@@ -4024,8 +4010,7 @@ send_chunks(DeliverVersion,
             #consumer{configuration = #consumer_configuration{socket = Socket},
                       log = Log} = Consumer,
             Credit,
-            LastLstOffset,
-            Counter) ->
+            LastLstOffset) ->
     setopts(Transport, Socket, [{nopush, true}]),
     send_chunks(DeliverVersion,
                 Transport,
@@ -4033,8 +4018,7 @@ send_chunks(DeliverVersion,
                 Log,
                 Credit,
                 LastLstOffset,
-                true,
-                Counter).
+                true).
 
 -spec send_chunks(rabbit_stream_core:command_version(),
                   module(),
@@ -4042,8 +4026,7 @@ send_chunks(DeliverVersion,
                   osiris_log:state(),
                   non_neg_integer(),
                   undefined | osiris:offset(),
-                  boolean(),
-                  atomics:atomics_ref()) ->
+                  boolean()) ->
     {ok, #consumer{}} | {error, term()}.
 send_chunks(_DeliverVersion,
             Transport,
@@ -4053,8 +4036,7 @@ send_chunks(_DeliverVersion,
             Log,
             0,
             LastLstOffset,
-            _Retry,
-            _Counter) ->
+            _Retry) ->
     %% we have finished sending so need to uncork
     setopts(Transport, Socket, [{nopush, false}]),
     {ok,
@@ -4068,12 +4050,10 @@ send_chunks(DeliverVersion,
             Log,
             Credit,
             LastLstOffset,
-            Retry,
-            Counter) ->
+            Retry) ->
     case osiris_log:send_file(Socket, Log,
                               send_file_callback(DeliverVersion, Log,
-                                                 Consumer,
-                                                 Counter))
+                                                 Consumer))
     of
         {ok, Log1} ->
             send_chunks(DeliverVersion,
@@ -4082,8 +4062,7 @@ send_chunks(DeliverVersion,
                         Log1,
                         Credit - 1,
                         LastLstOffset,
-                        true,
-                        Counter);
+                        true);
         {error, closed} ->
             {error, closed};
         {error, enotconn} ->
@@ -4100,8 +4079,7 @@ send_chunks(DeliverVersion,
                                 Log1,
                                 Credit,
                                 LastLstOffset,
-                                false,
-                                Counter);
+                                false);
                 false ->
                     #consumer{configuration =
                                   #consumer_configuration{member_pid =

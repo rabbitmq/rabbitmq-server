@@ -48,6 +48,8 @@ groups() ->
       [test_stream,
        test_stream_tls,
        test_publish_v2,
+       send_oct_matches_bytes_received_tcp,
+       send_oct_matches_bytes_received_tls,
        sub_entry_batch_validation,
        sub_entry_batch_validation_fail_fast_partial_write,
        credit_accounting_after_sub_entry_batch_rejection,
@@ -574,6 +576,49 @@ test_publish_v2(Config) ->
     _C12 = test_close(Transport, S, C11),
     closed = wait_for_socket_close(Transport, S, 10),
     ok.
+
+send_oct_matches_bytes_received_tcp(Config) ->
+    send_oct_matches_bytes_received(gen_tcp, inet, ?FUNCTION_NAME, Config).
+
+send_oct_matches_bytes_received_tls(Config) ->
+    send_oct_matches_bytes_received(ssl, ssl, ?FUNCTION_NAME, Config).
+
+send_oct_matches_bytes_received(Transport, StatMod, Name, Config) ->
+    Stream = atom_to_binary(Name, utf8),
+    {S, C0} = connect_and_authenticate(Transport, Config),
+    {ok, {_, LocalPort}} = StatMod:sockname(S),
+    C1 = test_create_stream(Transport, S, Stream, C0),
+    PublisherId = 1,
+    SubscriptionId = 1,
+    C2 = test_declare_publisher(Transport, S, PublisherId, Stream, C1),
+    Bodies = [<<"first">>, <<"small">>, binary:copy(<<"l">>, 100_000)],
+    C3 = lists:foldl(fun(Body, C) ->
+                             test_publish_confirm(Transport, S, PublisherId,
+                                                  Body, C)
+                     end, C2, Bodies),
+    C4 = test_subscribe(Transport, S, SubscriptionId, Stream, C3),
+    C5 = lists:foldl(fun(Body, C) ->
+                             {{deliver, SubscriptionId, Chunk}, C01} =
+                                 receive_large_command(Transport, S, C),
+                             ?assertEqual(Body,
+                                          binary:part(Chunk, byte_size(Chunk),
+                                                      -byte_size(Body))),
+                             C01
+                     end, C4, Bodies),
+    {ok, [{recv_oct, Received}]} = StatMod:getstat(S, [recv_oct]),
+    ?assertEqual(Received, connection_send_oct(Config, LocalPort)),
+    C6 = test_delete_stream(Transport, S, Stream, C5),
+    _C7 = test_close(Transport, S, C6),
+    closed = wait_for_socket_close(Transport, S, 10),
+    ok.
+
+connection_send_oct(Config, PeerPort) ->
+    Pids = rpc(Config, 0, rabbit_stream, list, [<<"/">>]),
+    Infos = [rpc(Config, 0, rabbit_stream_reader, info,
+                 [Pid, [peer_port, send_oct]]) || Pid <- Pids],
+    [SendOct] = [SendOct || [{peer_port, Port}, {send_oct, SendOct}] <- Infos,
+                            Port =:= PeerPort],
+    SendOct.
 
 %% Covers the checks in rabbit_stream_utils:write_messages/8 for compressed
 %% sub-entry batches, and that the configured limit takes effect.
