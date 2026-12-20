@@ -29,8 +29,7 @@
          clear_alarm/1, get_alarms/0, get_alarms/1, get_local_alarms/0, get_local_alarms/1, on_node_up/1, on_node_down/1,
          format_as_map/1, format_as_maps/1, is_local/1]).
 
--export([init/1, handle_call/2, handle_event/2, handle_info/2,
-         terminate/2, code_change/3]).
+-export([init/1, handle_call/2, handle_event/2, handle_info/2]).
 
 -export([remote_conserve_resources/3]). %% Internal use only
 
@@ -232,12 +231,6 @@ handle_info({'DOWN', _MRef, process, Pid, _Reason},
     {ok, State#alarms{alertees = maps:remove(Pid, Alertees)}};
 
 handle_info(_Info, State) ->
-    {ok, State}.
-
-terminate(_Arg, _State) ->
-    ok.
-
-code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
 
 %%----------------------------------------------------------------------------
