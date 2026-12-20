@@ -45,7 +45,7 @@
 %%----------------------------------------------------------------------------
 
 -record(alarms, {alertees :: #{pid() => rabbit_types:mfargs()},
-                 alarmed_nodes :: dict:dict(node(), [resource_alarm_source()])}).
+                 alarmed_nodes :: #{node() => [resource_alarm_source()]}}).
 
 -export_type([alarm/0]).
 -type resource_alarm_source() :: 'disk' | 'memory'.
@@ -171,10 +171,10 @@ remote_conserve_resources(Pid, Source, {false, _, _}) ->
 
 init([]) ->
     {ok, #alarms{alertees      = #{},
-                 alarmed_nodes = dict:new()}}.
+                 alarmed_nodes = #{}}}.
 
 handle_call({register, Pid, AlertMFA}, State = #alarms{alarmed_nodes = AN}) ->
-    {ok, lists:usort(lists:append([V || {_, V} <- dict:to_list(AN)])),
+    {ok, lists:usort(lists:append(maps:values(AN))),
      internal_register(Pid, AlertMFA, State)};
 
 handle_call(get_alarms, State) ->
@@ -214,14 +214,11 @@ handle_event({node_up, Node}, State) ->
     {ok, State};
 
 handle_event({node_down, Node}, #alarms{alarmed_nodes = AN} = State) ->
-    AlarmsForDeadNode = case dict:find(Node, AN) of
-                            {ok, V} -> V;
-                            error   -> []
-                        end,
+    AlarmsForDeadNode = maps:get(Node, AN, []),
     {ok, lists:foldr(fun(Source, AccState) ->
                              ?LOG_WARNING("~ts resource limit alarm cleared for dead node ~tp",
                                           [Source, Node]),
-                             maybe_alert(fun dict_unappend/3, Node, Source, false, AccState)
+                             maybe_alert(fun remove_source/3, Node, Source, false, AccState)
                      end, State, AlarmsForDeadNode)};
 
 handle_event({register, Pid, AlertMFA}, State) ->
@@ -245,22 +242,13 @@ code_change(_OldVsn, State, _Extra) ->
 
 %%----------------------------------------------------------------------------
 
-dict_append(Key, Val, Dict) ->
-    L = case dict:find(Key, Dict) of
-            {ok, V} -> V;
-            error   -> []
-        end,
-    dict:store(Key, lists:usort([Val|L]), Dict).
+add_source(Node, Source, AN) ->
+    AN#{Node => lists:usort([Source | maps:get(Node, AN, [])])}.
 
-dict_unappend(Key, Val, Dict) ->
-    L = case dict:find(Key, Dict) of
-            {ok, V} -> V;
-            error   -> []
-        end,
-
-    case lists:delete(Val, L) of
-        [] -> dict:erase(Key, Dict);
-        X  -> dict:store(Key, X, Dict)
+remove_source(Node, Source, AN) ->
+    case lists:delete(Source, maps:get(Node, AN, [])) of
+        []      -> maps:remove(Node, AN);
+        Sources -> AN#{Node => Sources}
     end.
 
 maybe_alert(UpdateFun, Node, Source, WasAlertAdded,
@@ -268,7 +256,7 @@ maybe_alert(UpdateFun, Node, Source, WasAlertAdded,
                             alertees      = Alertees}) ->
     AN1 = UpdateFun(Node, Source, AN),
     %% Is alarm for Source still set on any node?
-    StillHasAlerts = lists:any(fun ({_Node, NodeAlerts}) -> lists:member(Source, NodeAlerts) end, dict:to_list(AN1)),
+    StillHasAlerts = lists:any(fun (NodeAlerts) -> lists:member(Source, NodeAlerts) end, maps:values(AN1)),
     case StillHasAlerts of
         true -> ok;
         false -> ?LOG_WARNING("~ts resource limit alarm cleared across the cluster", [Source])
@@ -299,7 +287,7 @@ alert(Alertees, Source, Alert, NodeComparator) ->
 internal_register(Pid, {M, F, A} = AlertMFA,
                   State = #alarms{alertees = Alertees}) ->
     _MRef = erlang:monitor(process, Pid),
-    _ = case dict:find(node(), State#alarms.alarmed_nodes) of
+    _ = case maps:find(node(), State#alarms.alarmed_nodes) of
         {ok, Sources} -> [apply(M, F, A ++ [Pid, R, {true, true, node()}]) || R <- Sources];
         error          -> ok
     end,
@@ -312,21 +300,16 @@ handle_set_resource_alarm(Source, Node, State) ->
       "*** Publishers will be blocked until this alarm clears ***~n"
       "**********************************************************~n",
       [Source, Node]),
-    {ok, maybe_alert(fun dict_append/3, Node, Source, true, State)}.
+    {ok, maybe_alert(fun add_source/3, Node, Source, true, State)}.
 
 handle_clear_resource_alarm(Source, Node, State) ->
     ?LOG_WARNING("~ts resource limit alarm cleared on node ~tp",
                  [Source, Node]),
-    {ok, maybe_alert(fun dict_unappend/3, Node, Source, false, State)}.
+    {ok, maybe_alert(fun remove_source/3, Node, Source, false, State)}.
 
 is_node_alarmed(Source, Node, #alarms{alarmed_nodes = AN}) ->
-    case dict:find(Node, AN) of
-        {ok, Sources} ->
-            lists:member(Source, Sources);
-        error ->
-            false
-    end.
+    lists:member(Source, maps:get(Node, AN, [])).
 
 compute_alarms(#alarms{alarmed_nodes = AN}) ->
     [ {{resource_limit, Source, Node}, []}
-      || {Node, Sources} <- dict:to_list(AN), Source <- Sources ].
+      || Node := Sources <- AN, Source <- Sources ].
