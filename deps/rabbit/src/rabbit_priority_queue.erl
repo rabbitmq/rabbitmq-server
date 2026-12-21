@@ -121,10 +121,10 @@ expand_queue(Q) ->
     end.
 
 collapse_recovery(QNames, DupNames, Recovery) ->
-    NameToTerms = lists:foldl(fun({Name, RecTerm}, Dict) ->
-                                      dict:append(Name, RecTerm, Dict)
-                              end, dict:new(), lists:zip(DupNames, Recovery)),
-    [dict:fetch(Name, NameToTerms) || Name <- QNames].
+    NameToTerms = lists:foldr(fun({Name, RecTerm}, Acc) ->
+                                      rabbit_misc:maps_cons(Name, RecTerm, Acc)
+                              end, #{}, lists:zip(DupNames, Recovery)),
+    [maps:get(Name, NameToTerms) || Name <- QNames].
 
 priorities(Q) when ?is_amqqueue(Q) ->
     Args = amqqueue:get_arguments(Q),
