@@ -155,8 +155,10 @@ handle_cast(refresh_config, State = #state{proc_state = PState0,
 handle_cast(Msg, State) ->
     {stop, {mqtt_unexpected_cast, Msg}, State}.
 
-handle_info(timeout, State) ->
+handle_info(timeout, State0) ->
     rabbit_mqtt_processor:handle_pre_hibernate(),
+    maybe_emit_stats(State0),
+    State = rabbit_event:stop_stats_timer(State0, #state.stats_timer),
     {noreply, State, hibernate};
 
 handle_info({'EXIT', _Conn, Reason}, State) ->
@@ -471,30 +473,32 @@ control_throttle(State = #state{connection_state = ConnState,
     end.
 
 maybe_process_deferred_recv(State = #state{ deferred_recv = undefined }) ->
-    {noreply, State, ?HIBERNATE_AFTER};
+    {noreply, ensure_stats_timer(State), ?HIBERNATE_AFTER};
 maybe_process_deferred_recv(State = #state{ deferred_recv = Data, socket = Sock }) ->
     handle_info({tcp, Sock, Data},
                 State#state{ deferred_recv = undefined }).
 
 maybe_emit_stats(State) ->
     rabbit_event:if_enabled(State, #state.stats_timer,
-                            fun() -> emit_stats(State) end).
+                            fun() -> connection_stats(State) end).
 
-emit_stats(State=#state{proc_state = connect_packet_unprocessed}) ->
+emit_stats(State) ->
+    connection_stats(State),
+    State1 = rabbit_event:reset_stats_timer(State, #state.stats_timer),
+    ensure_stats_timer(State1).
+
+connection_stats(#state{proc_state = connect_packet_unprocessed}) ->
     %% Avoid emitting stats on terminate when the connection has not yet been
     %% established, as this causes orphan entries on the stats database
-    State1 = rabbit_event:reset_stats_timer(State, #state.stats_timer),
-    ensure_stats_timer(State1);
-emit_stats(State) ->
+    ok;
+connection_stats(State) ->
     [{_, Pid},
      {_, RecvOct},
      {_, SendOct},
      {_, Reductions}] = infos(?SIMPLE_METRICS, State),
     Infos = infos(?OTHER_METRICS, State),
     rabbit_core_metrics:connection_stats(Pid, Infos),
-    rabbit_core_metrics:connection_stats(Pid, RecvOct, SendOct, Reductions),
-    State1 = rabbit_event:reset_stats_timer(State, #state.stats_timer),
-    ensure_stats_timer(State1).
+    rabbit_core_metrics:connection_stats(Pid, RecvOct, SendOct, Reductions).
 
 ensure_stats_timer(State = #state{}) ->
     rabbit_event:ensure_stats_timer(State, #state.stats_timer, emit_stats).
