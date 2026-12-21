@@ -1114,10 +1114,10 @@ terminate_dynamic_children(State) ->
                      wait_dynamic_children(Child, Pids, Sz, TRef, EStack0)
              end,
     %% Unroll stacked errors and report them
-    dict:fold(fun(Reason, Ls, _) ->
-                      ?report_error(shutdown_error, Reason,
-                                   Child#child{pid=Ls}, State#state.name)
-              end, ok, EStack).
+    maps:foreach(fun(Reason, Ls) ->
+                         ?report_error(shutdown_error, Reason,
+                                       Child#child{pid=Ls}, State#state.name)
+                 end, EStack).
 
 monitor_dynamic_children(Child,State) ->
     dyn_fold(fun(P,{Pids, EStack}) when is_pid(P) ->
@@ -1127,11 +1127,11 @@ monitor_dynamic_children(Child,State) ->
                          {error, normal} when not (?is_permanent(Child)) ->
                              {Pids, EStack};
                          {error, Reason} ->
-                             {Pids, dict:append(Reason, P, EStack)}
+                             {Pids, rabbit_misc:maps_cons(Reason, P, EStack)}
                      end;
                 (?restarting(_), {Pids, EStack}) ->
                      {Pids, EStack}
-             end, {sets:new(), dict:new()}, State).
+             end, {sets:new(), #{}}, State).
 
 wait_dynamic_children(_Child, _Pids, 0, undefined, EStack) ->
     EStack;
@@ -1154,7 +1154,7 @@ wait_dynamic_children(#child{shutdown=brutal_kill} = Child, Pids, Sz,
 
         {'DOWN', _MRef, process, Pid, Reason} ->
             wait_dynamic_children(Child, sets:del_element(Pid, Pids), Sz-1,
-                                  TRef, dict:append(Reason, Pid, EStack))
+                                  TRef, rabbit_misc:maps_cons(Reason, Pid, EStack))
     end;
 wait_dynamic_children(Child, Pids, Sz, TRef, EStack) ->
     receive
@@ -1172,7 +1172,7 @@ wait_dynamic_children(Child, Pids, Sz, TRef, EStack) ->
 
         {'DOWN', _MRef, process, Pid, Reason} ->
             wait_dynamic_children(Child, sets:del_element(Pid, Pids), Sz-1,
-                                  TRef, dict:append(Reason, Pid, EStack));
+                                  TRef, rabbit_misc:maps_cons(Reason, Pid, EStack));
 
         {timeout, TRef, kill} ->
             sets:fold(fun(P, _) -> exit(P, kill) end, ok, Pids),

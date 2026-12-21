@@ -697,14 +697,11 @@ make_field_indices(Valid, Fields) ->
 make_field_indices([], _Idxs , Acc) ->
     lists:reverse(Acc);
 make_field_indices([{Key, Value} | Rest], Idxs, Acc) ->
-    make_field_indices(Rest, Idxs, [{dict:fetch(Key, Idxs), Value} | Acc]).
+    make_field_indices(Rest, Idxs, [{maps:get(Key, Idxs), Value} | Acc]).
 
 field_map(Fields, Idx0) ->
-    {Dict, _IdxMax} =
-        lists:foldl(fun (Field, {Dict1, Idx1}) ->
-                            {dict:store(Field, Idx1, Dict1), Idx1 + 1}
-                    end, {dict:new(), Idx0}, Fields),
-    Dict.
+    Idxs = lists:seq(Idx0, Idx0 + length(Fields) - 1),
+    maps:from_list(lists:zip(Fields, Idxs)).
 
 -spec fail(term()) -> no_return().
 fail(Reason) -> throw({error, Reason}).

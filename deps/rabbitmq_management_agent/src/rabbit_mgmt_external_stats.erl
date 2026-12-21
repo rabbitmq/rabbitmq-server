@@ -456,9 +456,9 @@ emit_node_node_stats(State = #state{node_owners = Owners}) ->
 
 %% @todo All these stats are zeroes. Remove eventually.
 get_fhc_stats() ->
-    dict:to_list(dict:merge(fun(_, V1, V2) -> V1 + V2 end,
-                            dict:from_list(zero_fhc_stats()),
-                            dict:from_list(get_zero_ra_io_metrics()))).
+    maps:to_list(maps:merge_with(fun(_, V1, V2) -> V1 + V2 end,
+                                 maps:from_list(zero_fhc_stats()),
+                                 maps:from_list(get_zero_ra_io_metrics()))).
 
 zero_fhc_stats() ->
     [{{Op, Counter}, 0} || Op <- [io_read, io_write],
