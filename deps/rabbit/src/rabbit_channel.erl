@@ -762,7 +762,6 @@ terminate(_Reason,
     try
         rabbit_queue_type:close(QueueCtxs),
         {_Res, _State1} = notify_queues(State),
-        pg:leave(pg_scope(), self(), self()),
         rabbit_event:if_enabled(State, #ch.stats_timer,
                                 fun() -> emit_stats(State) end),
         [delete_stats(Tag) || {Tag, _} <- get()],

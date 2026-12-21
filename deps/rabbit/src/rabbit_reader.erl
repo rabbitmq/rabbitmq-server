@@ -362,7 +362,6 @@ start_connection(Parent, HelperSups, RanchRef, Deb, Sock) ->
         %% pending output to be sent, which results in unnecessary
         %% delays.
         _ = rabbit_net:fast_close(RealSocket),
-        rabbit_networking:unregister_connection(self()),
         rabbit_core_metrics:connection_closed(self()),
         ClientProperties = case get(client_properties) of
             undefined ->

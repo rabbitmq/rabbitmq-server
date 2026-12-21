@@ -1914,7 +1914,6 @@ terminate(SendWill, Infos, State = #state{queue_states = QStates}) ->
     rabbit_queue_type:close(QStates),
     rabbit_core_metrics:connection_closed(self()),
     rabbit_event:notify(connection_closed, Infos),
-    rabbit_networking:unregister_non_amqp_connection(self()),
     maybe_decrement_consumer(State),
     maybe_decrement_publisher(State),
     _ = maybe_delete_mqtt_qos0_queue(State),
