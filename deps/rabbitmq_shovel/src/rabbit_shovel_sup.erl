@@ -27,7 +27,7 @@ init([Configurations]) ->
 
     ok = maybe_register_khepri_projection(),
 
-    Len = dict:size(Configurations),
+    Len = map_size(Configurations),
     SupTreeSpecs = supervisor_tree_child_specs(OpMode),
     StaticShovelSpecs = static_shovel_child_specs(OpMode, Configurations),
 
@@ -69,7 +69,7 @@ supervisor_tree_child_specs(_NonStandardOpMode) ->
 
 
 static_shovel_child_specs(standard, Configurations) ->
-    dict:fold(
+    maps:fold(
       fun (ShovelName, ShovelConfig, Acc) ->
             [
                 #{
@@ -88,17 +88,17 @@ static_shovel_child_specs(_NonStandardOpMode, _Configurations) ->
     [].
 
 parse_configuration(undefined) ->
-    {ok, dict:new()};
+    {ok, #{}};
 parse_configuration({ok, Env}) ->
     {ok, Defaults} = application:get_env(defaults),
-    parse_configuration(Defaults, Env, dict:new()).
+    parse_configuration(Defaults, Env, #{}).
 
 parse_configuration(_Defaults, [], Acc) ->
     {ok, Acc};
 parse_configuration(Defaults, [{ShovelName, ShovelConfig} | Env], Acc) when
     is_atom(ShovelName) andalso is_list(ShovelConfig)
 ->
-    case dict:is_key(ShovelName, Acc) of
+    case maps:is_key(ShovelName, Acc) of
         true ->
             {error, {duplicate_shovel_definition, ShovelName}};
         false ->
@@ -107,7 +107,7 @@ parse_configuration(Defaults, [{ShovelName, ShovelConfig} | Env], Acc) when
                     %% make sure the config we accumulate has any
                     %% relevant default values (discovered during
                     %% validation), applied back to it
-                    Acc2 = dict:store(ShovelName, Shovel, Acc),
+                    Acc2 = Acc#{ShovelName => Shovel},
                     parse_configuration(Defaults, Env, Acc2);
                 Error ->
                     Error
