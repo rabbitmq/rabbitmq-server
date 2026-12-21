@@ -185,13 +185,13 @@ conserve_resources(Pid, Source, {_, Conserve, _}) ->
 websocket_handle({binary, Data}, State) ->
     handle_data(Data, State);
 websocket_handle({ping, _}, State) ->
-    count_ping(State);
+    count_ping(ensure_stats_timer(State));
 websocket_handle(ping, State) ->
-    count_ping(State);
+    count_ping(ensure_stats_timer(State));
 websocket_handle({pong, _}, State) ->
-    {[], State, hibernate};
+    {[], ensure_stats_timer(State), hibernate};
 websocket_handle(pong, State) ->
-    {[], State, hibernate};
+    {[], ensure_stats_timer(State), hibernate};
 %% Log and close connection when receiving any other unexpected frames.
 websocket_handle(Frame, State) ->
     ?LOG_INFO("Web MQTT: unexpected WebSocket frame ~tp", [Frame]),
@@ -213,7 +213,7 @@ websocket_info({bump_credit, Msg}, State) ->
     credit_flow:handle_bump_msg(Msg),
     handle_credits(State);
 websocket_info({reply, Data}, State) ->
-    {[{binary, Data}], State, hibernate};
+    {[{binary, Data}], ensure_stats_timer(State), hibernate};
 websocket_info({stop, CloseCode, Error, SendWill}, State) ->
     stop({SendWill, State}, CloseCode, Error);
 websocket_info({'EXIT', _, _}, State) ->
@@ -466,7 +466,7 @@ count_ping(State = #state{pings = {Second, N}}) ->
     end.
 
 handle_credits(State0) ->
-    State = #state{connection_state = CS} = control_throttle(State0),
+    State = #state{connection_state = CS} = ensure_stats_timer(control_throttle(State0)),
     Active = case CS of
                  running -> true;
                  blocked -> false
@@ -520,8 +520,7 @@ emit_stats(State) ->
     Infos = infos(?OTHER_METRICS, State),
     rabbit_core_metrics:connection_stats(Pid, Infos),
     rabbit_core_metrics:connection_stats(Pid, RecvOct, SendOct, Reductions),
-    State1 = rabbit_event:reset_stats_timer(State, #state.stats_timer),
-    ensure_stats_timer(State1).
+    rabbit_event:reset_stats_timer(State, #state.stats_timer).
 
 infos(Items, State) ->
     [{Item, i(Item, State)} || Item <- Items].

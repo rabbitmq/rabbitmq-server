@@ -14,6 +14,7 @@
 -compile([export_all, nowarn_export_all]).
 
 -import(rabbit_ct_helpers, [eventually/1]).
+-import(rabbit_ct_broker_helpers, [rpc/4]).
 
 all() ->
     [{group, tests}].
@@ -30,6 +31,9 @@ groups() ->
        ,wss_http2
        ,wss_http2_closed_before_login
        ,ping_rate_limit
+       ,stats_timer_stops_when_idle
+       ,stats_timer_restarts_on_ping
+       ,stats_timer_restarts_on_reply
       ]}
     ].
 
@@ -228,6 +232,81 @@ ping_rate_limit(Config) ->
     gun:ws_send(ConnPid2, StreamRef2, lists:duplicate(30, ping)),
     {ws, {close, 1002, _}} = gun:await(ConnPid2, StreamRef2),
     ok = gun:close(ConnPid2).
+
+stats_timer_stops_when_idle(Config0) ->
+    Config = rabbit_ct_helpers:set_config(Config0, {websocket, true}),
+    {ok, Interval} = rpc(Config, application, get_env, [rabbit, collect_statistics_interval]),
+    %% Shorter than the 3 second window below.
+    ok = rpc(Config, application, set_env, [rabbit, collect_statistics_interval, 2000]),
+    C = rabbit_web_mqtt_test_util:connect(?FUNCTION_NAME, Config, []),
+    ok = rpc(Config, application, set_env, [rabbit, collect_statistics_interval, Interval]),
+    rabbit_ct_helpers:await_condition(fun() ->
+        length(rpc(Config, rabbit_mqtt, local_connection_pids, [])) =:= 1
+    end, 30_000),
+    [Pid] = rpc(Config, rabbit_mqtt, local_connection_pids, []),
+    rabbit_ct_helpers:await_condition(fun() ->
+        rpc(Config, ets, lookup, [connection_coarse_metrics, Pid]) =/= []
+    end, 30_000),
+    Reductions = fun() -> rpc(Config, erlang, process_info, [Pid, reductions]) end,
+    Idle = fun(_) ->
+                   R = Reductions(),
+                   timer:sleep(3000),
+                   R =:= Reductions()
+           end,
+    ?assert(lists:any(Idle, lists:seq(1, 10))),
+    ok = emqtt:disconnect(C).
+
+stats_timer_restarts_on_ping(Config) ->
+    {ok, Interval} = rpc(Config, application, get_env, [rabbit, collect_statistics_interval]),
+    ok = rpc(Config, application, set_env, [rabbit, collect_statistics_interval, 1000]),
+    {ConnPid, StreamRef} = open_wss_http2(Config),
+    ok = rpc(Config, application, set_env, [rabbit, collect_statistics_interval, Interval]),
+    gun:ws_send(ConnPid, StreamRef, {binary, rabbit_ws_test_util:mqtt_3_1_1_connect_packet()}),
+    {ws, {binary, _}} = gun:await(ConnPid, StreamRef),
+    eventually(?_assertEqual(1, num_mqtt_connections(Config, 0))),
+    [Pid] = rpc(Config, rabbit_mqtt, local_connection_pids, []),
+    RecvOct = fun() ->
+                      case rpc(Config, ets, lookup, [connection_coarse_metrics, Pid]) of
+                          [{_, N, _, _, _}] -> N;
+                          [] -> 0
+                      end
+              end,
+    rabbit_ct_helpers:await_condition(fun() -> RecvOct() > 0 end, 30_000),
+    RecvOct0 = RecvOct(),
+    gun:ws_send(ConnPid, StreamRef, ping),
+    rabbit_ct_helpers:await_condition(fun() -> RecvOct() > RecvOct0 end, 30_000),
+    ok = gun:close(ConnPid).
+
+stats_timer_restarts_on_reply(Config0) ->
+    Config = rabbit_ct_helpers:set_config(Config0, {websocket, true}),
+    {ok, Interval} = rpc(Config, application, get_env, [rabbit, collect_statistics_interval]),
+    ok = rpc(Config, application, set_env, [rabbit, collect_statistics_interval, 2000]),
+    Sub = rabbit_web_mqtt_test_util:connect(<<"sub">>, Config, []),
+    ok = rpc(Config, application, set_env, [rabbit, collect_statistics_interval, Interval]),
+    {ok, _, [0]} = emqtt:subscribe(Sub, <<"t">>),
+    eventually(?_assertEqual(1, num_mqtt_connections(Config, 0))),
+    [Pid] = rpc(Config, rabbit_mqtt, local_connection_pids, []),
+    Pub = rabbit_web_mqtt_test_util:connect(<<"pub">>, Config, []),
+    ok = rpc(Config, sys, suspend, [Pid]),
+    ok = emqtt:publish(Pub, <<"t">>, <<"m">>),
+    rabbit_ct_helpers:await_condition(fun() ->
+        {messages, Msgs} = rpc(Config, erlang, process_info, [Pid, messages]),
+        lists:member(emit_stats, Msgs)
+    end, 30_000),
+    %% Handling the delivery queues its reply behind `emit_stats`.
+    ?assertMatch({messages, [{'$gen_cast', {queue_event, _, _}}, emit_stats]},
+                 rpc(Config, erlang, process_info, [Pid, messages])),
+    ok = rpc(Config, sys, resume, [Pid]),
+    receive {publish, #{payload := <<"m">>}} -> ok
+    after 30_000 -> ct:fail(missing_publish)
+    end,
+    [{send_oct, SendOct}] = rpc(Config, rabbit_web_mqtt_handler, info, [Pid, [send_oct]]),
+    rabbit_ct_helpers:eventually(
+      ?_assertMatch([{_, _, SendOct, _, _}],
+                    rpc(Config, ets, lookup, [connection_coarse_metrics, Pid])),
+      500, 20),
+    ok = emqtt:disconnect(Sub),
+    ok = emqtt:disconnect(Pub).
 
 %% -------------------------------------------------------------------
 %% Internal helpers

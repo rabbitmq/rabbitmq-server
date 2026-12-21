@@ -40,6 +40,7 @@ tests() ->
      handle_invalid_packets,
      login_timeout,
      stats,
+     stats_timer_stops_when_idle,
      quorum_clean_session_false,
      quorum_clean_session_true,
      classic_clean_session_true,
@@ -182,6 +183,29 @@ stats(Config) ->
     %% If the coarse entry is present, stats were successfully emitted
     [{Pid, _, _, _, _}] = rpc(Config, ets, lookup,
                               [connection_coarse_metrics, Pid]),
+    ok = emqtt:disconnect(C).
+
+stats_timer_stops_when_idle(Config) ->
+    {ok, Interval} = rpc(Config, application, get_env, [rabbit, collect_statistics_interval]),
+    %% Longer than the 1 second after which the reader hibernates, and shorter
+    %% than the 3 second window below.
+    ok = rpc(Config, application, set_env, [rabbit, collect_statistics_interval, 2000]),
+    C = connect(?FUNCTION_NAME, Config),
+    ok = rpc(Config, application, set_env, [rabbit, collect_statistics_interval, Interval]),
+    rabbit_ct_helpers:await_condition(fun() ->
+        length(all_connection_pids(Config)) =:= 1
+    end, 30_000),
+    [Pid] = all_connection_pids(Config),
+    rabbit_ct_helpers:await_condition(fun() ->
+        rpc(Config, ets, lookup, [connection_coarse_metrics, Pid]) =/= []
+    end, 30_000),
+    Reductions = fun() -> rpc(Config, erlang, process_info, [Pid, reductions]) end,
+    Idle = fun(_) ->
+                   R = Reductions(),
+                   timer:sleep(3000),
+                   R =:= Reductions()
+           end,
+    ?assert(lists:any(Idle, lists:seq(1, 10))),
     ok = emqtt:disconnect(C).
 
 get_durable_queue_type(Server, QNameBin) ->
