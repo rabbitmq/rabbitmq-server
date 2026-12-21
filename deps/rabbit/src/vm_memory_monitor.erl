@@ -509,20 +509,20 @@ get_total_memory({win32, _OSname}) ->
 get_total_memory({unix, linux}) ->
     File = read_proc_file("/proc/meminfo"),
     Lines = string:lexemes(File, "\n"),
-    Dict = dict:from_list(lists:map(fun parse_line_linux/1, Lines)),
-    dict:fetch('MemTotal', Dict);
+    Map = maps:from_list(lists:map(fun parse_line_linux/1, Lines)),
+    maps:get('MemTotal', Map);
 
 get_total_memory({unix, sunos}) ->
     File = cmd("/usr/sbin/prtconf"),
     Lines = string:lexemes(File, "\n"),
-    Dict = dict:from_list(lists:map(fun parse_line_sunos/1, Lines)),
-    dict:fetch('Memory size', Dict);
+    Map = maps:from_list(lists:map(fun parse_line_sunos/1, Lines)),
+    maps:get('Memory size', Map);
 
 get_total_memory({unix, aix}) ->
     File = cmd("/usr/bin/vmstat -v"),
     Lines = string:lexemes(File, "\n"),
-    Dict = dict:from_list(lists:map(fun parse_line_aix/1, Lines)),
-    dict:fetch('memory pages', Dict) * 4096;
+    Map = maps:from_list(lists:map(fun parse_line_aix/1, Lines)),
+    maps:get('memory pages', Map) * 4096;
 
 get_total_memory(_OsType) ->
     unknown.
