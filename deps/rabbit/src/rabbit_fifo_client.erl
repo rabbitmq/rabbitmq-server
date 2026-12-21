@@ -766,9 +766,10 @@ credit(ConsumerTag, DeliveryCount, Credit, Drain, State)
 %% @param ConsumerTag a unique tag to identify this particular consumer.
 %% @param State The {@module} state.
 %%
-%% @returns `{ok, State}' or `{error | timeout, term()}'
+%% @returns `{ok, State}' or `{error | timeout, term(), State}'.
+%% In both cases, the consumer is removed from `State'.
 -spec cancel_checkout(rabbit_types:ctag(), rabbit_queue_type:cancel_reason(), state()) ->
-    {ok, state()} | {error | timeout, term()}.
+    {ok, state()} | {error | timeout, term(), state()}.
 cancel_checkout(ConsumerTag, Reason,
                 #state{consumers = Consumers} = State0)
   when is_atom(Reason) ->
@@ -782,8 +783,8 @@ cancel_checkout(ConsumerTag, Reason,
             case try_process_command(Servers, Cmd, State) of
                 {ok, _, Leader} ->
                     {ok, State#state{leader = Leader}};
-                Err ->
-                    Err
+                {Tag, Err} ->
+                    {Tag, Err, State}
             end;
         _ ->
             %% TODO: when we implement the `delete' checkout spec we could
@@ -1111,6 +1112,9 @@ try_process_command([Server | Rem], Cmd,
     case ra:process_command(Server, Cmd, Timeout) of
         {ok, _, _} = Res ->
             Res;
+        %% The cluster is being deleted, other members will not do better.
+        {error, {shutdown, delete}} = Err ->
+            Err;
         Err when length(Rem) =:= 0 ->
             Err;
         _ ->
