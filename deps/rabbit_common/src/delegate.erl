@@ -265,7 +265,7 @@ apply1(Fun,       Arg) -> Fun(Arg).
 %%----------------------------------------------------------------------------
 
 init([Name]) ->
-    {ok, #state{node = node(), monitors = dict:new(), name = Name}, hibernate,
+    {ok, #state{node = node(), monitors = #{}, name = Name}, hibernate,
      {backoff, ?HIBERNATE_AFTER_MIN, ?HIBERNATE_AFTER_MIN, ?DESIRED_HIBERNATE}}.
 
 handle_call({invoke, FunOrMFA, Grouped}, _From, State = #state{node = Node}) ->
@@ -274,26 +274,26 @@ handle_call({invoke, FunOrMFA, Grouped}, _From, State = #state{node = Node}) ->
 
 handle_cast({monitor, MonitoringPid, Pid},
             State = #state{monitors = Monitors}) ->
-    Monitors1 = case dict:find(Pid, Monitors) of
+    Monitors1 = case maps:find(Pid, Monitors) of
                     {ok, {Ref, Pids}} ->
                         Pids1 = gb_sets:add_element(MonitoringPid, Pids),
-                        dict:store(Pid, {Ref, Pids1}, Monitors);
+                        Monitors#{Pid := {Ref, Pids1}};
                     error ->
                         Ref = erlang:monitor(process, Pid),
                         Pids = gb_sets:singleton(MonitoringPid),
-                        dict:store(Pid, {Ref, Pids}, Monitors)
+                        Monitors#{Pid => {Ref, Pids}}
                 end,
     {noreply, State#state{monitors = Monitors1}, hibernate};
 
 handle_cast({demonitor, MonitoringPid, Pid},
             State = #state{monitors = Monitors}) ->
-    Monitors1 = case dict:find(Pid, Monitors) of
+    Monitors1 = case maps:find(Pid, Monitors) of
                     {ok, {Ref, Pids}} ->
                         Pids1 = gb_sets:del_element(MonitoringPid, Pids),
                         case gb_sets:is_empty(Pids1) of
                             true  -> erlang:demonitor(Ref),
-                                     dict:erase(Pid, Monitors);
-                            false -> dict:store(Pid, {Ref, Pids1}, Monitors)
+                                     maps:remove(Pid, Monitors);
+                            false -> Monitors#{Pid := {Ref, Pids1}}
                         end;
                     error ->
                         Monitors
@@ -307,12 +307,12 @@ handle_cast({invoke, FunOrMFA, Grouped}, State = #state{node = Node}) ->
 handle_info({'DOWN', Ref, process, Pid, Info},
             State = #state{monitors = Monitors, name = Name}) ->
     {noreply,
-     case dict:find(Pid, Monitors) of
+     case maps:find(Pid, Monitors) of
          {ok, {Ref, Pids}} ->
              Msg = {'DOWN', {Name, Pid}, process, Pid, Info},
              gb_sets:fold(fun (MonitoringPid, _) -> MonitoringPid ! Msg end,
                           none, Pids),
-             State#state{monitors = dict:erase(Pid, Monitors)};
+             State#state{monitors = maps:remove(Pid, Monitors)};
          error ->
              State
      end, hibernate};
