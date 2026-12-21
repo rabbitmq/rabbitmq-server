@@ -14,6 +14,7 @@ on:
   pull_request:
     paths:  # Run full suite on demand on a PR by touching .github/workflows/test-management-ui-for-pr.yaml 
       - .github/workflows/test-management-ui-for-pr.yaml
+      - .github/workflows/test-management-ui.yaml
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -75,7 +76,7 @@ jobs:
         echo " - IMAGE_TAG: ${IMAGE_TAG}"
         echo " - RABBITMQ_DOCKER_IMAGE: ${RABBITMQ_DOCKER_IMAGE}"       
         echo "SELENIUM_ARTIFACTS=${CONF_DIR_PREFIX}" >> $GITHUB_ENV
-        ${SELENIUM_DIR}/run-suites.sh full-suite-management-ui        
+        ADDON_PROFILES=cluster ${SELENIUM_DIR}/run-suites.sh full-suite-management-ui        
         
     - name: Upload Test Artifacts
       if: ${{ failure() && steps.tests.outcome == 'failure' }}
