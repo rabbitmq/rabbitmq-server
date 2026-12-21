@@ -374,7 +374,6 @@ terminate(Reason, State = #reader_state{processor_state = ProcState}) ->
     rabbit_core_metrics:connection_closed(self()),
     Infos = infos([pid, node, name | ?OTHER_METRICS], State),
     rabbit_event:notify(connection_closed, Infos),
-    rabbit_networking:unregister_non_amqp_connection(self()),
     log_reason(Reason, State),
     _ = rabbit_stomp_processor:flush_and_die(ProcState),
     {stop, Reason}.

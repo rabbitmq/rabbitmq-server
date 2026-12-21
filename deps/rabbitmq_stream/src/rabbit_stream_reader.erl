@@ -132,7 +132,6 @@ terminate(Reason, State,
                        connection_state = ConnectionState} =
               StatemData) ->
     close(Transport, Connection, ConnectionState),
-    rabbit_networking:unregister_non_amqp_connection(self()),
     notify_connection_closed(StatemData),
     ?LOG_DEBUG("~ts terminating in state '~ts' with reason '~W'",
                      [?MODULE, State, Reason, 10]).

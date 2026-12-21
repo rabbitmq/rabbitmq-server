@@ -23,8 +23,7 @@
          start_ssl_listener/3, start_ssl_listener/4,
          stop_tcp_listener/1, active_listeners/0,
          node_listeners/1, node_client_listeners/1,
-         register_connection/1, unregister_connection/1,
-         register_non_amqp_connection/1, unregister_non_amqp_connection/1,
+         register_connection/1, register_non_amqp_connection/1,
          connections/0, non_amqp_connections/0,
          connection_info/2,
          connection_info_all/1,
@@ -525,15 +524,12 @@ node_client_listeners(Node) ->
 pg_scope_amqp091_connection() ->
     rabbit:pg_scope_amqp091_connection().
 
+%% Connections do not leave the scope: `pg` removes a member when it exits,
+%% whereas `pg:leave/3` blocks the caller when many connections close at once.
 -spec register_connection(pid()) -> ok.
 
 register_connection(Pid) ->
     pg:join(pg_scope_amqp091_connection(), Pid, Pid).
-
--spec unregister_connection(pid()) -> ok.
-unregister_connection(Pid) ->
-    _ = pg:leave(pg_scope_amqp091_connection(), Pid, Pid),
-    ok.
 
 -spec connections() -> [rabbit_types:connection()].
 connections() ->
@@ -549,10 +545,6 @@ local_connections() ->
 -spec register_non_amqp_connection(pid()) -> ok.
 
 register_non_amqp_connection(Pid) -> pg:join(rabbit:pg_scope_non_amqp_connection(), Pid, Pid).
-
--spec unregister_non_amqp_connection(pid()) -> ok.
-
-unregister_non_amqp_connection(Pid) -> pg:leave(rabbit:pg_scope_non_amqp_connection(), Pid, Pid).
 
 -spec non_amqp_connections() -> [rabbit_types:connection()].
 
