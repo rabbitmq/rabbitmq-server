@@ -1922,10 +1922,24 @@ consume_error({timeout, RaServerId}, QName) ->
      "timed out consuming from quorum ~ts: ~tp",
      [rabbit_misc:rs(QName), RaServerId]}.
 
-cancel(_Q, #{consumer_tag := ConsumerTag} = Spec, State) ->
+cancel(Q, #{consumer_tag := ConsumerTag} = Spec, State0) ->
     maybe_send_reply(self(), maps:get(ok_msg, Spec, undefined)),
     Reason = maps:get(reason, Spec, cancel),
-    rabbit_fifo_client:cancel_checkout(quorum_ctag(ConsumerTag), Reason, State).
+    case rabbit_fifo_client:cancel_checkout(quorum_ctag(ConsumerTag), Reason,
+                                            State0) of
+        {ok, _} = Ok ->
+            Ok;
+        {error, {shutdown, delete}, State} ->
+            {ok, State};
+        {Tag, Err, State} ->
+            case rabbit_amqqueue:lookup(amqqueue:get_name(Q)) of
+                {ok, Q1} when not ?amqqueue_state_is(Q1, deleting) ->
+                    {Tag, Err};
+                _ ->
+                    %% The queue is gone or going, along with its consumers.
+                    {ok, State}
+            end
+    end.
 
 supports_stateful_delivery() -> true.
 
