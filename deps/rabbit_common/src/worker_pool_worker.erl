@@ -160,25 +160,25 @@ clear_timeout(Key) ->
 
 get_timeouts() ->
     case get(timeouts) of
-        undefined -> dict:new();
-        Dict      -> Dict
+        undefined -> #{};
+        Timeouts  -> Timeouts
     end.
 
 set_timeout(Key, Time, Fun, Timeouts) ->
     _ = cancel_timeout(Key, Timeouts),
     TRef = erlang:send_after(Time, self(), {timeout, Key, Fun}),
-    NewTimeouts = dict:store(Key, TRef, Timeouts),
+    NewTimeouts = Timeouts#{Key => TRef},
     put(timeouts, NewTimeouts),
     {ok, Key}.
 
 cancel_timeout(Key, Timeouts) ->
-    case dict:find(Key, Timeouts) of
-        {ok, TRef} ->
+    case maps:take(Key, Timeouts) of
+        {TRef, Timeouts1} ->
             _ = erlang:cancel_timer(TRef),
             receive {timeout, Key, _} -> ok
             after 0 -> ok
             end,
-            dict:erase(Key, Timeouts);
+            Timeouts1;
         error ->
             Timeouts
     end.
