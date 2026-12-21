@@ -421,9 +421,9 @@ mcall(CallSpecs) ->
     {_, MRef} = spawn_monitor(
                   fun() ->
                           Refs = lists:foldl(
-                                   fun ({Dest, _Request}=S, Dict) ->
-                                           dict:store(do_mcall(S), Dest, Dict)
-                                   end, dict:new(), CallSpecs),
+                                   fun ({Dest, _Request}=S, Acc) ->
+                                           Acc#{do_mcall(S) => Dest}
+                                   end, #{}, CallSpecs),
                           collect_replies(Tag, Refs, [], [])
                   end),
     receive
@@ -458,7 +458,7 @@ msend(Dest, MRef, Request) ->
     erlang:send(Dest, {'$gen_call', {self(), MRef}, Request}, [noconnect]).
 
 collect_replies(Tag, Refs, Replies, Errors) ->
-    case dict:size(Refs) of
+    case map_size(Refs) of
         0 -> exit({Tag, {Replies, Errors}});
         _ -> receive
                  {MRef, Reply} ->
@@ -479,9 +479,9 @@ collect_replies(Tag, Refs, Replies, Errors) ->
 handle_call_result(MRef, Result, Refs, AccList) ->
     %% we avoid the mailbox scanning cost of a call to erlang:demonitor/{1,2}
     %% here, so we must cope with MRefs that we've already seen and erased
-    case dict:find(MRef, Refs) of
-        {ok, Pid} -> {dict:erase(MRef, Refs), [{Pid, Result}|AccList]};
-        _         -> {Refs, AccList}
+    case maps:take(MRef, Refs) of
+        {Pid, Refs1} -> {Refs1, [{Pid, Result}|AccList]};
+        error        -> {Refs, AccList}
     end.
 
 %% -----------------------------------------------------------------
