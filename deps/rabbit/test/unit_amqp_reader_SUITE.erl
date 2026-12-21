@@ -39,7 +39,8 @@ groups() ->
        valid_frame_header,
        close_frame_on_framing_error,
        close_frame_on_internal_error,
-       close_frame_on_abnormal_session_exit
+       close_frame_on_abnormal_session_exit,
+       close_frame_on_closed_connection
       ]},
      %% Run sequentially: each test case mocks the global rabbit_access_control module.
      {credential_tests, [],
@@ -240,6 +241,33 @@ close_frame_on_abnormal_session_exit(_Config) ->
                                condition = ?V_1_0_AMQP_ERROR_INTERNAL_ERROR,
                                description = {utf8, <<"internal error">>}}},
                  receive_close(Client)),
+
+    ok = gen_tcp:close(Client),
+    ok = gen_tcp:close(Server),
+    ok = gen_tcp:close(Listener),
+    passed.
+
+close_frame_on_closed_connection(_Config) ->
+    {ok, Listener} = gen_tcp:listen(0, [binary, {active, false}]),
+    {ok, Port} = inet:port(Listener),
+    {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}]),
+    {ok, Server} = gen_tcp:accept(Listener),
+    DeadSession = spawn(fun() -> ok end),
+    State0 = (test_state())#v1{connection_state = closed,
+                               callback = {frame_header, amqp},
+                               sock = Server,
+                               tracked_channels = #{0 => DeadSession}},
+    <<Header:8/binary, Body/binary>> =
+        iolist_to_binary(rabbit_amqp_writer:assemble_frame(0, #'v1_0.close'{}, amqp10_framing)),
+
+    {Micros, State} = timer:tc(
+                        fun() ->
+                                State1 = rabbit_amqp_reader:handle_input(Header, State0),
+                                rabbit_amqp_reader:handle_input(Body, State1)
+                        end),
+    ?assert(Micros < 1_000_000),
+    ?assertMatch(#v1{connection_state = closed}, State),
+    ?assertEqual({error, timeout}, gen_tcp:recv(Client, 0, 100)),
 
     ok = gen_tcp:close(Client),
     ok = gen_tcp:close(Server),

@@ -678,6 +678,9 @@ handle_connection_frame(
             ok = send_on_channel0(State, Open, amqp10_framing),
             State
     end;
+%% A second `close` reply is not allowed [2.7.9].
+handle_connection_frame(#'v1_0.close'{}, State = #v1{connection_state = closed}) ->
+    State;
 handle_connection_frame(#'v1_0.close'{}, State0) ->
     State = State0#v1{connection_state = closing},
     close(undefined, State).
