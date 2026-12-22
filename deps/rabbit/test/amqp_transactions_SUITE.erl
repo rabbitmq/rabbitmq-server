@@ -79,6 +79,8 @@ groups() ->
        xa_rollback_classic_queue_after_queue_crash,
        xa_rollback_classic_queue_then_queue_crash,
        xa_commit_classic_queue_after_unreadable_txn_file,
+       xa_delete_crashed_classic_queue_deletes_txn_file,
+       xa_recovery_deletes_unknown_txn_files,
        xa_commit_rejected_and_released_classic_queue,
        xa_prepare_fails_when_classic_queue_cannot_write,
        xa_prepare_retirement_fails_when_classic_queue_cannot_write,
@@ -2054,6 +2056,28 @@ xa_commit_classic_queue_after_unreadable_txn_file(Config) ->
     after
         ok = rpc(Config, application, unset_env, [rabbit, xa_prepared_resolve_interval])
     end.
+
+xa_delete_crashed_classic_queue_deletes_txn_file(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    QRes = rabbit_misc:r(<<"/">>, queue, QName),
+    Node = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
+    {Connection, _Session, Coordinator, LinkPair, Xid, _TxnId} =
+        prepare_classic_queue_branch(Config, QName),
+    File = rpc(Config, ?MODULE, classic_queue_txn_file, [QName]),
+    ok = rpc(Config, file, write_file, [File, <<"garbage">>]),
+    true = rpc(Config, erlang, exit, [classic_queue_pid(Config, QName), kill]),
+    eventually(?_assertEqual(crashed, rpc(Config, rabbit_amqqueue, pid_or_crashed, [Node, QRes]))),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QName),
+    ?assertNot(rpc(Config, filelib, is_file, [File])),
+    ok = amqp10_client:xa_rollback(Coordinator, Xid),
+    ok = cleanup(Connection, LinkPair, []).
+
+xa_recovery_deletes_unknown_txn_files(Config) ->
+    File = rpc(Config, ?MODULE, classic_queue_txn_file, [atom_to_binary(?FUNCTION_NAME)]),
+    ok = rpc(Config, filelib, ensure_dir, [File]),
+    ok = rpc(Config, file, write_file, [File, term_to_binary({1, []})]),
+    ok = rpc(Config, ?MODULE, restart_classic_queues, []),
+    ?assertNot(rpc(Config, filelib, is_file, [File])).
 
 %% The queue applies the outcomes of the deliveries that it took out of the
 %% backing queue at prepare.

@@ -29,6 +29,7 @@
          handle_info/2, handle_pre_hibernate/1, prioritise_call/4,
          prioritise_cast/3, prioritise_info/3, format_state/1, format_message_queue/2]).
 -export([is_policy_applicable/2]).
+-export([delete_txn_file/1, delete_unknown_txn_files/2]).
 
 %% A settlement that a session sent in a transaction.
 -record(retired, {
@@ -1502,7 +1503,7 @@ txn_write(State = #q{txns = Txns}, Sync) ->
     Prepared = [{TxnId, [mc:prepare(store, Msg) || #delivery{message = Msg} <- Posts],
                  [{Kind, DelFailed, mc:prepare(store, Msg)} || {Kind, DelFailed, Msg} <- Detached]}
                 || TxnId := #txn{prepared = true, posts = Posts, detached = Detached} <- Txns],
-    File = txn_file(State),
+    File = txn_file(qname(State)),
     Result = case Prepared of
                  [] ->
                      case file:delete(File) of
@@ -1538,20 +1539,39 @@ txn_write_file(File, Bin, false) ->
 
 %% Not in the directory of the queue, which the backing queue deletes, for
 %% example when the queue is purged.
-txn_file(State) ->
-    #resource{virtual_host = VHost} = QName = qname(State),
+txn_file(#resource{virtual_host = VHost} = QName) ->
     VHostDir = rabbit_vhost:msg_store_dir_path(VHost),
     QueueDir = rabbit_classic_queue_index_v2:queue_dir(VHostDir, QName),
-    filename:join([VHostDir, "txns", filename:basename(QueueDir)]).
+    filename:join(txn_dir(VHost), filename:basename(QueueDir)).
+
+txn_dir(VHost) ->
+    filename:join(rabbit_vhost:msg_store_dir_path(VHost), "txns").
 
 txn_delete_file(State) ->
     case txn_supported(State) of
-        true ->
-            case file:delete(txn_file(State)) of
-                {error, enoent} -> ok;
-                Res -> Res
-            end;
-        false ->
+        true -> delete_txn_file(qname(State));
+        false -> ok
+    end.
+
+-spec delete_txn_file(rabbit_amqqueue:name()) -> ok | {error, file:posix()}.
+delete_txn_file(QName) ->
+    case file:delete(txn_file(QName)) of
+        {error, enoent} -> ok;
+        Res -> Res
+    end.
+
+%% Deletes the files of the queues that the virtual host does not recover,
+%% such as non-durable queues, which do not survive a restart.
+-spec delete_unknown_txn_files(vhost:name(), [rabbit_amqqueue:name()]) -> ok.
+delete_unknown_txn_files(VHost, QNames) ->
+    Dir = txn_dir(VHost),
+    case file:list_dir(Dir) of
+        {ok, Files} ->
+            Known = [filename:basename(txn_file(QName)) || QName <- QNames],
+            Unknown = ordsets:subtract(ordsets:from_list(Files), ordsets:from_list(Known)),
+            _ = rabbit_file:recursive_delete([filename:join(Dir, F) || F <- Unknown]),
+            ok;
+        {error, _} ->
             ok
     end.
 
@@ -1563,7 +1583,7 @@ txn_read(new, State) ->
     {ok, []};
 txn_read(_Recover, State) ->
     case txn_supported(State) of
-        true -> txn_read_file(txn_file(State));
+        true -> txn_read_file(txn_file(qname(State)));
         false -> {ok, []}
     end.
 
@@ -1611,7 +1631,7 @@ txn_recovery_failed(Reason, State = #q{q = Q}) ->
     ?LOG_ERROR("~ts cannot start: failed to read prepared transactions from ~ts: ~tp. "
                "Restore the file, or move it away to discard the prepared transactions, "
                "and restart the node",
-               [rabbit_misc:rs(qname(State)), txn_file(State), Reason]),
+               [rabbit_misc:rs(qname(State)), txn_file(qname(State)), Reason]),
     _ = rabbit_amqqueue:store_queue(amqqueue:set_state(Q, crashed)),
     {stop, {txn_recovery_failed, Reason}, {error, txn_recovery_failed}, State}.
 
