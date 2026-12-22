@@ -3451,6 +3451,15 @@ evaluate_limit0(_Index, _BeforeState,
     %% max_length and/or max_bytes policies have just been deleted
     {Enqs, Effects} = unblock_enqueuers(Enqs0, Effects0),
     {State0#?STATE{enqueuers = Enqs}, Effects};
+evaluate_limit0(Index,
+                #?STATE{cfg = #cfg{overflow_strategy = reject_publish}},
+                #?STATE{cfg = #cfg{overflow_strategy = drop_head},
+                        enqueuers = Enqs0} = State0,
+                Effects0) ->
+    %% `drop_head' never blocks, so release the enqueuers that are blocked
+    {Enqs, Effects} = unblock_enqueuers(Enqs0, Effects0),
+    State = State0#?STATE{enqueuers = Enqs},
+    evaluate_limit0(Index, State, State, Effects);
 evaluate_limit0(Index, BeforeState,
                 #?STATE{cfg = #cfg{overflow_strategy = Strategy},
                         enqueuers = Enqs0} = State0,
