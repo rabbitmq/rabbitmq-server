@@ -469,6 +469,9 @@ init_per_testcase(Testcase, Config) ->
         single_active_cancel_and_consume_with_same_tag when IsMixed ->
             {skip, "single_active_cancel_and_consume_with_same_tag needs "
              "quorum queue machine version 10"};
+        queue_length_limit_policy_reject_publish_to_drop_head when IsMixed ->
+            {skip, "queue_length_limit_policy_reject_publish_to_drop_head "
+             "needs quorum queue machine version 10"};
         leadership_takeover when not SameKhepriMacVers ->
             {skip, "leadership_takeover will fail with a mix of Khepri state "
              "machine versions"};
