@@ -148,7 +148,8 @@ var ALL_COLUMNS =
      {'Statistics': [['file_descriptors',   'File descriptors',   true],
                      ['erlang_processes',   'Erlang processes',   true],
                      ['memory',             'Memory',             true],
-                     ['disk_space',         'Disk space',         true]],
+                     ['disk_space',         'Disk space',         true],
+                     ['mount_space',        'Other disks',        true]],
       'General': [['uptime',    'Uptime',       true],
                   ['cores',     'Cores',        true],
                   ['info',      'Info',         true],
@@ -396,6 +397,11 @@ var HELP = {
       free space alarm</a> for this node has gone off. It will block \
       incoming network traffic until the amount of free space exceeds \
       the limit.',
+
+    'mount-free-alarm':
+      'The free space alarm for this disk has gone off. It will block \
+      publishers to the queue types stored on this disk until the amount \
+      of free space exceeds the limit.',
 
     'message-get-requeue':
       '<p>Clicking "Get Message(s)" will consume messages from the queue. \

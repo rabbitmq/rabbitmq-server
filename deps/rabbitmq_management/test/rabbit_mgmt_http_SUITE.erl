@@ -147,6 +147,7 @@ all_tests() -> [
     auth_test,
     cluster_name_test,
     nodes_test,
+    nodes_mount_stats_test,
     memory_test,
     ets_tables_memory_test,
     vhosts_test,
@@ -372,6 +373,19 @@ init_per_testcase(Testcase = cluster_and_node_tags_test, Config) ->
       Config, rabbit_runtime_parameters, set_global,
       [cluster_tags, Tags, none]),
     rabbit_ct_helpers:testcase_started(Config, Testcase);
+init_per_testcase(Testcase = nodes_mount_stats_test, Config) ->
+    Limits = #{1 => #{name => <<"shown">>,
+                      mount => "/",
+                      limit => "1",
+                      queue_types => [<<"classic">>]},
+               2 => #{name => <<"hidden">>,
+                      mount => "/",
+                      limit => "1",
+                      queue_types => [<<"stream">>],
+                      display => false}},
+    rpc(Config, application, set_env, [rabbit, disk_free_limits, Limits]),
+    ok = rpc(Config, gen_server, call, [rabbit_disk_monitor, monitor_mounts]),
+    rabbit_ct_helpers:testcase_started(Config, Testcase);
 init_per_testcase(queues_detailed_test, Config) ->
     IsEnabled = rabbit_ct_broker_helpers:is_feature_flag_enabled(
                   Config, detailed_queues_endpoint),
@@ -454,6 +468,10 @@ end_per_testcase0(cluster_and_node_tags_test, Config) ->
       Config, rabbit_runtime_parameters, clear_global,
       [cluster_tags, none]),
     Config;
+end_per_testcase0(nodes_mount_stats_test, Config) ->
+    rpc(Config, application, unset_env, [rabbit, disk_free_limits]),
+    ok = rpc(Config, gen_server, call, [rabbit_disk_monitor, monitor_mounts]),
+    Config;
 end_per_testcase0(Testcase, Config)
   when Testcase == list_deprecated_features_test;
        Testcase == list_used_deprecated_features_test ->
@@ -501,6 +519,23 @@ nodes_test(Config) ->
     http_get(Config, Path, "user", "user", ?NOT_AUTHORISED),
     http_delete(Config, "/users/user", {group, '2xx'}),
     http_delete(Config, "/users/monitor", {group, '2xx'}),
+    passed.
+
+nodes_mount_stats_test(Config) ->
+    [Node] = http_get(Config, "/nodes"),
+    Path = "/nodes/" ++ binary_to_list(maps:get(name, Node)),
+    await_condition(
+      fun() ->
+              case maps:get(mount_stats, http_get(Config, Path, ?OK), []) of
+                  [#{name := <<"shown">>,
+                     available := Available,
+                     limit := 1,
+                     alarm := false}] when is_integer(Available) ->
+                      true;
+                  _ ->
+                      false
+              end
+      end),
     passed.
 
 memory_test(Config) ->

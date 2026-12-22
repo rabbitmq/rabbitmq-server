@@ -115,6 +115,7 @@
 <% } %>
       </td>
     </tr>
+<% if (node.disk_free_limit != 0) { %>
     <tr>
       <th>
         Disk space
@@ -131,6 +132,28 @@
 <% } %>
       </td>
     </tr>
+<% } %>
+<%
+   var mounts = node.mount_stats || [];
+   for (var i = 0; i < mounts.length; i++) {
+     var mount = mounts[i];
+%>
+    <tr>
+      <th>
+        <%= fmt_string(mount.name) %> disk space
+      </th>
+      <td>
+<% if (typeof mount.available == 'number') { %>
+<%= node_stat_bar('available', 'limit', 'low watermark', mount, fmt_bytes_axis,
+                  mount.alarm ? 'red' : 'green',
+                  mount.alarm ? 'mount-free-alarm' : null,
+                  true) %>
+<% } else { %>
+         (not available)
+<% } %>
+      </td>
+    </tr>
+<% } %>
   </table>
 </div>
 </div>

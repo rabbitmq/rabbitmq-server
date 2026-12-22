@@ -90,8 +90,28 @@
   <% if (show_column('overview', 'memory')) { %>
     <th>Memory <span class="help" id="memory-calculation-strategy"></span></th>
   <% } %>
-  <% if (show_column('overview', 'disk_space')) { %>
+  <%
+    var show_disk_space = show_column('overview', 'disk_space') &&
+      nodes.some(function(n) { return n.disk_free_limit != 0; });
+  %>
+  <% if (show_disk_space) { %>
     <th>Disk space</th>
+  <% } %>
+  <%
+    var mount_names = [];
+    if (show_column('overview', 'mount_space')) {
+      for (var i = 0; i < nodes.length; i++) {
+        var mounts = nodes[i].mount_stats || [];
+        for (var j = 0; j < mounts.length; j++) {
+          if (mount_names.indexOf(mounts[j].name) == -1) {
+            mount_names.push(mounts[j].name);
+          }
+        }
+      }
+    }
+  %>
+  <% for (var i = 0; i < mount_names.length; i++) { %>
+    <th><%= fmt_string(mount_names[i]) %> disk space</th>
   <% } %>
   <% if (show_column('overview', 'uptime')) { %>
     <th>Uptime</th>
@@ -113,7 +133,10 @@
      var node = nodes[i];
      if(!disable_stats) {
           var colspan = group_count('overview', 'Statistics', []) +
-                        group_count('overview', 'General', []);
+                        group_count('overview', 'General', []) -
+                        (show_column('overview', 'disk_space') ? 1 : 0) -
+                        (show_column('overview', 'mount_space') ? 1 : 0) +
+                        (show_disk_space ? 1 : 0) + mount_names.length;
                         } else {
           var colspan = [];
           }
@@ -168,14 +191,27 @@
     <% } %>
      </td>
   <% } %>
-  <% if (show_column('overview', 'disk_space')) { %>
+  <% if (show_disk_space) { %>
      <td>
-
-    <% if (node.disk_free_limit != 'disk_free_monitoring_disabled') { %>
+    <% if (node.disk_free_limit == 0) { %>
+    <% } else if (node.disk_free_limit != 'disk_free_monitoring_disabled') { %>
         <%= node_stat_bar('disk_free', 'disk_free_limit', 'low watermark', node, fmt_bytes_axis,
                           node.disk_free_alarm ? 'red' : 'green',
                           node.disk_free_alarm ? 'disk-free-alarm' : null, true) %>
     <% } else { %>
+         (not available)
+    <% } %>
+     </td>
+  <% } %>
+  <% for (var j = 0; j < mount_names.length; j++) {
+       var mount = (node.mount_stats || []).find(function(m) { return m.name == mount_names[j]; });
+  %>
+     <td>
+    <% if (mount && typeof mount.available == 'number') { %>
+        <%= node_stat_bar('available', 'limit', 'low watermark', mount, fmt_bytes_axis,
+                          mount.alarm ? 'red' : 'green',
+                          mount.alarm ? 'mount-free-alarm' : null, true) %>
+    <% } else if (mount) { %>
          (not available)
     <% } %>
      </td>

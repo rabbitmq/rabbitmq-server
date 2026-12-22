@@ -24,7 +24,8 @@
 -define(PERSISTER_KEYS, [persister_stats]).
 
 -define(OTHER_KEYS, [name, partitions, os_pid, fd_total, sockets_total, mem_limit,
-                     mem_alarm, disk_free_limit, disk_free_alarm, proc_total,
+                     mem_alarm, disk_free_limit, disk_free_alarm, mount_stats,
+                     proc_total,
                      rates_mode, uptime, run_queue, processors, exchange_types,
                      auth_mechanisms, applications, contexts, log_files,
                      db_dir, config_files, net_ticktime, enabled_plugins,
@@ -157,6 +158,17 @@ get_disk_free_limit() -> ?SAFE_CALL(rabbit_disk_monitor:get_disk_free_limit(),
 get_disk_free() -> ?SAFE_CALL(rabbit_disk_monitor:get_disk_free(),
                               disk_free_monitoring_disabled).
 
+get_mount_stats() ->
+    [[{name, Name},
+      {available, Available},
+      {limit, Limit},
+      {alarm, Alarm}]
+     || #{name := Name,
+          available := Available,
+          limit := Limit,
+          alarm := Alarm,
+          display := true} <- rabbit_disk_monitor:get_mount_free()].
+
 log_fd_warning_once(Fmt, Args, #state{fd_warning_logged = undefined}=State) ->
     % no warning has been logged, so log it and make a note of when
     ok = ?LOG_WARNING(Fmt, Args),
@@ -229,6 +241,8 @@ i(disk_free, State) ->
     {State, get_disk_free()};
 i(disk_free_alarm, State) ->
     {State, resource_alarm_set(disk)};
+i(mount_stats, State) ->
+    {State, get_mount_stats()};
 i(contexts, State) ->
     {State, rabbit_web_dispatch_contexts()};
 i(uptime, State) ->
