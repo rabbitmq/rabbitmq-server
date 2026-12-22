@@ -81,14 +81,15 @@ jobs:
   selenium:
     needs: build
     runs-on: ubuntu-latest
-    # A set takes about 15 minutes, so a timeout points to an infra or script problem.
+    # A set takes about 10 minutes, so a timeout points to an infra or script problem.
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-        - { suite: short-suite-management-ui, set: 1, set_count: 2 }
-        - { suite: short-suite-management-ui, set: 2, set_count: 2 }
+        - { suite: short-suite-management-ui, set: 1, set_count: 3 }
+        - { suite: short-suite-management-ui, set: 2, set_count: 3 }
+        - { suite: short-suite-management-ui, set: 3, set_count: 3 }
     env:
       SELENIUM_DIR: selenium
       DOCKER_NETWORK: rabbitmq_net
