@@ -1,5 +1,6 @@
 name: Test Authentication/Authorization backends via mutiple messaging protocols
 on:
+<<<<<<< HEAD
   push:
     branches:
       - main
@@ -13,6 +14,8 @@ on:
       - 'selenium/**'
       - 'scripts/**'
       - .github/workflows/test-authnz.yaml
+=======
+>>>>>>> a88bf71 (Selenium: build the image once and run UI suites in parallel sets)
   pull_request:
     paths:
       - 'selenium/**'

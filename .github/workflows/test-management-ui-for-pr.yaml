@@ -11,9 +11,18 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+env:
+  ERLANG_VERSION: "29.1"
+  ELIXIR_VERSION: "1.20"
 jobs:
+<<<<<<< HEAD
   selenium:
     runs-on: ubuntu-22.04
+=======
+  build:
+    runs-on: ubuntu-latest
+<<<<<<< HEAD
+>>>>>>> a88bf71 (Selenium: build the image once and run UI suites in parallel sets)
     # Hard timeout of 1h. This should be more than sufficient to complete. If the workflow times outputs,
     # it very likely there's an issue with either infra or some script.
     timeout-minutes: 60
@@ -30,6 +39,11 @@ jobs:
     env:
       SELENIUM_DIR: selenium
       DOCKER_NETWORK: rabbitmq_net
+=======
+    timeout-minutes: 30
+    outputs:
+      image_tag: ${{ steps.image.outputs.image_tag }}
+>>>>>>> a20b9b9 (Selenium: build the image once and run UI suites in parallel sets)
     steps:
     - name: Checkout
       uses: actions/checkout@v7
@@ -37,16 +51,62 @@ jobs:
     - name: Configure OTP & Elixir
       uses: erlef/setup-beam@v1
       with:
-        otp-version: ${{ matrix.erlang_version }}
-        elixir-version: ${{ matrix.elixir_version }}
+        otp-version: ${{ env.ERLANG_VERSION }}
+        elixir-version: ${{ env.ELIXIR_VERSION }}
         hexpm-mirrors: |
           https://builds.hex.pm
           https://cdn.jsdelivr.net/hex
 
-    - name: Build & Load RabbitMQ OCI
+    - name: Build RabbitMQ OCI
       run: |
-         make package-generic-unix
-         make docker-image OTP_VERSION=${{ matrix.erlang_version }}
+        make package-generic-unix
+        make docker-image OTP_VERSION=${ERLANG_VERSION}
+
+    - name: Save RabbitMQ OCI
+      id: image
+      run: |
+        IMAGE_TAG=$(find PACKAGES/rabbitmq-server-generic-unix-*.tar.xz | awk -F 'PACKAGES/rabbitmq-server-generic-unix-|.tar.xz' '{print $2}')
+        docker save pivotalrabbitmq/rabbitmq:$IMAGE_TAG | gzip > rabbitmq-image.tar.gz
+        echo "image_tag=${IMAGE_TAG}" >> $GITHUB_OUTPUT
+
+    - name: Upload RabbitMQ OCI
+      uses: actions/upload-artifact@v7
+      with:
+        name: rabbitmq-image
+        path: rabbitmq-image.tar.gz
+        compression-level: 0
+        retention-days: 3
+        overwrite: true
+
+  selenium:
+    needs: build
+    runs-on: ubuntu-latest
+    # A set takes about 15 minutes, so a timeout points to an infra or script problem.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - { suite: short-suite-management-ui, set: 1, set_count: 2 }
+        - { suite: short-suite-management-ui, set: 2, set_count: 2 }
+    env:
+      SELENIUM_DIR: selenium
+      DOCKER_NETWORK: rabbitmq_net
+      IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
+      SELENIUM_SET: ${{ matrix.set }}
+      SELENIUM_SET_COUNT: ${{ matrix.set_count }}
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+
+    - name: Download RabbitMQ OCI
+      uses: actions/download-artifact@v8
+      with:
+        name: rabbitmq-image
+
+    - name: Load RabbitMQ OCI
+      run: |
+        docker load --input rabbitmq-image.tar.gz
 
     - name: Configure Docker Network
       run: |
@@ -57,23 +117,21 @@ jobs:
         cd ${SELENIUM_DIR}
         docker build -t mocha-test --target test .
 
-    - name: Run short UI suites on a standalone rabbitmq server
+    - name: Run ${{ matrix.suite }}, set ${{ matrix.set }} of ${{ matrix.set_count }}
       id: tests
       run: |
-        export IMAGE_TAG=$(find PACKAGES/rabbitmq-server-generic-unix-*.tar.xz | awk -F 'PACKAGES/rabbitmq-server-generic-unix-|.tar.xz' '{print $2}')
-        export CONF_DIR_PREFIX="$(mktemp -d)" 
+        export CONF_DIR_PREFIX="$(mktemp -d)"
         export RABBITMQ_DOCKER_IMAGE=pivotalrabbitmq/rabbitmq:$IMAGE_TAG
         echo "Running selenium tests with "
         echo " - CONF_DIR_PREFIX: ${CONF_DIR_PREFIX}"
         echo " - IMAGE_TAG: ${IMAGE_TAG}"
-        echo " - RABBITMQ_DOCKER_IMAGE: ${RABBITMQ_DOCKER_IMAGE}"       
+        echo " - RABBITMQ_DOCKER_IMAGE: ${RABBITMQ_DOCKER_IMAGE}"
         echo "SELENIUM_ARTIFACTS=${CONF_DIR_PREFIX}" >> $GITHUB_ENV
-        ${SELENIUM_DIR}/run-suites.sh short-suite-management-ui
-      
+        ${SELENIUM_DIR}/run-suites.sh ${{ matrix.suite }}
+
     - name: Upload Test Artifacts
       if: ${{ failure() && steps.tests.outcome == 'failure' }}
       uses: actions/upload-artifact@v7
       with:
-        name: test-artifacts-${{ matrix.browser }}-${{ matrix.erlang_version }}
+        name: test-artifacts-${{ matrix.suite }}-set-${{ matrix.set }}
         path: ${{ env.SELENIUM_ARTIFACTS }}/*
-
