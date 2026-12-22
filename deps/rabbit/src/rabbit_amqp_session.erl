@@ -2658,13 +2658,8 @@ handle_queue_actions(Actions, State) ->
               txn_prepare_failed(QName, TxnId, "failed to keep the transaction", S);
           ({txn_settled, _QName, Correlations}, S) ->
               txn_work_confirmed(Correlations, S);
-          ({txn_rejected, QName, Reason, Correlations}, S0) ->
-              S = txn_work_confirmed(Correlations, S0),
-              txn_rollback_only(
-                txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
-                          "~ts rejected a transactional settlement: ~ts",
-                          [rabbit_misc:rs(QName), Reason]),
-                S);
+          ({txn_rejected, QName, Reason, Correlations}, S) ->
+              txn_settlement_rejected(QName, Reason, Correlations, S);
           (_Action, S) ->
               %% Ignore 'block' and 'unblock' queue actions since we rely on our
               %% own mechanism to detect if a client sends to fast into a link:
@@ -4053,6 +4048,24 @@ txn_transfer_done(_, _, _, State) ->
 txn_work_confirmed(Correlations, #state{txn = #txn{unconfirmed = Unconfirmed} = Txn} = State) ->
     State#state{txn = Txn#txn{unconfirmed = maps:without(Correlations, Unconfirmed)}};
 txn_work_confirmed(_Correlations, State) ->
+    State.
+
+%% A queue can reject a settlement after its transaction has finished, for
+%% example when it applies the settlement after the apply timeout.
+txn_settlement_rejected(QName, Reason, Correlations,
+                        #state{txn = #txn{unconfirmed = Unconfirmed}} = State0) ->
+    case lists:any(fun(C) -> is_map_key(C, Unconfirmed) end, Correlations) of
+        true ->
+            State = txn_work_confirmed(Correlations, State0),
+            txn_rollback_only(
+              txn_error(?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK,
+                        "~ts rejected a transactional settlement: ~ts",
+                        [rabbit_misc:rs(QName), Reason]),
+              State);
+        false ->
+            State0
+    end;
+txn_settlement_rejected(_QName, _Reason, _Correlations, State) ->
     State.
 
 %% "If the resource can no longer apply the outcome that it originally indicated

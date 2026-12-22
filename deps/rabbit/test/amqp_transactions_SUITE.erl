@@ -123,6 +123,7 @@ groups() ->
        second_pipelined_declare,
        commit_apply_timeout,
        rollback_apply_timeout,
+       settlement_rejected_after_apply_timeout,
        detach_control_link_while_committing,
        rollback_only_after_control_link_detached,
        interleave_non_transactional_posting,
@@ -1600,6 +1601,36 @@ retirement_from_auto_delete_classic_queue_deleted(Config) ->
     ok = amqp10_client:discharge_txn(Coordinator, TxnId, false),
     ?assertEqual([<<"m1">>], consume(Session, QQ, 1)),
     ok = cleanup(Connection, LinkPair, [QQ]).
+
+%% A queue that rejects a settlement after its transaction has finished does
+%% not roll back the next transaction.
+settlement_rejected_after_apply_timeout(Config) ->
+    ok = rpc(Config, application, set_env, [rabbit, amqp_transaction_apply_timeout, 500]),
+    try
+        QName = atom_to_binary(?FUNCTION_NAME),
+        {Connection, Session, Coordinator, LinkPair} = init_txn_with_link_pair(Config),
+        ok = declare_transient_classic_queue(LinkPair, QName),
+        ok = publish(Session, QName, [<<"m1">>]),
+        {Receiver, [D1]} = receive_deliveries(Session, QName, 1),
+        QPid = classic_queue_pid(Config, QName),
+        {ok, TxnId1} = amqp10_client:declare_txn(Coordinator),
+        ok = rpc(Config, sys, suspend, [QPid]),
+        ok = amqp10_client_session:disposition(
+               Receiver, D1, D1, false, {transactional_state, TxnId1, accepted}),
+        ok = amqp10_client:discharge_txn(Coordinator, TxnId1, true),
+        %% The queue applies this settlement first, as `complete' casts have a
+        %% higher priority.
+        ok = amqp10_client_session:disposition(Receiver, D1, D1, true, accepted),
+        {ok, TxnId2} = amqp10_client:declare_txn(Coordinator),
+        ok = rpc(Config, sys, resume, [QPid]),
+        Sender = attach_sender(Session, rabbitmq_amqp_address:queue(QName)),
+        ok = send_txn(Sender, TxnId2, <<"m2">>, false),
+        ?assertEqual({transactional_state, TxnId2, accepted}, receive_disposition(<<"m2">>)),
+        ok = amqp10_client:discharge_txn(Coordinator, TxnId2, false),
+        ok = cleanup(Connection, LinkPair, [QName])
+    after
+        ok = rpc(Config, application, unset_env, [rabbit, amqp_transaction_apply_timeout])
+    end.
 
 %% A transactional settlement can reach the queue after its delivery has gone,
 %% for example through the delegate of another node.
