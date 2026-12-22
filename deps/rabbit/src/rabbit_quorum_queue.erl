@@ -1323,7 +1323,7 @@ maybe_apply_policies(Q, #{config := CurrentConfig}) ->
 
 canonicalize_delivery_limit(Config) ->
     case maps:get(delivery_limit, Config, undefined) of
-        Value when is_integer(Value) orelse
+        Value when is_integer(Value) andalso
                    Value < 0 ->
             Config#{delivery_limit => undefined};
         _ -> Config
