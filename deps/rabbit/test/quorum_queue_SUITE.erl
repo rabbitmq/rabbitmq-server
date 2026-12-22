@@ -244,6 +244,7 @@ all_tests() ->
      queue_length_limit_drop_head,
      queue_length_limit_reject_publish,
      queue_length_limit_policy_cleared,
+     queue_length_limit_policy_reject_publish_to_drop_head,
      subscribe_redelivery_limit,
      subscribe_redelivery_limit_disable,
      subscribe_redelivery_limit_many,
@@ -469,6 +470,9 @@ init_per_testcase(Testcase, Config) ->
         single_active_cancel_and_consume_with_same_tag when IsMixed ->
             {skip, "single_active_cancel_and_consume_with_same_tag needs "
              "quorum queue machine version 10"};
+        queue_length_limit_policy_reject_publish_to_drop_head when IsMixed ->
+            {skip, "queue_length_limit_policy_reject_publish_to_drop_head "
+             "needs quorum queue machine version 10"};
         leadership_takeover when not SameKhepriMacVers ->
             {skip, "leadership_takeover will fail with a mix of Khepri state "
              "machine versions"};
@@ -6372,6 +6376,36 @@ queue_length_limit_policy_cleared(Config) ->
                 ?DEFAULT_AWAIT),
     ok = publish_confirm(Ch, QQ),
     wait_for_messages_ready(Servers, RaName, 4).
+
+queue_length_limit_policy_reject_publish_to_drop_head(Config) ->
+    [Server | _] = Servers = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+
+    Ch = rabbit_ct_client_helpers:open_channel(Config, Server),
+    QQ = ?config(queue_name, Config),
+    ?assertEqual({'queue.declare_ok', QQ, 0, 0},
+                 declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>}])),
+    ok = rabbit_ct_broker_helpers:set_policy(
+           Config, 0, <<"max-length">>, QQ, <<"queues">>,
+           [{<<"max-length">>, 2},
+            {<<"overflow">>, <<"reject-publish">>}]),
+    RaName = ra_name(QQ),
+    ?awaitMatch({ok, #{machine := #{config := #{max_length := 2}}}, _},
+                ra:member_overview({RaName, Server}),
+                ?DEFAULT_AWAIT),
+    #'confirm.select_ok'{} = amqp_channel:call(Ch, #'confirm.select'{}),
+    publish_confirm_many(Ch, QQ, 3), %% QQs allow one message above the limit
+    wait_for_messages_ready(Servers, RaName, 3),
+    fail = publish_confirm(Ch, QQ),
+    ok = rabbit_ct_broker_helpers:set_policy(
+           Config, 0, <<"max-length">>, QQ, <<"queues">>,
+           [{<<"max-length">>, 2},
+            {<<"overflow">>, <<"drop-head">>}]),
+    ?awaitMatch({ok, #{machine := #{config := #{overflow_strategy := drop_head}}}, _},
+                ra:member_overview({RaName, Server}),
+                ?DEFAULT_AWAIT),
+    ok = publish_confirm(Ch, QQ),
+    wait_for_messages_ready(Servers, RaName, 2),
+    ok = rabbit_ct_broker_helpers:clear_policy(Config, 0, <<"max-length">>).
 
 purge(Config) ->
     [Server | _] = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),

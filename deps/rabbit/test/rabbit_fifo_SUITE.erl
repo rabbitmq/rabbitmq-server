@@ -3404,6 +3404,30 @@ reject_publish_purge_test(Config) ->
     ?ASSERT_EFF({send_msg, P, {queue_status, go}, [ra_event]}, P == Pid1, Efx1),
     ok.
 
+reject_publish_to_drop_head_test(Config) ->
+    Conf = #{name => ?FUNCTION_NAME,
+             queue_resource => rabbit_misc:r("/", queue, ?FUNCTION_NAME_B),
+             max_length => 2,
+             overflow_strategy => reject_publish},
+    State0 = init(Conf),
+    Pid1 = test_util:fake_pid(node()),
+    {State1, ok, [_]} = apply(meta(Config, 1), make_register_enqueuer(Pid1), State0),
+    {State2, ok, _} = apply(meta(Config, 2, ?LINE, {notify, 1, Pid1}),
+                            rabbit_fifo:make_enqueue(Pid1, 1, one), State1),
+    {State3, ok, _} = apply(meta(Config, 3, ?LINE, {notify, 2, Pid1}),
+                            rabbit_fifo:make_enqueue(Pid1, 2, two), State2),
+    {State4, ok, Efx} = apply(meta(Config, 4, ?LINE, {notify, 3, Pid1}),
+                              rabbit_fifo:make_enqueue(Pid1, 3, three), State3),
+    ?ASSERT_EFF({send_msg, P, {queue_status, reject_publish}, [ra_event]}, P == Pid1, Efx),
+    {State5, ok, Efx1} =
+        apply(meta(Config, 5),
+              rabbit_fifo:make_update_config(Conf#{overflow_strategy => drop_head}),
+              State4),
+    ?assertMatch([_], [go || {send_msg, P, {queue_status, go}, [ra_event]} <- Efx1,
+                             P == Pid1]),
+    ?assertMatch(#{num_ready_messages := 2}, rabbit_fifo:overview(State5)),
+    ok.
+
 reject_publish_applied_after_limit_test(Config) ->
     QName = rabbit_misc:r("/", queue, ?FUNCTION_NAME_B),
     InitConf = #{name => ?FUNCTION_NAME,
