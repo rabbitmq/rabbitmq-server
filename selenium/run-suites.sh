@@ -47,6 +47,20 @@ if [ -z "$SUITES_LIST" ]; then
   exit 1
 fi
 
+if [ -n "${SELENIUM_SET_COUNT:-}" ]; then
+  if ! [[ "$SELENIUM_SET_COUNT" =~ ^[1-9][0-9]*$ && "${SELENIUM_SET:-}" =~ ^[1-9][0-9]*$ ]] \
+      || [ "$SELENIUM_SET" -gt "$SELENIUM_SET_COUNT" ]; then
+    echo "Error: SELENIUM_SET must be between 1 and SELENIUM_SET_COUNT ($SELENIUM_SET_COUNT), got '${SELENIUM_SET:-}'"
+    exit 1
+  fi
+  echo "Running set $SELENIUM_SET of $SELENIUM_SET_COUNT"
+  SUITES_LIST=$(echo "$SUITES_LIST" | awk -v set="$SELENIUM_SET" -v count="$SELENIUM_SET_COUNT" '(NR - 1) % count == set - 1')
+  if [ -z "$SUITES_LIST" ]; then
+    echo "Error: set $SELENIUM_SET of $SELENIUM_SET_COUNT is empty, '$TARGET' has fewer suites than sets"
+    exit 1
+  fi
+fi
+
 TOTAL_SUITES=$(echo "$SUITES_LIST" | wc -l | awk '{print $1}')
 
 while read -r SUITE
