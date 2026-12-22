@@ -35,6 +35,8 @@ groups() ->
                            expires_counts_node_downtime_priority_queue,
                            exclusive_queue_record_deleted_before_process_exits_on_close,
                            exclusive_queue_record_deleted_before_process_exits_on_kill,
+                           declare_timeout_leaves_no_record_exclusive,
+                           declare_timeout_leaves_no_record_non_exclusive,
                            dead_letter_tag_not_pending
                            ]
      },
@@ -42,6 +44,7 @@ groups() ->
                            leader_locator_client_local,
                            leader_locator_balanced,
                            locator_deprecated,
+                           cleanup_waits_for_local_delete,
                            expires_policy_removed_before_restart
                           ]
      }].
@@ -241,6 +244,104 @@ exclusive_queue_record_deleted_before_process_exits(Config, CloseFun) ->
     after
         [ok = rpc(Config, sys, resume, [W]) || W <- Workers]
     end.
+
+declare_timeout_leaves_no_record_exclusive(Config) ->
+    declare_timeout_leaves_no_record(Config, ?FUNCTION_NAME, true).
+
+declare_timeout_leaves_no_record_non_exclusive(Config) ->
+    declare_timeout_leaves_no_record(Config, ?FUNCTION_NAME, false).
+
+declare_timeout_leaves_no_record(Config, TestCase, Exclusive) ->
+    QName = atom_to_binary(TestCase),
+    Name = rabbit_misc:r(<<"/">>, queue, QName),
+    Declare = #'queue.declare'{queue = QName,
+                               durable = not Exclusive,
+                               exclusive = Exclusive,
+                               auto_delete = true},
+    Cleanup = rabbit_classic_queue_cleanup,
+    [Ch1, Ch2] = [unmanaged_channel(Config) || _ <- lists:seq(1, 2)],
+    OldTimeout = rpc(Config, application, get_env, [khepri, default_timeout]),
+    ok = rpc(Config, application, set_env, [khepri, default_timeout, 1000]),
+    ok = rpc(Config, sys, suspend, [rabbitmq_metadata]),
+    [{Name, OldPid}] = try
+        assert_declare_error(
+          Ch1, Declare, <<"metadata store operation timed out">>),
+        assert_declare_error(
+          Ch2, Declare, <<"cleanup of timed out queue declarations">>),
+        rpc(Config, ets, lookup, [Cleanup, Name])
+    after
+        ok = rpc(Config, sys, resume, [rabbitmq_metadata]),
+        ok = case OldTimeout of
+                 {ok, T} ->
+                     rpc(Config, application, set_env,
+                         [khepri, default_timeout, T]);
+                 undefined ->
+                     rpc(Config, application, unset_env,
+                         [khepri, default_timeout])
+             end
+    end,
+    ok = rpc(Config, rabbit_khepri, fence, [infinity]),
+    ?awaitMatch(true, rpc(Config, Cleanup, can_declare, [Name]), 10_000),
+    ?assertEqual({error, not_found}, lookup_queue(Config, QName)),
+    {Conn3, Ch3} = rabbit_ct_client_helpers:open_connection_and_channel(
+                     Config, 0),
+    ?assertMatch(#'queue.declare_ok'{}, amqp_channel:call(Ch3, Declare)),
+    NewPid = get_queue_pid(Config, QName),
+    ok = rpc(Config, Cleanup, schedule, [Name, OldPid]),
+    ?awaitMatch(true, rpc(Config, Cleanup, can_declare, [Name]), 10_000),
+    ?assertEqual(NewPid, get_queue_pid(Config, QName)),
+    delete_queues(Ch3, [QName]),
+    ok = rabbit_ct_client_helpers:close_connection(Conn3).
+
+unmanaged_channel(Config) ->
+    Conn = rabbit_ct_client_helpers:open_unmanaged_connection(Config),
+    {ok, Ch} = amqp_connection:open_channel(Conn),
+    Ch.
+
+assert_declare_error(Ch, Declare, Reason) ->
+    try amqp_channel:call(Ch, Declare) of
+        Result -> ct:fail({unexpected_declare_result, Result})
+    catch
+        exit:{{shutdown, {connection_closing,
+                          {server_initiated_close, 541, Text}}}, _} ->
+            ?assertNotEqual(nomatch, binary:match(Text, Reason))
+    end.
+
+cleanup_waits_for_local_delete(Config) ->
+    Store = rabbit_khepri:get_store_id(),
+    Node = get_node_config(Config, 0, nodename),
+    {ok, Members, {Store, Leader}} = ra:members({Store, Node}),
+    [Follower | _] = [N || {_, N} <- Members, N =/= Leader],
+    ok = rpc(Config, Follower, ?MODULE, cleanup_on_follower, [Store, Leader]).
+
+cleanup_on_follower(Store, Leader) ->
+    Name = rabbit_misc:r(<<"/">>, queue, <<"cleanup-on-follower">>),
+    Pid = spawn(fun() -> ok end),
+    Q = amqqueue:new(Name, Pid, true, false, none, [], <<"/">>, #{}),
+    {created, Q} = rabbit_db_queue:create_or_get(Q),
+    Cleanup = rabbit_classic_queue_cleanup,
+    OldTimeout = khepri_app:get_default_timeout(),
+    ok = sys:suspend(Cleanup),
+    try
+        ok = Cleanup:schedule(Name, Pid),
+        ok = rabbit_khepri:fence(10_000),
+        ok = sys:suspend(Store),
+        try
+            ok = application:set_env(khepri, default_timeout, 1000),
+            ok = Cleanup:delete_records([{Name, Pid}]),
+            ?assertEqual({error, not_found},
+                         erpc:call(Leader, rabbit_db_queue, get, [Name])),
+            ?assertEqual({ok, Q}, rabbit_db_queue:get(Name)),
+            ?assertNot(Cleanup:can_declare(Name))
+        after
+            ok = application:set_env(khepri, default_timeout, OldTimeout),
+            ok = sys:resume(Store)
+        end
+    after
+        ok = sys:resume(Cleanup)
+    end,
+    ?awaitMatch(true, Cleanup:can_declare(Name), 10_000),
+    ?assertEqual({error, not_found}, rabbit_db_queue:get(Name)).
 
 worker_pool_workers(Config) ->
     Children = rpc(Config, supervisor, which_children, [worker_pool_sup]),
