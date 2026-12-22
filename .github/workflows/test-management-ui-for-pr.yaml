@@ -22,6 +22,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
 <<<<<<< HEAD
+<<<<<<< HEAD
 >>>>>>> a88bf71 (Selenium: build the image once and run UI suites in parallel sets)
     # Hard timeout of 1h. This should be more than sufficient to complete. If the workflow times outputs,
     # it very likely there's an issue with either infra or some script.
@@ -40,10 +41,11 @@ jobs:
       SELENIUM_DIR: selenium
       DOCKER_NETWORK: rabbitmq_net
 =======
+=======
+>>>>>>> b877510 (Resolve conflicts #18881 #18873)
     timeout-minutes: 30
     outputs:
       image_tag: ${{ steps.image.outputs.image_tag }}
->>>>>>> a20b9b9 (Selenium: build the image once and run UI suites in parallel sets)
     steps:
     - name: Checkout
       uses: actions/checkout@v7
