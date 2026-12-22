@@ -253,11 +253,11 @@ handle_call({set_enabled, _Enabled = false}, _From, State = #state{enabled = fal
   ?LOG_INFO("Free disk space monitor was already disabled"),
   {reply, ok, State#state{enabled = false}};
 
-handle_call(monitor_mounts, _From, State) ->
+handle_call(monitor_mounts, _From, State0) ->
+    State = State0#state{mounts = mounts()},
     case State of
         #state{enabled = true} ->
-            State1 = State#state{mounts = mounts()},
-            {reply, ok, internal_update(State1)};
+            {reply, ok, internal_update(State)};
         #state{enabled = false} ->
             {reply, ok, State}
     end;

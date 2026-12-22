@@ -35,7 +35,8 @@ groups() ->
           set_disk_free_limit_command
         ]},
       {per_queue_type_alarm_tests, [], [
-          per_queue_type_alarm_clears_when_limit_lowered
+          per_queue_type_alarm_clears_when_limit_lowered,
+          mounts_are_loaded_while_disabled
         ]}
     ].
 
@@ -217,6 +218,31 @@ per_queue_type_alarm_clears_when_limit_lowered(Config) ->
     ok = rabbit_ct_helpers:await_condition(
            fun() -> not has_local_alarm(Config, QTAlarm) end),
     ok.
+
+mounts_are_loaded_while_disabled(Config) ->
+    {ok, Limits0} = rabbit_ct_broker_helpers:rpc(
+                      Config, 0, application, get_env,
+                      [rabbit, disk_free_limits]),
+    Limits = Limits0#{2 => #{name => <<"late">>,
+                             mount => "/",
+                             limit => "1",
+                             queue_types => [<<"quorum">>]}},
+    ok = rabbit_ct_broker_helpers:rpc(
+           Config, 0, application, set_env, [rabbit, disk_free_limits, Limits]),
+    ok = rabbit_ct_broker_helpers:rpc(
+           Config, 0, rabbit_disk_monitor, set_enabled, [false]),
+    ok = rabbit_ct_broker_helpers:rpc(
+           Config, 0, gen_server, call, [rabbit_disk_monitor, monitor_mounts]),
+    ok = rabbit_ct_broker_helpers:rpc(
+           Config, 0, rabbit_disk_monitor, set_enabled, [true]),
+    Names = [Name || #{name := Name} <- rabbit_ct_broker_helpers:rpc(
+                                          Config, 0, rabbit_disk_monitor,
+                                          get_mount_free, [])],
+    ok = rabbit_ct_broker_helpers:rpc(
+           Config, 0, application, set_env, [rabbit, disk_free_limits, Limits0]),
+    ok = rabbit_ct_broker_helpers:rpc(
+           Config, 0, gen_server, call, [rabbit_disk_monitor, monitor_mounts]),
+    ?assert(lists:member(<<"late">>, Names)).
 
 has_local_alarm(Config, Alarm) ->
     Alarms = rabbit_ct_broker_helpers:rpc(
