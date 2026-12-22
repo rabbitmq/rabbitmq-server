@@ -142,6 +142,9 @@
              next_tag,
              %% messages pending consumer acknowledgement
              unacked_message_q,
+             %% unacked messages by delivery tag that were skipped by an
+             %% out of order ack, all older than those in `unacked_message_q'
+             unacked_skipped = #{},
              %% a map of consumer tags to
              %% consumer details: #amqqueue record, acknowledgement mode,
              %% consumer exclusivity, etc
@@ -811,6 +814,7 @@ terminate(_Reason,
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
 
+<<<<<<< HEAD
 format_state(#ch{} = S) ->
     format_state(application:get_env(rabbit, summarize_process_state_when_logged, false), S).
 
@@ -823,6 +827,19 @@ format_state(true, #ch{unacked_message_q = UAMQ} = S) ->
     S#ch{unacked_message_q = Msg1}.
 
 format_message_queue(Opt, MQ) -> rabbit_misc:format_message_queue(Opt, MQ).
+=======
+format_status(#{state := State} = Status) ->
+    case application:get_env(rabbit, summarize_process_state_when_logged, false) of
+        true ->
+            Msg = io_lib:format("unacked_message_q (~b elements) (truncated)",
+                                [unacked_len(State)]),
+            Status#{state := State#ch{unacked_message_q =
+                                          rabbit_data_coercion:to_utf8_binary(Msg),
+                                      unacked_skipped = #{}}};
+        false ->
+            Status
+    end.
+>>>>>>> aaef52f (AMQP 0-9-1: avoid a linear scan for out of order acks)
 
 get_consumer_timeout() ->
     case application:get_env(rabbit, consumer_timeout) of
@@ -1388,9 +1405,8 @@ handle_method(#'basic.nack'{delivery_tag = DeliveryTag,
 
 handle_method(#'basic.ack'{delivery_tag = DeliveryTag,
                            multiple     = Multiple},
-              _, State = #ch{unacked_message_q = UAMQ, tx = Tx}) ->
-    {Acked, Remaining} = collect_acks(UAMQ, DeliveryTag, Multiple),
-    State1 = State#ch{unacked_message_q = Remaining},
+              _, State = #ch{tx = Tx}) ->
+    {Acked, State1} = collect_acks(DeliveryTag, Multiple, State),
     {noreply, case Tx of
                   none         -> {State2, Actions} = settle_acks(Acked, State1),
                                   handle_queue_actions(Actions, State2);
@@ -1604,13 +1620,13 @@ handle_method(#'basic.qos'{global         = true,
 handle_method(#'basic.qos'{global         = true,
                            prefetch_count = PrefetchCount} = Method,
               Content,
-              State = #ch{limiter = Limiter, unacked_message_q = UAMQ}) ->
+              State = #ch{limiter = Limiter}) ->
     case is_global_qos_permitted() of
         true ->
-            %% TODO ?QUEUE:len(UAMQ) is not strictly right since that counts
+            %% TODO unacked_len/1 is not strictly right since that counts
             %% unacked messages from basic.get too. Pretty obscure though.
             Limiter1 = rabbit_limiter:limit_prefetch(Limiter,
-                                                     PrefetchCount, ?QUEUE:len(UAMQ)),
+                                                     PrefetchCount, unacked_len(State)),
             case ((not rabbit_limiter:is_active(Limiter)) andalso
                   rabbit_limiter:is_active(Limiter1)) of
                 true  -> rabbit_amqqueue:activate_limit_all(
@@ -1624,11 +1640,10 @@ handle_method(#'basic.qos'{global         = true,
     end;
 
 handle_method(#'basic.recover_async'{requeue = true},
-              _, State = #ch{unacked_message_q = UAMQ,
-                             limiter = Limiter,
+              _, State = #ch{limiter = Limiter,
                              queue_states = QueueStates0}) ->
     OkFun = fun () -> ok end,
-    UAMQL = ?QUEUE:to_list(UAMQ),
+    UAMQL = unacked_to_list(State),
 
     {QueueStates, Actions} =
         foreach_per_queue(
@@ -1643,6 +1658,7 @@ handle_method(#'basic.recover_async'{requeue = true},
           end, lists:reverse(UAMQL), {QueueStates0, []}),
     ok = notify_limiter(Limiter, UAMQL),
     State1 = handle_queue_actions(Actions, State#ch{unacked_message_q = ?QUEUE:new(),
+                                                    unacked_skipped = #{},
                                                     queue_states = QueueStates}),
     %% No answer required - basic.recover is the newer, synchronous
     %% variant of this method
@@ -1785,11 +1801,11 @@ handle_method(#'tx.commit'{}, _, State = #ch{tx      = {Deliveries, Acks},
 handle_method(#'tx.rollback'{}, _, #ch{tx = none}) ->
     rabbit_misc:precondition_failed("channel is not transactional");
 
-handle_method(#'tx.rollback'{}, _, State = #ch{unacked_message_q = UAMQ,
-                                               tx = {_Msgs, Acks}}) ->
+handle_method(#'tx.rollback'{}, _, State = #ch{tx = {_Msgs, Acks}}) ->
     AcksL = lists:append(lists:reverse([lists:reverse(L) || {_, L} <- Acks])),
-    UAMQ1 = ?QUEUE:from_list(lists:usort(AcksL ++ ?QUEUE:to_list(UAMQ))),
+    UAMQ1 = ?QUEUE:from_list(lists:usort(AcksL ++ unacked_to_list(State))),
     {reply, #'tx.rollback_ok'{}, State#ch{unacked_message_q = UAMQ1,
+                                          unacked_skipped   = #{},
                                           tx                = new_tx()}};
 
 handle_method(#'confirm.select'{}, _, #ch{tx = {_, _}}) ->
@@ -2036,9 +2052,8 @@ basic_return(Content, RoutingKey, XNameBin,
                                     Content).
 
 reject(DeliveryTag, Op, Multiple,
-       State = #ch{unacked_message_q = UAMQ, tx = Tx}) ->
-    {Acked, Remaining} = collect_acks(UAMQ, DeliveryTag, Multiple),
-    State1 = State#ch{unacked_message_q = Remaining},
+       State = #ch{tx = Tx}) ->
+    {Acked, State1} = collect_acks(DeliveryTag, Multiple, State),
     {noreply, case Tx of
                   none ->
                       {State2, Actions} = internal_reject(Op, Acked, State1#ch.limiter, State1),
@@ -2123,37 +2138,61 @@ record_sent(Type, QueueType, Tag, AckRequired,
 %% Records a client-sent acknowledgement. Handles both single delivery acks
 %% and multi-acks.
 %%
-%% Returns a tuple of acknowledged pending acks and remaining pending acks.
-%% Sorts each group in the youngest-first order (descending by delivery tag).
+%% Returns a tuple of acknowledged pending acks and the updated state.
+%% The acknowledged ones are in the youngest-first order (descending by delivery tag).
 %% The special case for 0 comes from the AMQP 0-9-1 spec: if the multiple field is set to 1 (true),
 %% and the delivery tag is 0, this indicates acknowledgement of all outstanding messages (by a client).
-collect_acks(UAMQ, 0, true) ->
-    {lists:reverse(?QUEUE:to_list(UAMQ)), ?QUEUE:new()};
-collect_acks(UAMQ, DeliveryTag, Multiple) ->
-    collect_acks([], [], UAMQ, DeliveryTag, Multiple).
+collect_acks(0, true, State) ->
+    {lists:reverse(unacked_to_list(State)),
+     State#ch{unacked_message_q = ?QUEUE:new(), unacked_skipped = #{}}};
+collect_acks(DeliveryTag, false, State = #ch{unacked_skipped = Skipped0})
+  when is_map_key(DeliveryTag, Skipped0) ->
+    {UnackedMsg, Skipped} = maps:take(DeliveryTag, Skipped0),
+    {[UnackedMsg], State#ch{unacked_skipped = Skipped}};
+collect_acks(DeliveryTag, true, State = #ch{unacked_skipped = Skipped0})
+  when is_map_key(DeliveryTag, Skipped0) ->
+    {Acked, Skipped} = lists:partition(
+                         fun(#pending_ack{delivery_tag = DT}) ->
+                                 DT =< DeliveryTag
+                         end, skipped_to_list(Skipped0)),
+    {lists:reverse(Acked), State#ch{unacked_skipped = add_skipped(Skipped, #{})}};
+collect_acks(DeliveryTag, Multiple, State = #ch{unacked_message_q = UAMQ0,
+                                                unacked_skipped = Skipped}) ->
+    {UnackedMsg, Older, UAMQ} = take_unacked(DeliveryTag, UAMQ0, []),
+    State1 = State#ch{unacked_message_q = UAMQ},
+    case Multiple of
+        true ->
+            {[UnackedMsg | Older] ++ lists:reverse(skipped_to_list(Skipped)),
+             State1#ch{unacked_skipped = #{}}};
+        false when Older =:= [] ->
+            {[UnackedMsg], State1};
+        false ->
+            {[UnackedMsg], State1#ch{unacked_skipped = add_skipped(Older, Skipped)}}
+    end.
 
-collect_acks(AcknowledgedAcc, RemainingAcc, UAMQ, DeliveryTag, Multiple) ->
+take_unacked(DeliveryTag, UAMQ, Older) ->
     case ?QUEUE:out(UAMQ) of
-        {{value, UnackedMsg = #pending_ack{delivery_tag = CurrentDT}},
-         UAMQTail} ->
-            if CurrentDT == DeliveryTag ->
-                   {[UnackedMsg | AcknowledgedAcc],
-                    case RemainingAcc of
-                        [] -> UAMQTail;
-                        _  -> ?QUEUE:join(
-                                 ?QUEUE:from_list(lists:reverse(RemainingAcc)),
-                                 UAMQTail)
-                    end};
-               Multiple ->
-                    collect_acks([UnackedMsg | AcknowledgedAcc], RemainingAcc,
-                                 UAMQTail, DeliveryTag, Multiple);
-               true ->
-                    collect_acks(AcknowledgedAcc, [UnackedMsg | RemainingAcc],
-                                 UAMQTail, DeliveryTag, Multiple)
-            end;
+        {{value, UnackedMsg = #pending_ack{delivery_tag = DeliveryTag}}, UAMQTail} ->
+            {UnackedMsg, Older, UAMQTail};
+        {{value, UnackedMsg}, UAMQTail} ->
+            take_unacked(DeliveryTag, UAMQTail, [UnackedMsg | Older]);
         {empty, _} ->
             rabbit_misc:precondition_failed("unknown delivery tag ~w", [DeliveryTag])
     end.
+
+add_skipped(UnackedMsgs, Skipped) ->
+    lists:foldl(fun(UnackedMsg = #pending_ack{delivery_tag = DT}, Acc) ->
+                        Acc#{DT => UnackedMsg}
+                end, Skipped, UnackedMsgs).
+
+skipped_to_list(Skipped) ->
+    lists:sort(maps:values(Skipped)).
+
+unacked_to_list(#ch{unacked_message_q = UAMQ, unacked_skipped = Skipped}) ->
+    skipped_to_list(Skipped) ++ ?QUEUE:to_list(UAMQ).
+
+unacked_len(#ch{unacked_message_q = UAMQ, unacked_skipped = Skipped}) ->
+    ?QUEUE:len(UAMQ) + map_size(Skipped).
 
 %% Settles (acknowledges) messages at the queue replica process level.
 %% This happens in the oldest-first order (ascending by delivery tag).
@@ -2473,7 +2512,7 @@ i(confirm,        #ch{confirm_enabled  = CE})      -> CE;
 i(name,           State)                           -> name(State);
 i(consumer_count,          #ch{consumer_mapping = CM})    -> maps:size(CM);
 i(messages_unconfirmed,    #ch{unconfirmed = UC})         -> rabbit_confirms:size(UC);
-i(messages_unacknowledged, #ch{unacked_message_q = UAMQ}) -> ?QUEUE:len(UAMQ);
+i(messages_unacknowledged, State)                         -> unacked_len(State);
 i(messages_uncommitted,    #ch{tx = {Msgs, _Acks}})       -> ?QUEUE:len(Msgs);
 i(messages_uncommitted,    #ch{})                         -> 0;
 i(acks_uncommitted,        #ch{tx = {_Msgs, Acks}})       -> ack_len(Acks);
