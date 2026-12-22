@@ -41,6 +41,8 @@
 -record(cr, {ch_pid,
              monitor_ref,
              acktags :: ?QUEUE:?QUEUE({ack(), rabbit_types:ctag() | none}),
+             %% ack tags that were skipped by an out of order ack
+             acktags_skipped = #{} :: #{ack() => rabbit_types:ctag() | none},
              consumer_count :: non_neg_integer(),
              %% Queue of {ChPid, #consumer{}} for consumers which have
              %% been blocked (rate/prefetch limited) for any reason
@@ -138,7 +140,8 @@ count() -> lists:sum([Count || #cr{consumer_count = Count} <- all_ch_record()]).
 -spec unacknowledged_message_count() -> non_neg_integer().
 
 unacknowledged_message_count() ->
-    lists:sum([?QUEUE:len(C#cr.acktags) || C <- all_ch_record()]).
+    lists:sum([?QUEUE:len(AckTags) + map_size(Skipped)
+               || #cr{acktags = AckTags, acktags_skipped = Skipped} <- all_ch_record()]).
 
 -spec add(ch(), rabbit_types:ctag(), boolean(), pid() | none, boolean(),
           {simple_prefetch, non_neg_integer()} | {credited, rabbit_queue_type:delivery_count()},
@@ -190,28 +193,30 @@ remove(ChPid, CTag, Reason, State = #state{consumers = Consumers}) ->
         not_found ->
             not_found;
         C = #cr{acktags = AckTags0,
+                acktags_skipped = Skipped0,
                 consumer_count = Count,
                 limiter = Limiter,
                 blocked_consumers = Blocked,
                 link_states = LinkStates} ->
-            {Acks, AckTags} = case Reason of
-                                  remove ->
-                                      AckTags1 = ?QUEUE:to_list(AckTags0),
-                                      {AckTags2, AckTags3} = lists:partition(
-                                                               fun({_, Tag}) ->
-                                                                       Tag =:= CTag
-                                                               end, AckTags1),
-                                      {lists:map(fun({Ack, _}) -> Ack end, AckTags2),
-                                       ?QUEUE:from_list(AckTags3)};
-                                  _ ->
-                                      {[], AckTags0}
-                              end,
+            {Acks, AckTags, Skipped} =
+                case Reason of
+                    remove ->
+                        {AckTags1, AckTags2} = lists:partition(
+                                                 fun({_, Tag}) ->
+                                                         Tag =:= CTag
+                                                 end, acktags_to_list(AckTags0, Skipped0)),
+                        {lists:map(fun({Ack, _}) -> Ack end, AckTags1),
+                         ?QUEUE:from_list(AckTags2), #{}};
+                    _ ->
+                        {[], AckTags0, Skipped0}
+                end,
             Limiter1 = case Count of
                            1 -> rabbit_limiter:deactivate(Limiter);
                            _ -> Limiter
                        end,
             Limiter2 = rabbit_limiter:forget_consumer(Limiter1, CTag),
             update_ch_record(C#cr{acktags = AckTags,
+                                  acktags_skipped = Skipped,
                                   consumer_count = Count - 1,
                                   limiter = Limiter2,
                                   blocked_consumers = remove_consumer(ChPid, CTag, Blocked),
@@ -229,11 +234,12 @@ erase_ch(ChPid, State = #state{consumers = Consumers}) ->
             not_found;
         C = #cr{ch_pid            = ChPid,
                 acktags           = ChAckTags,
+                acktags_skipped   = Skipped,
                 blocked_consumers = BlockedQ} ->
             All = priority_queue:join(Consumers, BlockedQ),
             ok = erase_ch_record(C),
             Filtered = priority_queue:filter(chan_pred(ChPid, true), All),
-            {[AckTag || {AckTag, _CTag} <- ?QUEUE:to_list(ChAckTags)],
+            {[AckTag || {AckTag, _CTag} <- acktags_to_list(ChAckTags, Skipped)],
              tags(priority_queue:to_list(Filtered)),
              State#state{consumers = remove_consumers(ChPid, Consumers)}}
     end.
@@ -364,6 +370,33 @@ record_ack(ChPid, LimiterPid, AckTag) ->
     update_ch_record(C#cr{acktags = ?QUEUE:in({AckTag, none}, ChAckTags)}),
     ok.
 
+<<<<<<< HEAD
+=======
+%% Whether the deliveries are still unacknowledged by the consumer.
+-spec has_acks(ch(), rabbit_types:ctag(), [ack()]) -> boolean().
+has_acks(ChPid, CTag, AckTags) ->
+    case lookup_ch(ChPid) of
+        not_found ->
+            false;
+        #cr{acktags = ChAckTags, acktags_skipped = Skipped} ->
+            NotSkipped = [T || T <- AckTags, maps:find(T, Skipped) =/= {ok, CTag}],
+            find_acks(CTag, maps:from_keys(NotSkipped, ok), ChAckTags)
+    end.
+
+find_acks(_CTag, AckTags, _AckQ)
+  when map_size(AckTags) =:= 0 ->
+    true;
+find_acks(CTag, AckTags, AckQ) ->
+    case ?QUEUE:out(AckQ) of
+        {{value, {AckTag, CTag}}, QTail} ->
+            find_acks(CTag, maps:remove(AckTag, AckTags), QTail);
+        {{value, _}, QTail} ->
+            find_acks(CTag, AckTags, QTail);
+        {empty, _} ->
+            false
+    end.
+
+>>>>>>> 09a850a (Out of order acks: cover multiple acks and classic queues)
 -spec subtract_acks(ch(), [ack()], state()) ->
                            'not_found' | 'unchanged' |
                            {'unblocked', [{ch(), consumer()}], state()}.
@@ -372,9 +405,9 @@ subtract_acks(ChPid, AckTags, State) ->
     case lookup_ch(ChPid) of
         not_found ->
             not_found;
-        C = #cr{acktags = ChAckTags, limiter = Lim} ->
-            {CTagCounts, AckTags2} = subtract_acks(
-                                       AckTags, [], maps:new(), ChAckTags),
+        C = #cr{acktags = ChAckTags, acktags_skipped = Skipped, limiter = Lim} ->
+            {CTagCounts, AckTags2, Skipped2} = subtract_acks(
+                                                 AckTags, maps:new(), ChAckTags, Skipped),
             {Unblocked, Lim2} =
                 maps:fold(
                   fun (CTag, Count, {UnblockedN, LimN}) ->
@@ -382,7 +415,7 @@ subtract_acks(ChPid, AckTags, State) ->
                               rabbit_limiter:ack_from_queue(LimN, CTag, Count),
                           {UnblockedN orelse Unblocked1, LimN1}
                   end, {false, Lim}, CTagCounts),
-            C2 = C#cr{acktags = AckTags2, limiter = Lim2},
+            C2 = C#cr{acktags = AckTags2, acktags_skipped = Skipped2, limiter = Lim2},
             case Unblocked of
                 true  -> unblock(C2, State);
                 false -> update_ch_record(C2),
@@ -390,20 +423,24 @@ subtract_acks(ChPid, AckTags, State) ->
             end
     end.
 
-subtract_acks([], [], CTagCounts, AckQ) ->
-    {CTagCounts, AckQ};
-subtract_acks([], Prefix, CTagCounts, AckQ) ->
-    {CTagCounts, ?QUEUE:join(?QUEUE:from_list(lists:reverse(Prefix)), AckQ)};
-subtract_acks([T | TL] = AckTags, Prefix, CTagCounts, AckQ) ->
+subtract_acks([], CTagCounts, AckQ, Skipped) ->
+    {CTagCounts, AckQ, Skipped};
+subtract_acks([T | TL], CTagCounts, AckQ, Skipped0)
+  when is_map_key(T, Skipped0) ->
+    {CTag, Skipped} = maps:take(T, Skipped0),
+    subtract_acks(TL, count_ctag(CTag, CTagCounts), AckQ, Skipped);
+subtract_acks([T | TL] = AckTags, CTagCounts, AckQ, Skipped) ->
     case ?QUEUE:out(AckQ) of
         {{value, {T, CTag}}, QTail} ->
-            subtract_acks(TL, Prefix,
-                          maps:update_with(CTag, fun (Old) -> Old + 1 end, 1, CTagCounts), QTail);
-        {{value, V}, QTail} ->
-            subtract_acks(AckTags, [V | Prefix], CTagCounts, QTail);
+            subtract_acks(TL, count_ctag(CTag, CTagCounts), QTail, Skipped);
+        {{value, {AckTag, CTag}}, QTail} ->
+            subtract_acks(AckTags, CTagCounts, QTail, Skipped#{AckTag => CTag});
         {empty, _} ->
-            subtract_acks([], Prefix, CTagCounts, AckQ)
+            subtract_acks(TL, CTagCounts, AckQ, Skipped)
     end.
+
+count_ctag(CTag, CTagCounts) ->
+    maps:update_with(CTag, fun (Old) -> Old + 1 end, 1, CTagCounts).
 
 -spec possibly_unblock(cr_fun(), ch(), state()) ->
                               'unchanged' |
@@ -615,12 +652,16 @@ ch_record(ChPid, LimiterPid) ->
 
 update_ch_record(C = #cr{consumer_count       = ConsumerCount,
                          acktags              = ChAckTags,
+                         acktags_skipped      = Skipped,
                          unsent_message_count = UnsentMessageCount}) ->
-    case {?QUEUE:is_empty(ChAckTags), ConsumerCount, UnsentMessageCount} of
+    case {?QUEUE:is_empty(ChAckTags) andalso map_size(Skipped) =:= 0, ConsumerCount, UnsentMessageCount} of
         {true, 0, 0} -> ok = erase_ch_record(C);
         _            -> ok = store_ch_record(C)
     end,
     ok.
+
+acktags_to_list(AckTags, Skipped) ->
+    maps:to_list(Skipped) ++ ?QUEUE:to_list(AckTags).
 
 store_ch_record(C = #cr{ch_pid = ChPid}) ->
     put({ch, ChPid}, C),

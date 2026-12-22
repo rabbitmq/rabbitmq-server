@@ -19,7 +19,8 @@ all() ->
         list_consumers,
         list_consumers_reports_blocked,
         list_consumers_sac_active_overrides_blocked,
-        list_consumers_sac_inactive_overrides_blocked
+        list_consumers_sac_inactive_overrides_blocked,
+        subtract_acks_out_of_order
     ].
 
 is_same(_Config) ->
@@ -148,12 +149,27 @@ list_consumers_sac_inactive_overrides_blocked(_Config) ->
         uninstall_ch_record(ChPid)
     end.
 
-%% #cr field order: ch_pid, monitor_ref, acktags, consumer_count,
+subtract_acks_out_of_order(_Config) ->
+    State = state(consumers([])),
+    [ok = rabbit_queue_consumers:record_ack(self(), self(), T) || T <- lists:seq(1, 6)],
+    unchanged = rabbit_queue_consumers:subtract_acks(self(), [4], State),
+    unchanged = rabbit_queue_consumers:subtract_acks(self(), [6, 2], State),
+    ?assertEqual(3, rabbit_queue_consumers:unacknowledged_message_count()),
+    ?assert(rabbit_queue_consumers:has_acks(self(), none, [1, 5])),
+    ?assertNot(rabbit_queue_consumers:has_acks(self(), none, [1, 2])),
+    ?assertNot(rabbit_queue_consumers:has_acks(self(), <<"1">>, [1])),
+    %% an unknown ack tag does not affect the others
+    unchanged = rabbit_queue_consumers:subtract_acks(self(), [7, 3], State),
+    ok = rabbit_queue_consumers:record_ack(self(), self(), 8),
+    {AckTags, [], _} = rabbit_queue_consumers:erase_ch(self(), State),
+    ?assertEqual([1, 5, 8], lists:sort(AckTags)).
+
+%% #cr field order: ch_pid, monitor_ref, acktags, acktags_skipped, consumer_count,
 %% blocked_consumers, limiter, unsent_message_count, link_states.
 install_ch_record(ChPid, ConsumerEntries) ->
     BlockedQ = lists:foldl(fun (C, Acc) -> priority_queue:in(C, Acc) end,
                            priority_queue:new(), ConsumerEntries),
-    CR = {cr, ChPid, undefined, queue:new(), length(ConsumerEntries),
+    CR = {cr, ChPid, undefined, queue:new(), #{}, length(ConsumerEntries),
           BlockedQ, undefined, 0, #{}},
     put({ch, ChPid}, CR),
     ok.
