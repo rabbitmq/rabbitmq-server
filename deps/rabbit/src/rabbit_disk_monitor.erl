@@ -254,6 +254,7 @@ handle_call({set_enabled, _Enabled = false}, _From, State = #state{enabled = fal
   {reply, ok, State#state{enabled = false}};
 
 handle_call(monitor_mounts, _From, State0) ->
+    true = ets:delete_all_objects(?MOUNT_ETS_NAME),
     State = State0#state{mounts = mounts()},
     case State of
         #state{enabled = true} ->
@@ -373,9 +374,12 @@ internal_update(#state{limit = DataDirLimit,
       end, lists:sort(sets:to_list(NewlyAlarmedQTs))),
     lists:foreach(
       fun(Name) ->
-              #mount{limit = Limit,
-                     available = Available} = maps:get(Name, NewMounts),
-              emit_update_info(Name, "sufficient", Available, Limit)
+              case NewMounts of
+                  #{Name := #mount{limit = Limit, available = Available}} ->
+                      emit_update_info(Name, "sufficient", Available, Limit);
+                  #{} ->
+                      ok
+              end
       end, lists:sort(sets:to_list(NewlyClearedMs))),
     lists:foreach(
       fun(QT) ->
