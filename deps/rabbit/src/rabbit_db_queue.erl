@@ -33,12 +33,8 @@
          set/1,
          delete/2,
          delete_if/3,
-<<<<<<< HEAD
-=======
-         delete_if/4,
          delete_if_async/3,
          delete_if_ret/1,
->>>>>>> 38f05e2 (Classic queues: clean up records after declaration timeouts)
          update/2,
          update/3,
          update_decorators/2,
@@ -320,21 +316,6 @@ delete(QueueName, OnlyDurable) ->
              khepri:error().
 
 delete_if(QueueName, Conditions, OnlyDurable) ->
-<<<<<<< HEAD
-=======
-    delete_if(QueueName, Conditions, OnlyDurable, #{}).
-
--spec delete_if(QName, Conditions, OnlyDurable, Options) -> Ret when
-      QName :: rabbit_amqqueue:name(),
-      Conditions :: [khepri_condition:condition()],
-      OnlyDurable :: boolean(),
-      Options :: #{timeout => timeout()},
-      Ret :: ok |
-             Deletions :: rabbit_binding:deletions() |
-             khepri:error().
-
-delete_if(QueueName, Conditions, OnlyDurable, Options) ->
->>>>>>> 38f05e2 (Classic queues: clean up records after declaration timeouts)
     Path = khepri_queue_path(QueueName),
     Pattern = khepri_path:combine_with_conditions(Path, Conditions),
     FeatureFlag = rabbit_feature_flags:is_enabled(
@@ -383,7 +364,7 @@ delete_if(QueueName, Conditions, OnlyDurable, Options) ->
       QName :: rabbit_amqqueue:name(),
       Conditions :: [khepri_condition:condition()],
       Correlation :: ra_server:command_correlation().
-%% @doc Deletes a queue record like `delete_if/4' without waiting for the
+%% @doc Deletes a queue record like `delete_if/3' without waiting for the
 %% result. The result arrives in a Ra event and is passed to
 %% `delete_if_ret/1'.
 %%

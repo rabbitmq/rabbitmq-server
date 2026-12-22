@@ -33,13 +33,8 @@ groups() ->
                            expires_resumes_remaining_time_after_restart,
                            expires_not_counted_while_consumer_attached,
                            expires_counts_node_downtime_priority_queue,
-<<<<<<< HEAD
-=======
-                           exclusive_queue_record_deleted_before_process_exits_on_close,
-                           exclusive_queue_record_deleted_before_process_exits_on_kill,
                            declare_timeout_leaves_no_record_exclusive,
                            declare_timeout_leaves_no_record_non_exclusive,
->>>>>>> 38f05e2 (Classic queues: clean up records after declaration timeouts)
                            dead_letter_tag_not_pending
                            ]
      },
@@ -215,41 +210,6 @@ restart_node_after(Config, Downtime) ->
 lookup_queue(Config, QName) ->
     rpc(Config, rabbit_amqqueue, lookup, [rabbit_misc:r(<<"/">>, queue, QName)]).
 
-<<<<<<< HEAD
-=======
-exclusive_queue_record_deleted_before_process_exits_on_close(Config) ->
-    exclusive_queue_record_deleted_before_process_exits(
-      Config, fun rabbit_ct_client_helpers:close_connection/1).
-
-exclusive_queue_record_deleted_before_process_exits_on_kill(Config) ->
-    exclusive_queue_record_deleted_before_process_exits(
-      Config,
-      fun(Conn) ->
-              unlink(Conn),
-              exit(Conn, kill)
-      end).
-
-exclusive_queue_record_deleted_before_process_exits(Config, CloseFun) ->
-    QName = atom_to_binary(?FUNCTION_NAME),
-    {Conn, Ch} = rabbit_ct_client_helpers:open_connection_and_channel(Config, 0),
-    ?assertMatch(#'queue.declare_ok'{},
-                 amqp_channel:call(Ch, #'queue.declare'{queue = QName,
-                                                        exclusive = true})),
-    QPid = get_queue_pid(Config, QName),
-    MRef = erlang:monitor(process, QPid),
-    %% Suspended workers cannot delete the record asynchronously.
-    Workers = worker_pool_workers(Config),
-    [ok = rpc(Config, sys, suspend, [W]) || W <- Workers],
-    try
-        CloseFun(Conn),
-        receive {'DOWN', MRef, process, QPid, _} -> ok
-        after 10_000 -> ct:fail("queue process did not exit")
-        end,
-        ?assertEqual({error, not_found}, lookup_queue(Config, QName))
-    after
-        [ok = rpc(Config, sys, resume, [W]) || W <- Workers]
-    end.
-
 declare_timeout_leaves_no_record_exclusive(Config) ->
     declare_timeout_leaves_no_record(Config, ?FUNCTION_NAME, true).
 
@@ -348,11 +308,6 @@ cleanup_on_follower(Store, Leader) ->
     ?awaitMatch(true, Cleanup:can_declare(Name), 10_000),
     ?assertEqual({error, not_found}, rabbit_db_queue:get(Name)).
 
-worker_pool_workers(Config) ->
-    Children = rpc(Config, supervisor, which_children, [worker_pool_sup]),
-    [Pid || {_, Pid, worker, [worker_pool_worker]} <- Children].
-
->>>>>>> 38f05e2 (Classic queues: clean up records after declaration timeouts)
 flow_control(Config, FlowEnabled, VerifyFun) ->
     OrigCredit = set_default_credit(Config, {2, 1}),
     OrigFlow = set_flow_control(Config, FlowEnabled),

@@ -74,13 +74,8 @@
 
 %% internal
 -export([internal_declare/2, internal_delete/2, run_backing_queue/3,
-<<<<<<< HEAD
-         emit_consumers_local/3, internal_delete/3]).
-=======
-         emit_consumers_local/3, internal_delete/3, internal_delete/4,
-         internal_delete_if/4,
+         emit_consumers_local/3, internal_delete/3,
          internal_delete_if_ret/2]).
->>>>>>> 38f05e2 (Classic queues: clean up records after declaration timeouts)
 
 %% Deprecated feature callback.
 -export([are_transient_nonexcl_used/1]).
@@ -1953,37 +1948,7 @@ internal_delete(Queue, ActingUser, Reason) ->
                          [#if_data_matches{pattern = Pattern}]
                  end,
     OnlyDurable = Reason =:= missing_owner,
-<<<<<<< HEAD
-    case rabbit_db_queue:delete_if(QueueName, Conditions, OnlyDurable) of
-        ok ->
-            ok;
-        {error, timeout} = Err ->
-            Err;
-        Deletions ->
-            ok = rabbit_binding:process_deletions(Deletions),
-            ok = rabbit_binding:notify_deletions(Deletions, ?INTERNAL_USER),
-            rabbit_core_metrics:queue_deleted(QueueName),
-            ok = rabbit_event:notify(queue_deleted,
-                                     [{name, QueueName},
-                                      {type, amqqueue:get_type(Queue)},
-                                      {user_who_performed_action, ActingUser}])
-=======
-    internal_delete_if(Queue, Conditions, OnlyDurable, ActingUser, Options).
-
--spec internal_delete_if(Queue, Conditions, OnlyDurable, ActingUser) -> Ret when
-      Queue :: amqqueue:amqqueue(),
-      Conditions :: [khepri_condition:condition()],
-      OnlyDurable :: boolean(),
-      ActingUser :: rabbit_types:username(),
-      Ret :: ok | {error, timeout}.
-
-internal_delete_if(Queue, Conditions, OnlyDurable, ActingUser) ->
-    internal_delete_if(Queue, Conditions, OnlyDurable, ActingUser, #{}).
-
-internal_delete_if(Queue, Conditions, OnlyDurable, ActingUser, Options) ->
-    QueueName = amqqueue:get_name(Queue),
-    Ret = rabbit_db_queue:delete_if(
-            QueueName, Conditions, OnlyDurable, Options),
+    Ret = rabbit_db_queue:delete_if(QueueName, Conditions, OnlyDurable),
     queue_deleted(Queue, Ret, ActingUser).
 
 -spec internal_delete_if_ret(Ret, ActingUser) -> ok when
@@ -1994,7 +1959,6 @@ internal_delete_if_ret(Ret, ActingUser) ->
     case rabbit_db_queue:delete_if_ret(Ret) of
         ok -> ok;
         {Queue, Deletions} -> queue_deleted(Queue, Deletions, ActingUser)
->>>>>>> 38f05e2 (Classic queues: clean up records after declaration timeouts)
     end.
 
 queue_deleted(_Queue, ok, _ActingUser) ->
