@@ -1167,10 +1167,13 @@ destroy_links(#resource{kind = queue,
      OutgoingLinks} = maps:fold(fun(Handle, Link, Acc) ->
                                         destroy_outgoing_link(Handle, Link, QNameBin, Acc)
                                 end, {Frames1, Unsettled0, Pending0, OutgoingLinks0}, OutgoingLinks0),
-    State = State0#state{incoming_links = IncomingLinks,
-                         outgoing_links = OutgoingLinks,
-                         outgoing_unsettled_map = Unsettled,
-                         outgoing_pending = Pending},
+    State1 = State0#state{incoming_links = IncomingLinks,
+                          outgoing_links = OutgoingLinks,
+                          outgoing_unsettled_map = Unsettled,
+                          outgoing_pending = Pending},
+    State = maps:fold(fun(_Handle, Link, S) ->
+                              txn_incoming_link_removed(Link, S)
+                      end, State1, maps:without(maps:keys(IncomingLinks), IncomingLinks0)),
     {Frames, GrantCredits, txn_outgoing_link_removed(State)}.
 
 destroy_incoming_link(Handle,

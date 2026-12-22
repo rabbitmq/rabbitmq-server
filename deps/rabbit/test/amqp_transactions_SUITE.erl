@@ -148,6 +148,7 @@ groups() ->
        posting_reject_publish,
        posting_max_operations,
        posting_queue_deleted,
+       posting_cc_link_queue_deleted,
        posting_purge,
        posting_ttl_starts_at_commit,
        detach_sender_with_unconfirmed_posting,
@@ -1210,6 +1211,30 @@ posting_queue_deleted(Config) ->
     ok = amqp10_client:discharge_txn(Coordinator, TxnId, false),
     ?assertEqual([<<"m1">>], consume(Session, QName, 1)),
     ok = cleanup(Connection, LinkPair, [QName]).
+
+%% The deletion of the link's queue rolls the transaction back while another
+%% target queue has not confirmed the transfer.
+posting_cc_link_queue_deleted(Config) ->
+    QQ1 = <<"qq1">>,
+    QQ2 = <<"qq2">>,
+    {Connection, Session, Coordinator, LinkPair} = init_txn_with_link_pair(Config),
+    [ok = declare_qq(LinkPair, Q) || Q <- [QQ1, QQ2]],
+    Sender = attach_sender(Session, rabbitmq_amqp_address:queue(QQ1)),
+    {ok, TxnId1} = amqp10_client:declare_txn(Coordinator),
+    ok = send_txn_cc(Sender, TxnId1, <<"m1">>, [QQ2]),
+    ?assertEqual({transactional_state, TxnId1, accepted}, receive_disposition(<<"m1">>)),
+    ok = amqp10_client:discharge_txn(Coordinator, TxnId1, false),
+    {ok, TxnId2} = amqp10_client:declare_txn(Coordinator),
+    {RaName, _} = qq_server_id(Config, QQ2),
+    ok = rpc(Config, sys, suspend, [RaName]),
+    ok = send_txn_cc(Sender, TxnId2, <<"m2">>, [QQ2]),
+    {ok, _} = rabbitmq_amqp_client:delete_queue(LinkPair, QQ1),
+    ok = wait_for_detach(Sender, ?V_1_0_AMQP_ERROR_RESOURCE_DELETED),
+    ok = rpc(Config, sys, resume, [RaName]),
+    ?assertMatch({error, {rejected, #'v1_0.error'{condition = ?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK}}},
+                 amqp10_client:discharge_txn(Coordinator, TxnId2, false)),
+    ?assertEqual([<<"m1">>], consume(Session, QQ2, 1)),
+    ok = cleanup(Connection, LinkPair, [QQ2]).
 
 %% A purge does not drop pending transactional enqueues.
 posting_purge(Config) ->
