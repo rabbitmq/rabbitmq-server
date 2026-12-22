@@ -2113,6 +2113,7 @@ policy_repair(Config) ->
                         rpc:call(Server0, ra, local_query, [RaName, QueryFun]),
                         ?DEFAULT_AWAIT),
 
+<<<<<<< HEAD
             % Check the policy has been applied
             %   Insert MaxLength3 + some messages but after consuming all messages only
             %   MaxLength3 are retrieved.
@@ -2124,6 +2125,20 @@ policy_repair(Config) ->
             fail = publish_confirm(Ch, QQ),
             consume_all(Ch, QQ)
     end.
+=======
+    % Check the policy has been applied
+    %   Insert MaxLength3 + some messages but after consuming all messages only
+    %   MaxLength3 are retrieved.
+    %   Checking twice to ensure consistency.
+    % + 1 because QQs let one pass
+    publish_confirm_many(Ch, QQ, ExpectedMaxLength3 + 1),
+    wait_for_messages_ready(Servers, RaName, ExpectedMaxLength3 + 1),
+    fail = publish_confirm(Ch, QQ),
+    fail = publish_confirm(Ch, QQ),
+    consume_all(Ch, QQ),
+    [ok = rabbit_ct_broker_helpers:clear_policy(Config, 0, <<QQ/binary, Suffix/binary>>)
+     || Suffix <- [<<"_1">>, <<"_2">>, <<"_3">>]].
+>>>>>>> 2f872a3 (`quorum_queue_SUITE` test updates)
 
 policy_repair_delivery_limit(Config) ->
     [Server0 | _] = Servers =
@@ -2137,7 +2152,7 @@ policy_repair_delivery_limit(Config) ->
     %% The queue is unavailable, so it misses the policy change notification
     [ok = ra:stop_server(quorum_queues, {RaName, Srv}) || Srv <- Servers],
     ok = rabbit_ct_broker_helpers:set_policy(
-           Config, 0, QQ, QQ, <<"quorum_queues">>, [{<<"delivery-limit">>, 5}]),
+           Config, 0, QQ, <<"^", QQ/binary, "$">>, <<"quorum_queues">>, [{<<"delivery-limit">>, 5}]),
     [ok = ra:restart_server(quorum_queues, {RaName, Srv}) || Srv <- Servers],
 
     ?awaitMatch({ok, {_, #{config := #{delivery_limit := 5}}}, _},
