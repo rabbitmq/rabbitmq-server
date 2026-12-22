@@ -142,7 +142,7 @@
              unacked_message_q,
              %% unacked messages by delivery tag that were skipped by an
              %% out of order ack, all older than those in `unacked_message_q'
-             unacked_skipped = #{},
+             unacked_skipped = gb_trees:empty(),
              %% a map of consumer tags to
              %% consumer details: #amqqueue record, acknowledgement mode,
              %% consumer exclusivity, etc
@@ -799,7 +799,7 @@ format_status(#{state := State} = Status) ->
                                 [unacked_len(State)]),
             Status#{state := State#ch{unacked_message_q =
                                           rabbit_data_coercion:to_utf8_binary(Msg),
-                                      unacked_skipped = #{}}};
+                                      unacked_skipped = gb_trees:empty()}};
         false ->
             Status
     end.
@@ -1655,7 +1655,7 @@ handle_method(#'basic.recover_async'{requeue = true},
           end, lists:reverse(UAMQL), {QueueStates0, []}),
     ok = notify_limiter(Limiter, UAMQL),
     State1 = handle_queue_actions(Actions, State#ch{unacked_message_q = ?QUEUE:new(),
-                                                    unacked_skipped = #{},
+                                                    unacked_skipped = gb_trees:empty(),
                                                     queue_states = QueueStates}),
     %% No answer required - basic.recover is the newer, synchronous
     %% variant of this method
@@ -1802,7 +1802,7 @@ handle_method(#'tx.rollback'{}, _, State = #ch{tx = {_Msgs, Acks}}) ->
     AcksL = lists:append(lists:reverse([lists:reverse(L) || {_, L} <- Acks])),
     UAMQ1 = ?QUEUE:from_list(lists:usort(AcksL ++ unacked_to_list(State))),
     {reply, #'tx.rollback_ok'{}, State#ch{unacked_message_q = UAMQ1,
-                                          unacked_skipped   = #{},
+                                          unacked_skipped   = gb_trees:empty(),
                                           tx                = new_tx()}};
 
 handle_method(#'confirm.select'{}, _, #ch{tx = {_, _}}) ->
@@ -2142,30 +2142,27 @@ record_sent(Type, QueueType, Tag, AckRequired,
 %% and the delivery tag is 0, this indicates acknowledgement of all outstanding messages (by a client).
 collect_acks(0, true, State) ->
     {lists:reverse(unacked_to_list(State)),
-     State#ch{unacked_message_q = ?QUEUE:new(), unacked_skipped = #{}}};
-collect_acks(DeliveryTag, false, State = #ch{unacked_skipped = Skipped0})
-  when is_map_key(DeliveryTag, Skipped0) ->
-    {UnackedMsg, Skipped} = maps:take(DeliveryTag, Skipped0),
-    {[UnackedMsg], State#ch{unacked_skipped = Skipped}};
-collect_acks(DeliveryTag, true, State = #ch{unacked_skipped = Skipped0})
-  when is_map_key(DeliveryTag, Skipped0) ->
-    {Acked, Skipped} = lists:partition(
-                         fun(#pending_ack{delivery_tag = DT}) ->
-                                 DT =< DeliveryTag
-                         end, skipped_to_list(Skipped0)),
-    {lists:reverse(Acked), State#ch{unacked_skipped = add_skipped(Skipped, #{})}};
-collect_acks(DeliveryTag, Multiple, State = #ch{unacked_message_q = UAMQ0,
-                                                unacked_skipped = Skipped}) ->
-    {UnackedMsg, Older, UAMQ} = take_unacked(DeliveryTag, UAMQ0, []),
-    State1 = State#ch{unacked_message_q = UAMQ},
-    case Multiple of
+     State#ch{unacked_message_q = ?QUEUE:new(), unacked_skipped = gb_trees:empty()}};
+collect_acks(DeliveryTag, false, State = #ch{unacked_message_q = UAMQ0,
+                                             unacked_skipped = Skipped0}) ->
+    case gb_trees:take_any(DeliveryTag, Skipped0) of
+        {UnackedMsg, Skipped} ->
+            {[UnackedMsg], State#ch{unacked_skipped = Skipped}};
+        error ->
+            {UnackedMsg, Older, UAMQ} = take_unacked(DeliveryTag, UAMQ0, []),
+            {[UnackedMsg], State#ch{unacked_message_q = UAMQ,
+                                    unacked_skipped = add_skipped(Older, Skipped0)}}
+    end;
+collect_acks(DeliveryTag, true, State = #ch{unacked_message_q = UAMQ0,
+                                            unacked_skipped = Skipped0}) ->
+    case gb_trees:is_defined(DeliveryTag, Skipped0) of
         true ->
-            {[UnackedMsg | Older] ++ lists:reverse(skipped_to_list(Skipped)),
-             State1#ch{unacked_skipped = #{}}};
-        false when Older =:= [] ->
-            {[UnackedMsg], State1};
+            {Acked, Skipped} = take_skipped(DeliveryTag, Skipped0, []),
+            {Acked, State#ch{unacked_skipped = Skipped}};
         false ->
-            {[UnackedMsg], State1#ch{unacked_skipped = add_skipped(Older, Skipped)}}
+            {UnackedMsg, Older, UAMQ} = take_unacked(DeliveryTag, UAMQ0, []),
+            {[UnackedMsg | Older] ++ lists:reverse(gb_trees:values(Skipped0)),
+             State#ch{unacked_message_q = UAMQ, unacked_skipped = gb_trees:empty()}}
     end.
 
 take_unacked(DeliveryTag, UAMQ, Older) ->
@@ -2178,19 +2175,25 @@ take_unacked(DeliveryTag, UAMQ, Older) ->
             rabbit_misc:precondition_failed("unknown delivery tag ~w", [DeliveryTag])
     end.
 
+%% Takes the skipped messages up to and including the given delivery tag.
+take_skipped(DeliveryTag, Skipped0, Acked) ->
+    case gb_trees:take_smallest(Skipped0) of
+        {DeliveryTag, UnackedMsg, Skipped} ->
+            {[UnackedMsg | Acked], Skipped};
+        {_, UnackedMsg, Skipped} ->
+            take_skipped(DeliveryTag, Skipped, [UnackedMsg | Acked])
+    end.
+
 add_skipped(UnackedMsgs, Skipped) ->
     lists:foldl(fun(UnackedMsg = #pending_ack{delivery_tag = DT}, Acc) ->
-                        Acc#{DT => UnackedMsg}
+                        gb_trees:insert(DT, UnackedMsg, Acc)
                 end, Skipped, UnackedMsgs).
 
-skipped_to_list(Skipped) ->
-    lists:sort(maps:values(Skipped)).
-
 unacked_to_list(#ch{unacked_message_q = UAMQ, unacked_skipped = Skipped}) ->
-    skipped_to_list(Skipped) ++ ?QUEUE:to_list(UAMQ).
+    gb_trees:values(Skipped) ++ ?QUEUE:to_list(UAMQ).
 
 unacked_len(#ch{unacked_message_q = UAMQ, unacked_skipped = Skipped}) ->
-    ?QUEUE:len(UAMQ) + map_size(Skipped).
+    ?QUEUE:len(UAMQ) + gb_trees:size(Skipped).
 
 %% Settles (acknowledges) messages at the queue replica process level.
 %% This happens in the oldest-first order (ascending by delivery tag).

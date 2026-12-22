@@ -1469,7 +1469,7 @@ txn_prepare(TxnId, State0 = #q{txns = Txns,
             {ok, State0}
     end.
 
-%% rabbit_queue_consumers:subtract_acks/3 expects ack tags in the order of
+%% rabbit_queue_consumers:subtract_acks/3 is fastest with ack tags in the order of
 %% delivery, which the tags of one retirement are in, but not of several.
 txn_subtract_acks(Owner, Retired, State) ->
     lists:foldr(
