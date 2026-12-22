@@ -109,13 +109,11 @@ start_tcp_listener(TCPConf0, CowboyOpts) ->
 start_tcp_listener_on(TCPConf, CowboyOpts) ->
     Port = rabbit_misc:pget(port, TCPConf),
     RanchRef = rabbit_networking:ranch_ref(TCPConf),
-    RanchTransportOpts =
-    #{
-      socket_opts => TCPConf,
-      max_connections => get_max_connections(),
-      num_acceptors => get_env(num_tcp_acceptors, 10),
-      num_conns_sups => get_env(num_conns_sup, 1)
-     },
+    ConnsOpts = rabbit_networking:ranch_conns_opts(
+                  get_max_connections(),
+                  get_env(num_tcp_acceptors, 10),
+                  get_env(num_conns_sup, 10)),
+    RanchTransportOpts = ConnsOpts#{socket_opts => TCPConf},
     Result = case cowboy:start_clear(RanchRef, RanchTransportOpts, CowboyOpts) of
         {ok, _} ->
             new;
@@ -146,13 +144,11 @@ start_tls_listener(TLSConf0, CowboyOpts0) ->
 start_tls_listener_on(TLSConf, CowboyOpts0) ->
     TLSPort = rabbit_misc:pget(port, TLSConf),
     RanchRef = rabbit_networking:ranch_ref(TLSConf),
-    RanchTransportOpts =
-    #{
-      socket_opts => TLSConf,
-      max_connections => get_max_connections(),
-      num_acceptors => get_env(num_ssl_acceptors, 10),
-      num_conns_sups => get_env(num_conns_sup, 1)
-     },
+    ConnsOpts = rabbit_networking:ranch_conns_opts(
+                  get_max_connections(),
+                  get_env(num_ssl_acceptors, 10),
+                  get_env(num_conns_sup, 10)),
+    RanchTransportOpts = ConnsOpts#{socket_opts => TLSConf},
     CowboyOpts = CowboyOpts0#{
         %% Enable HTTP/2 Websocket if not explicitly disabled.
         enable_connect_protocol => maps:get(enable_connect_protocol, CowboyOpts0, true)
