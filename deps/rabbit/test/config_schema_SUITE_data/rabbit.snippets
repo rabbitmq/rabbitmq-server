@@ -522,6 +522,19 @@ tcp_listen_options.exit_on_close = false",
                       limit => "2GB",
                       queue_types => [<<"stream">>]}}}]}],
   []},
+ {disk_free_limits_display,
+  "disk_free_limits.1.name = streaming
+   disk_free_limits.1.mount = /data/streams
+   disk_free_limits.1.limit = 2GB
+   disk_free_limits.1.queue_types = stream
+   disk_free_limits.1.display = false",
+  [{rabbit,[{disk_free_limits,
+             #{1 => #{name => <<"streaming">>,
+                      mount => "/data/streams",
+                      limit => "2GB",
+                      queue_types => [<<"stream">>],
+                      display => false}}}]}],
+  []},
  {disk_free_limits_queue_types_list,
   "disk_free_limits.1.name = everything
    disk_free_limits.1.mount = /data

@@ -1226,6 +1226,9 @@ end}.
 {mapping, "disk_free_limits.$num.queue_types", "rabbit.disk_free_limits", [
     {datatype, [binary]}
 ]}.
+{mapping, "disk_free_limits.$num.display", "rabbit.disk_free_limits", [
+    {datatype, boolean}
+]}.
 
 {translation, "rabbit.disk_free_limits",
 fun(Conf) ->
@@ -1244,6 +1247,7 @@ fun(Conf) ->
                                      "mount" -> mount;
                                      "limit" -> limit;
                                      "queue_types" -> queue_types;
+                                     "display" -> display;
                                       _ -> cuttlefish:invalid(lists:flatten(io_lib:format("~p is invalid", [Key0])))
                                  end,
                            Value = case Key of

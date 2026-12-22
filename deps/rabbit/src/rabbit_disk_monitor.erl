@@ -54,7 +54,9 @@
          %% detected available disk space in bytes
          available = 'NaN' :: non_neg_integer() | 'NaN',
          %% set of queue types which should be blocked if the limit is exceeded
-         queue_types :: sets:set(rabbit_queue_type:queue_type())}).
+         queue_types :: sets:set(rabbit_queue_type:queue_type()),
+         %% whether the management plugin shows this mount
+         display = true :: boolean()}).
 
 -record(state, {
           %% monitor partition on which the data directory resides
@@ -147,7 +149,9 @@ get_disk_free() ->
 -spec get_mount_free() ->
     [#{name := binary(),
        available := non_neg_integer() | 'NaN',
-       limit := pos_integer()}].
+       limit := pos_integer(),
+       alarm := boolean(),
+       display := boolean()}].
 get_mount_free() ->
     Ms0 = try
               ets:tab2list(?MOUNT_ETS_NAME)
@@ -162,9 +166,12 @@ get_mount_free() ->
            end, Ms0),
     [#{name => Name,
        available => Available,
-       limit => Limit} || #mount{name = Name,
-                                 available = Available,
-                                 limit = Limit} <- Ms].
+       limit => Limit,
+       alarm => Available < Limit,
+       display => Display} || #mount{name = Name,
+                                     available = Available,
+                                     limit = Limit,
+                                     display = Display} <- Ms].
 
 -spec set_enabled(string()) -> 'ok'.
 set_enabled(Enabled) ->
@@ -491,7 +498,7 @@ mounts() ->
               fun(Prec, #{name := Name,
                           mount := Path,
                           limit := Limit0,
-                          queue_types := QTs0}, Acc) ->
+                          queue_types := QTs0} = Config, Acc) ->
                       Res = rabbit_resource_monitor_misc:parse_information_unit(
                               Limit0),
                       case Res of
@@ -522,7 +529,11 @@ mounts() ->
                                                      path = Path,
                                                      precedence = Prec,
                                                      limit = Limit,
-                                                     queue_types = QTs},
+                                                     queue_types = QTs,
+                                                     display = maps:get(
+                                                                 display,
+                                                                 Config,
+                                                                 true)},
                                       Acc#{Name => Mount}
                               end;
                           {error, parse_error} ->
