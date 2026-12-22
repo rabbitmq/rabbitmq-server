@@ -123,6 +123,7 @@ groups() ->
                                             force_checkpoint,
                                             recovery_checkpoint,
                                             policy_repair,
+                                            policy_repair_delivery_limit,
                                             repair_metadata_nodes_list_to_map,
                                             repair_metadata_nodes_added_member,
                                             repair_metadata_nodes_removed_member,
@@ -2123,6 +2124,27 @@ policy_repair(Config) ->
             fail = publish_confirm(Ch, QQ),
             consume_all(Ch, QQ)
     end.
+
+policy_repair_delivery_limit(Config) ->
+    [Server0 | _] = Servers =
+        rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+    Ch = rabbit_ct_client_helpers:open_channel(Config, Server0),
+    QQ = ?config(queue_name, Config),
+    ?assertEqual({'queue.declare_ok', QQ, 0, 0},
+                 declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>}])),
+    RaName = ra_name(QQ),
+
+    %% The queue is unavailable, so it misses the policy change notification
+    [ok = ra:stop_server(quorum_queues, {RaName, Srv}) || Srv <- Servers],
+    ok = rabbit_ct_broker_helpers:set_policy(
+           Config, 0, QQ, QQ, <<"quorum_queues">>, [{<<"delivery-limit">>, 5}]),
+    [ok = ra:restart_server(quorum_queues, {RaName, Srv}) || Srv <- Servers],
+
+    ?awaitMatch({ok, {_, #{config := #{delivery_limit := 5}}}, _},
+                rpc:call(Server0, rabbit_fifo_client, local_query,
+                         [{RaName, Server0}, overview]),
+                ?DEFAULT_AWAIT),
+    ok = rabbit_ct_broker_helpers:clear_policy(Config, 0, QQ).
 
 subscribe_from_each(Config) ->
 
