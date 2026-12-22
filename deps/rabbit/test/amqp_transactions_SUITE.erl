@@ -79,6 +79,7 @@ groups() ->
        xa_rollback_classic_queue_after_queue_crash,
        xa_rollback_classic_queue_then_queue_crash,
        xa_commit_classic_queue_after_unreadable_txn_file,
+       xa_commit_classic_queue_retries_txn_file_update,
        xa_delete_crashed_classic_queue_deletes_txn_file,
        xa_recovery_deletes_unknown_txn_files,
        xa_commit_rejected_and_released_classic_queue,
@@ -2056,6 +2057,39 @@ xa_commit_classic_queue_after_unreadable_txn_file(Config) ->
     after
         ok = rpc(Config, application, unset_env, [rabbit, xa_prepared_resolve_interval])
     end.
+
+%% A restart does not reload a completed branch whose removal from the file
+%% failed at first.
+xa_commit_classic_queue_retries_txn_file_update(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    {Connection, Session, Coordinator, LinkPair, Xid1, TxnId1} =
+        prepare_classic_queue_branch(Config, QName),
+    Sender = attach_sender(Session, rabbitmq_amqp_address:queue(QName)),
+    Xid2 = {1, <<"gtrid2">>, QName},
+    {ok, TxnId2} = amqp10_client:xa_declare_txn(Coordinator, Xid2),
+    ok = send_txn(Sender, TxnId2, <<"m2">>, false),
+    ?assertEqual({transactional_state, TxnId2, accepted}, receive_disposition(<<"m2">>)),
+    ok = amqp10_client:xa_prepare(Coordinator, TxnId2),
+    File = rpc(Config, ?MODULE, classic_queue_txn_file, [QName]),
+    {ok, Bin} = rpc(Config, file, read_file, [File]),
+    %% A directory in place of the temporary file makes the update fail.
+    Tmp = File ++ ".tmp",
+    ok = rpc(Config, file, make_dir, [Tmp]),
+    try
+        ok = amqp10_client:xa_commit(Coordinator, Xid1),
+        eventually(?_assertEqual(1, message_count(LinkPair, QName))),
+        ?assertEqual({ok, Bin}, rpc(Config, file, read_file, [File]))
+    after
+        ok = rpc(Config, file, del_dir, [Tmp])
+    end,
+    eventually(?_assertNotEqual({ok, Bin}, rpc(Config, file, read_file, [File])), 200, 25),
+    ok = rpc(Config, ?MODULE, restart_classic_queues, []),
+    ?assertEqual({ok, #{held => false}}, queue_txn_info(Config, QName, TxnId1)),
+    ?assertMatch({ok, #{held := true}}, queue_txn_info(Config, QName, TxnId2)),
+    ok = amqp10_client:xa_commit(Coordinator, Xid2),
+    eventually(?_assertEqual(2, message_count(LinkPair, QName))),
+    ?assertEqual([<<"m1">>, <<"m2">>], consume(Session, QName, 2)),
+    ok = cleanup(Connection, LinkPair, [QName]).
 
 xa_delete_crashed_classic_queue_deletes_txn_file(Config) ->
     QName = atom_to_binary(?FUNCTION_NAME),

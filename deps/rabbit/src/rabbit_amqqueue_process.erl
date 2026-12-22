@@ -133,7 +133,9 @@
             %% {pid(), reference()} of the process that resolves transactions
             txn_resolver,
             %% When the queue last asked about its prepared branches
-            txn_prepared_asked_at
+            txn_prepared_asked_at,
+            %% The file of prepared branches still holds a completed branch.
+            txn_file_stale = false :: boolean()
            }).
 
 %%----------------------------------------------------------------------------
@@ -408,7 +410,7 @@ terminate(shutdown = R, State = #q{backing_queue = BQ, q = Q0}) ->
     fun (BQS) ->
         _ = update_state(stopped, Q0),
         BQ:terminate({R, #{idle_since => idle_since_on_shutdown(State)}}, BQS)
-    end, txn_sync(State));
+    end, txn_store_if_stale(State));
 terminate({shutdown, missing_owner = Reason}, {{reply_to, From}, #q{q = Q} = State}) ->
     %% if the owner was missing then there will be no queue, so don't emit stats
     State1 = terminate_shutdown(terminate_delete(false, Reason, none, State), State),
@@ -416,7 +418,7 @@ terminate({shutdown, missing_owner = Reason}, {{reply_to, From}, #q{q = Q} = Sta
     State1;
 terminate({shutdown, _} = R, State = #q{backing_queue = BQ}) ->
     rabbit_core_metrics:queue_deleted(qname(State)),
-    terminate_shutdown(fun (BQS) -> BQ:terminate(R, BQS) end, txn_sync(State));
+    terminate_shutdown(fun (BQS) -> BQ:terminate(R, BQS) end, txn_store_if_stale(State));
 terminate(normal, State = #q{status = {terminated_by, auto_delete}}) ->
     %% auto_delete case
     %% To increase performance we want to avoid a metadata store sync call
@@ -1450,13 +1452,14 @@ txn_prepare(TxnId, State0 = #q{txns = Txns,
                                                             retired = [],
                                                             detached = lists:reverse(Detached)}},
                               backing_queue_state = BQS},
-            case txn_write(State1, true) of
+            case txn_write(State1) of
                 ok ->
                     AckTags = lists:append([Tags || #retired{ack_tags = Tags} <- Retired]),
                     State2 = txn_ack(
                                AckTags,
                                State1#q{txn_num_retirements = State1#q.txn_num_retirements -
-                                         length(AckTags) + length(Detached)}),
+                                         length(AckTags) + length(Detached),
+                                        txn_file_stale = false}),
                     %% The index buffers acks. After a crash, the messages
                     %% that the file holds must not also be in the queue.
                     State3 = backing_queue_timeout(State2),
@@ -1485,21 +1488,21 @@ txn_subtract_acks(Owner, Retired, State) ->
               end
       end, State, Retired).
 
-%% TODO: The outcome is applied before the file is updated. If the update
-%% fails and the queue restarts, it reloads the branch and applies its
-%% outcome again.
+%% TODO: The outcome is applied before the file is updated, and a failed
+%% update is retried. If the queue restarts before the update succeeds, it
+%% reloads the branch and applies an outcome again.
 txn_store(State) ->
-    _ = txn_write(State, false),
+    case txn_write(State) of
+        ok -> State#q{txn_file_stale = false};
+        {error, _} -> txn_ensure_timer(State#q{txn_file_stale = true})
+    end.
+
+txn_store_if_stale(State = #q{txn_file_stale = true}) ->
+    txn_store(State);
+txn_store_if_stale(State) ->
     State.
 
-txn_sync(State = #q{txns = Txns}) ->
-    _ = case lists:any(fun(#txn{prepared = Prepared}) -> Prepared end, maps:values(Txns)) of
-        true -> txn_write(State, true);
-        false -> ok
-    end,
-    State.
-
-txn_write(State = #q{txns = Txns}, Sync) ->
+txn_write(State = #q{txns = Txns}) ->
     Prepared = [{TxnId, [mc:prepare(store, Msg) || #delivery{message = Msg} <- Posts],
                  [{Kind, DelFailed, mc:prepare(store, Msg)} || {Kind, DelFailed, Msg} <- Detached]}
                 || TxnId := #txn{prepared = true, posts = Posts, detached = Detached} <- Txns],
@@ -1513,8 +1516,8 @@ txn_write(State = #q{txns = Txns}, Sync) ->
                  _ ->
                      case filelib:ensure_dir(File) of
                          ok ->
-                             txn_write_file(File, term_to_binary({?TXN_FILE_VERSION, Prepared}),
-                                            Sync);
+                             rabbit_file:write_file(
+                               File, term_to_binary({?TXN_FILE_VERSION, Prepared}));
                          Err ->
                              Err
                      end
@@ -1526,15 +1529,6 @@ txn_write(State = #q{txns = Txns}, Sync) ->
             ?LOG_ERROR("~ts: failed to write prepared transactions to ~ts: ~tp",
                        [rabbit_misc:rs(qname(State)), File, Reason]),
             Error
-    end.
-
-txn_write_file(File, Bin, true) ->
-    rabbit_file:write_file(File, Bin);
-txn_write_file(File, Bin, false) ->
-    Tmp = File ++ ".tmp",
-    case file:write_file(Tmp, Bin) of
-        ok -> file:rename(Tmp, File);
-        Err -> Err
     end.
 
 %% Not in the directory of the queue, which the backing queue deletes, for
@@ -1756,7 +1750,8 @@ txn_resolve(State = #q{txns = Txns, txn_prepared_asked_at = AskedAt}) ->
                                             end}
     end.
 
-txn_ensure_timer(State = #q{txns = Txns}) when map_size(Txns) =:= 0 ->
+txn_ensure_timer(State = #q{txns = Txns, txn_file_stale = false})
+  when map_size(Txns) =:= 0 ->
     State;
 txn_ensure_timer(State) ->
     rabbit_misc:ensure_timer(State, #q.txn_timer_ref, ?TXN_TICK_INTERVAL, txn_tick).
@@ -2450,7 +2445,7 @@ handle_info({'DOWN', MRef, process, _Pid, _Reason},
     noreply(State#q{txn_resolver = undefined});
 
 handle_info(txn_tick, State0) ->
-    State = txn_resolve(State0#q{txn_timer_ref = undefined}),
+    State = txn_resolve(txn_store_if_stale(State0#q{txn_timer_ref = undefined})),
     noreply(txn_ensure_timer(State));
 
 handle_info({'DOWN', _MonitorRef, process, DownPid, _Reason}, State0) ->
