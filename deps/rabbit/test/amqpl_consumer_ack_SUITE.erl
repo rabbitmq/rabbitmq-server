@@ -33,7 +33,9 @@ groups() ->
        requeue_one_channel_classic_queue,
        requeue_one_channel_quorum_queue,
        requeue_two_channels_classic_queue,
-       requeue_two_channels_quorum_queue
+       requeue_two_channels_quorum_queue,
+       out_of_order_acks_classic_queue,
+       out_of_order_acks_quorum_queue
       ]}
     ].
 
@@ -251,6 +253,85 @@ requeue_two_channels(QType, Config) ->
                  amqp_channel:call(Ch2, #'queue.delete'{queue = QName})),
     amqp_connection:close(Conn),
     ok.
+
+out_of_order_acks_classic_queue(Config) ->
+    out_of_order_acks(<<"classic">>, Config).
+
+out_of_order_acks_quorum_queue(Config) ->
+    out_of_order_acks(<<"quorum">>, Config).
+
+out_of_order_acks(QType, Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    Conn = rabbit_ct_client_helpers:open_unmanaged_connection(Config, 0),
+    {ok, Ch} = amqp_connection:open_channel(Conn),
+    #'queue.declare_ok'{} = amqp_channel:call(
+                              Ch,
+                              #'queue.declare'{
+                                 queue = QName,
+                                 durable = true,
+                                 arguments = [{<<"x-queue-type">>, longstr, QType}]}),
+    amqp_channel:subscribe(Ch, #'basic.consume'{queue = QName}, self()),
+    receive #'basic.consume_ok'{} -> ok
+    after ?TIMEOUT -> ct:fail({missing_event, ?LINE})
+    end,
+    Ack = fun(Tag, Multiple) ->
+                  amqp_channel:cast(Ch, #'basic.ack'{delivery_tag = Tag,
+                                                     multiple = Multiple})
+          end,
+
+    publish(Ch, QName, 10),
+    ?assertEqual(lists:seq(1, 10), receive_delivery_tags(10)),
+    Ack(7, false),
+    Ack(3, false),
+    assert_messages(QName, 8, 8, Config),
+    %% acks 1, 2, 4 and 5
+    Ack(5, true),
+    assert_messages(QName, 4, 4, Config),
+    amqp_channel:cast(Ch, #'basic.reject'{delivery_tag = 9,
+                                          requeue = false}),
+    assert_messages(QName, 3, 3, Config),
+    %% requeues 6, 8 and 10
+    amqp_channel:cast(Ch, #'basic.nack'{delivery_tag = 10,
+                                        multiple = true,
+                                        requeue = true}),
+    ?assertEqual([11, 12, 13], receive_delivery_tags(3)),
+    Ack(12, false),
+    #'basic.recover_ok'{} = amqp_channel:call(Ch, #'basic.recover'{requeue = true}),
+    ?assertEqual([14, 15], receive_delivery_tags(2)),
+    Ack(15, false),
+    Ack(0, true),
+    assert_messages(QName, 0, 0, Config),
+
+    #'tx.select_ok'{} = amqp_channel:call(Ch, #'tx.select'{}),
+    publish(Ch, QName, 3),
+    #'tx.commit_ok'{} = amqp_channel:call(Ch, #'tx.commit'{}),
+    ?assertEqual([16, 17, 18], receive_delivery_tags(3)),
+    Ack(17, false),
+    #'tx.rollback_ok'{} = amqp_channel:call(Ch, #'tx.rollback'{}),
+    Ack(17, false),
+    Ack(18, true),
+    #'tx.commit_ok'{} = amqp_channel:call(Ch, #'tx.commit'{}),
+    assert_messages(QName, 0, 0, Config),
+
+    ?assertMatch(#'queue.delete_ok'{},
+                 amqp_channel:call(Ch, #'queue.delete'{queue = QName})),
+    MRef = erlang:monitor(process, Ch),
+    Ack(17, false),
+    receive {'DOWN', MRef, process, Ch, Reason} ->
+                ?assertMatch({shutdown, {server_initiated_close, 406, _}}, Reason)
+    after ?TIMEOUT -> ct:fail({missing_event, ?LINE})
+    end,
+    amqp_connection:close(Conn),
+    ok.
+
+publish(Ch, QName, Num) ->
+    [amqp_channel:cast(Ch, #'basic.publish'{routing_key = QName}, #amqp_msg{})
+     || _ <- lists:seq(1, Num)].
+
+receive_delivery_tags(Num) ->
+    [receive {#'basic.deliver'{delivery_tag = Tag}, #amqp_msg{}} -> Tag
+     after ?TIMEOUT -> ct:fail({missing_event, ?LINE})
+     end || _ <- lists:seq(1, Num)].
 
 assert_messages(QNameBin, NumTotalMsgs, NumUnackedMsgs, Config) ->
     Vhost = ?config(rmq_vhost, Config),
