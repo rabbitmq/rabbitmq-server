@@ -42,6 +42,7 @@ groups() ->
       [
        xa_prepare_and_commit,
        xa_prepare_and_rollback,
+       xa_calls_with_timeout,
        xa_prepare_without_work,
        xa_duplicate_xid,
        xa_not_prepared,
@@ -3089,6 +3090,34 @@ xa_prepare_and_commit(Config) ->
     ?assertMatch(#{num_pending_txns := 0}, qq_overview(Config, QName)),
     ?assertEqual({ok, [], false}, amqp10_client:xa_recover(Coordinator, undefined)),
     ?assertEqual([<<"m1">>, <<"m2">>], consume(Session, QName, 2)),
+    ok = cleanup(Connection, LinkPair, [QName]).
+
+xa_calls_with_timeout(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    {Connection, Session, Coordinator, LinkPair} = init_xa_with_link_pair(Config),
+    ok = declare_qq(LinkPair, QName),
+    Sender = attach_sender(Session, rabbitmq_amqp_address:queue(QName)),
+    Xid = {1, <<"gtrid">>, <<"bqual">>},
+    {ok, TxnId} = amqp10_client:xa_declare_txn(Coordinator, Xid, ?TIMEOUT),
+    ok = send_txn(Sender, TxnId, <<"m1">>, false),
+    ?assertEqual({transactional_state, TxnId, accepted}, receive_disposition(<<"m1">>)),
+    {RaName, _} = qq_server_id(Config, QName),
+    ok = rpc(Config, sys, suspend, [RaName]),
+    try
+        ?assertEqual({error, timeout}, amqp10_client:xa_prepare(Coordinator, TxnId, 100))
+    after
+        ok = rpc(Config, sys, resume, [RaName])
+    end,
+    receive {amqp10_disposition, {accepted, _}} -> ok
+    after ?TIMEOUT -> ct:fail(missing_late_disposition)
+    end,
+    ?assertEqual({ok, [Xid], false},
+                 amqp10_client:xa_recover(Coordinator, undefined, ?TIMEOUT)),
+    ok = amqp10_client:xa_commit(Coordinator, Xid, ?TIMEOUT),
+    [?assertMatch({error, {rejected, #'v1_0.error'{condition = ?V_1_0_TRANSACTION_ERROR_UNKNOWN_ID}}},
+                  amqp10_client:Fun(Coordinator, Xid, ?TIMEOUT))
+     || Fun <- [xa_rollback, xa_forget]],
+    ?assertEqual([<<"m1">>], consume(Session, QName, 1)),
     ok = cleanup(Connection, LinkPair, [QName]).
 
 xa_prepare_and_rollback(Config) ->

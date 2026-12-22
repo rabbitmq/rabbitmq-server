@@ -40,11 +40,17 @@
          discharge_txn/4,
          attach_coordinator_link_xa_sync/2,
          xa_declare_txn/2,
+         xa_declare_txn/3,
          xa_prepare/2,
+         xa_prepare/3,
          xa_commit/2,
+         xa_commit/3,
          xa_rollback/2,
+         xa_rollback/3,
          xa_forget/2,
+         xa_forget/3,
          xa_recover/2,
+         xa_recover/3,
          detach_link/1,
          send_msg/2,
          accept_msg/2,
@@ -74,6 +80,10 @@
 
 -type connection_config() :: amqp10_client_connection:connection_config().
 
+-type xid() :: {FormatId :: integer(),
+                GlobalTransactionId :: binary(),
+                BranchQualifier :: binary()}.
+
 -opaque link_ref() :: #link_ref{}.
 
 -export_type([
@@ -86,7 +96,8 @@
               source_def/0,
               attach_role/0,
               attach_args/0,
-              connection_config/0
+              connection_config/0,
+              xid/0
              ]).
 
 -ifdef (OTP_RELEASE).
@@ -456,11 +467,18 @@ xa_message(Name, Fields) ->
     {described, {symbol, Name}, {list, Fields}}.
 
 %% @doc Declares an XA branch.
--spec xa_declare_txn(link_ref(), {integer(), binary(), binary()}) ->
-    {ok, TxnId :: binary()} | {error, term()}.
+-spec xa_declare_txn(link_ref(), xid()) -> {ok, TxnId :: binary()} | {error, term()}.
 xa_declare_txn(CoordinatorLink, Xid) ->
+    xa_declare_txn(CoordinatorLink, Xid, ?TIMEOUT).
+
+%% @doc Declares an XA branch.
+%% Blocks until the coordinator replies or the timeout expires. A reply
+%% that arrives later is delivered as an amqp10_disposition message.
+-spec xa_declare_txn(link_ref(), xid(), timeout()) ->
+    {ok, TxnId :: binary()} | {error, term()}.
+xa_declare_txn(CoordinatorLink, Xid, Timeout) ->
     Declare = {described, {ulong, 16#31}, {list, [xid_to_amqp(Xid)]}},
-    case send_control_msg(CoordinatorLink, Declare, ?TIMEOUT) of
+    case send_control_msg(CoordinatorLink, Declare, Timeout) of
         {ok, {declared, TxnId}} -> {ok, TxnId};
         {ok, DeliveryState} -> {error, DeliveryState};
         {error, _} = Err -> Err
@@ -469,43 +487,70 @@ xa_declare_txn(CoordinatorLink, Xid) ->
 %% @doc Prepares an XA branch.
 -spec xa_prepare(link_ref(), TxnId :: binary()) -> ok | {error, term()}.
 xa_prepare(CoordinatorLink, TxnId) ->
+    xa_prepare(CoordinatorLink, TxnId, ?TIMEOUT).
+
+%% @doc Prepares an XA branch.
+%% Blocks until the coordinator replies or the timeout expires. A reply
+%% that arrives later is delivered as an amqp10_disposition message.
+-spec xa_prepare(link_ref(), TxnId :: binary(), timeout()) -> ok | {error, term()}.
+xa_prepare(CoordinatorLink, TxnId, Timeout) ->
     Msg = xa_message(<<"rabbitmq:xa-prepare">>, [{binary, TxnId}]),
-    case send_control_msg(CoordinatorLink, Msg, ?TIMEOUT) of
+    case send_control_msg(CoordinatorLink, Msg, Timeout) of
         {ok, accepted} -> ok;
         {ok, DeliveryState} -> {error, DeliveryState};
         {error, _} = Err -> Err
     end.
 
--spec xa_commit(link_ref(), {integer(), binary(), binary()}) -> ok | {error, term()}.
+-spec xa_commit(link_ref(), xid()) -> ok | {error, term()}.
 xa_commit(CoordinatorLink, Xid) ->
-    xa_accepted(CoordinatorLink, <<"rabbitmq:xa-commit">>, Xid).
+    xa_commit(CoordinatorLink, Xid, ?TIMEOUT).
 
--spec xa_rollback(link_ref(), {integer(), binary(), binary()}) -> ok | {error, term()}.
+-spec xa_commit(link_ref(), xid(), timeout()) -> ok | {error, term()}.
+xa_commit(CoordinatorLink, Xid, Timeout) ->
+    xa_accepted(CoordinatorLink, <<"rabbitmq:xa-commit">>, Xid, Timeout).
+
+-spec xa_rollback(link_ref(), xid()) -> ok | {error, term()}.
 xa_rollback(CoordinatorLink, Xid) ->
-    xa_accepted(CoordinatorLink, <<"rabbitmq:xa-rollback">>, Xid).
+    xa_rollback(CoordinatorLink, Xid, ?TIMEOUT).
 
--spec xa_forget(link_ref(), {integer(), binary(), binary()}) -> ok | {error, term()}.
+-spec xa_rollback(link_ref(), xid(), timeout()) -> ok | {error, term()}.
+xa_rollback(CoordinatorLink, Xid, Timeout) ->
+    xa_accepted(CoordinatorLink, <<"rabbitmq:xa-rollback">>, Xid, Timeout).
+
+-spec xa_forget(link_ref(), xid()) -> ok | {error, term()}.
 xa_forget(CoordinatorLink, Xid) ->
-    xa_accepted(CoordinatorLink, <<"rabbitmq:xa-forget">>, Xid).
+    xa_forget(CoordinatorLink, Xid, ?TIMEOUT).
 
-xa_accepted(CoordinatorLink, Name, Xid) ->
+-spec xa_forget(link_ref(), xid(), timeout()) -> ok | {error, term()}.
+xa_forget(CoordinatorLink, Xid, Timeout) ->
+    xa_accepted(CoordinatorLink, <<"rabbitmq:xa-forget">>, Xid, Timeout).
+
+xa_accepted(CoordinatorLink, Name, Xid, Timeout) ->
     Msg = xa_message(Name, [xid_to_amqp(Xid)]),
-    case send_control_msg(CoordinatorLink, Msg, ?TIMEOUT) of
+    case send_control_msg(CoordinatorLink, Msg, Timeout) of
         {ok, accepted} -> ok;
         {ok, DeliveryState} -> {error, DeliveryState};
         {error, _} = Err -> Err
     end.
 
 %% @doc Returns one page of the prepared branches of the user.
--spec xa_recover(link_ref(), undefined | {integer(), binary(), binary()}) ->
-    {ok, [{integer(), binary(), binary()}], More :: boolean()} | {error, term()}.
+-spec xa_recover(link_ref(), undefined | xid()) ->
+    {ok, [xid()], More :: boolean()} | {error, term()}.
 xa_recover(CoordinatorLink, StartAfter) ->
+    xa_recover(CoordinatorLink, StartAfter, ?TIMEOUT).
+
+%% @doc Returns one page of the prepared branches of the user.
+%% Blocks until the coordinator replies or the timeout expires. A reply
+%% that arrives later is delivered as an amqp10_disposition message.
+-spec xa_recover(link_ref(), undefined | xid(), timeout()) ->
+    {ok, [xid()], More :: boolean()} | {error, term()}.
+xa_recover(CoordinatorLink, StartAfter, Timeout) ->
     Fields = case StartAfter of
                  undefined -> [];
                  _ -> [xid_to_amqp(StartAfter)]
              end,
     Msg = xa_message(<<"rabbitmq:xa-recover">>, Fields),
-    case send_control_msg(CoordinatorLink, Msg, ?TIMEOUT) of
+    case send_control_msg(CoordinatorLink, Msg, Timeout) of
         {ok, {xa_recovered, Xids, More}} -> {ok, Xids, More};
         {ok, DeliveryState} -> {error, DeliveryState};
         {error, _} = Err -> Err
