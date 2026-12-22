@@ -1611,6 +1611,32 @@ credential_validator.regexp = ^abc\\d+",
    []},
 
   %%
+  %% Stream default retention
+  %%
+
+  {stream_default_retention_max_age,
+   "stream.default_retention.max_age = 7D",
+   [{rabbit, [
+      {stream_default_retention, [{max_age, 604800000}]}
+     ]}],
+   []},
+  {stream_default_retention_max_length_bytes,
+   "stream.default_retention.max_length_bytes = 10GB",
+   [{rabbit, [
+      {stream_default_retention, [{max_bytes, 10000000000}]}
+     ]}],
+   []},
+  {stream_default_retention_both,
+   "
+    stream.default_retention.max_age = 12h
+    stream.default_retention.max_length_bytes = 1048576
+   ",
+   [{rabbit, [
+      {stream_default_retention, [{max_bytes, 1048576}, {max_age, 43200000}]}
+     ]}],
+   []},
+
+  %%
   %% Stream data dir
   %%
 

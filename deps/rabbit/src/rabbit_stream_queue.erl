@@ -48,7 +48,8 @@
          delete_all_replicas/1,
          grow/4]).
 -export([format_osiris_event/2]).
--export([update_stream_conf/2]).
+-export([update_stream_conf/2,
+         with_default_retention/1]).
 -export([readers/1]).
 -export([read_ahead/0]).
 
@@ -1271,10 +1272,16 @@ make_stream_conf(Q) ->
     QName = amqqueue:get_name(Q),
     Name = stream_name(QName),
     Formatter = {?MODULE, format_osiris_event, [QName]},
-    update_stream_conf(Q, #{reference => QName,
-                            name => Name,
-                            event_formatter => Formatter,
-                            epoch => 1}).
+    with_default_retention(
+      update_stream_conf(Q, #{reference => QName,
+                              name => Name,
+                              event_formatter => Formatter,
+                              epoch => 1})).
+
+with_default_retention(#{retention := []} = Conf) ->
+    Conf#{retention => application:get_env(rabbit, stream_default_retention, [])};
+with_default_retention(Conf) ->
+    Conf.
 
 update_stream_conf(undefined, #{} = Conf) ->
     Conf;
