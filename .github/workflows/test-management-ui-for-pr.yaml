@@ -17,28 +17,9 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-<<<<<<< HEAD
-    # Hard timeout of 1h. This should be more than sufficient to complete. If the workflow times outputs,
-    # it very likely there's an issue with either infra or some script.
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        erlang_version:
-        - "29.0"
-        browser:
-        - chrome
-        include:
-        - erlang_version: "29.0"
-          elixir_version: "1.20"
-    env:
-      SELENIUM_DIR: selenium
-      DOCKER_NETWORK: rabbitmq_net
-=======
     timeout-minutes: 30
     outputs:
       image_tag: ${{ steps.image.outputs.image_tag }}
->>>>>>> a20b9b9 (Selenium: build the image once and run UI suites in parallel sets)
     steps:
     - name: Checkout
       uses: actions/checkout@v7
