@@ -41,6 +41,7 @@
 %% Used by TCP-based transports, e.g. STOMP adapter
 -export([tcp_listener_addresses/1,
          tcp_listener_spec/9, tcp_listener_spec/10, tcp_listener_spec/11,
+         ranch_conns_opts/3,
          ensure_ssl/0, fix_ssl_options/1]).
 
 -export([tcp_listener_started/4, tcp_listener_stopped/4]).
@@ -212,6 +213,22 @@ tcp_listener_spec(NamePrefix, {IPAddress, Port, Family}, SocketOpts,
     {rabbit_misc:tcp_name(NamePrefix, IPAddress, Port),
      {tcp_listener_sup, start_link, Args},
      transient, infinity, supervisor, [tcp_listener_sup]}.
+
+%% A supervisor without an acceptor gets no connections, and Ranch enforces
+%% `max_connections` per supervisor.
+-spec ranch_conns_opts(ranch:max_conns(), pos_integer(), pos_integer()) ->
+    #{max_connections := ranch:max_conns(),
+      num_acceptors := pos_integer(),
+      num_conns_sups := pos_integer()}.
+ranch_conns_opts(MaxConns, NumAcceptors, NumConnsSups0) ->
+    NumConnsSups = min(NumConnsSups0, NumAcceptors),
+    MaxConnsPerSup = case MaxConns of
+                         infinity -> infinity;
+                         _ -> (MaxConns + NumConnsSups - 1) div NumConnsSups
+                     end,
+    #{max_connections => MaxConnsPerSup,
+      num_acceptors => NumAcceptors,
+      num_conns_sups => NumConnsSups}.
 
 -spec ranch_ref(#listener{} | [{atom(), any()}] | 'undefined') -> ranch:ref() | undefined.
 ranch_ref(#listener{ip_address = IPAddress, port = Port}) ->

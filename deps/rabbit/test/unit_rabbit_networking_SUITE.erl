@@ -27,7 +27,9 @@ groups() ->
           ranch_ref_names_the_first_address,
           ip_tuple_is_used_as_is,
           ip_string_is_parsed,
-          ip_binary_is_parsed
+          ip_binary_is_parsed,
+          ranch_max_connections_is_split_across_supervisors,
+          ranch_supervisors_do_not_outnumber_acceptors
         ]}
     ].
 
@@ -80,3 +82,20 @@ ip_binary_is_parsed(_Config) ->
     ?assertEqual([{127, 0, 0, 1}],
                  rabbit_networking:listener_ip_addresses(
                    [{port, 15672}, {ip, <<"127.0.0.1">>}])).
+
+ranch_max_connections_is_split_across_supervisors(_Config) ->
+    [?assertEqual(#{max_connections => MaxPerSup,
+                    num_acceptors => 20,
+                    num_conns_sups => 10},
+                  rabbit_networking:ranch_conns_opts(Max, 20, 10))
+     || {Max, MaxPerSup} <- [{infinity, infinity},
+                             {1000, 100},
+                             {999, 100},
+                             {5, 1},
+                             {0, 0}]].
+
+ranch_supervisors_do_not_outnumber_acceptors(_Config) ->
+    ?assertEqual(#{max_connections => 500,
+                   num_acceptors => 2,
+                   num_conns_sups => 2},
+                 rabbit_networking:ranch_conns_opts(1000, 2, 10)).
