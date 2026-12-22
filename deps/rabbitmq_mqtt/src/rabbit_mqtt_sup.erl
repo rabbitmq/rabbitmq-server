@@ -18,7 +18,7 @@ start_link(Listeners, []) ->
 
 init([{Listeners, SslListeners0}]) ->
     NumTcpAcceptors = application:get_env(?APP_NAME, num_tcp_acceptors, 10),
-    ConcurrentConnsSups = application:get_env(?APP_NAME, num_conns_sups, 1),
+    ConcurrentConnsSups = application:get_env(?APP_NAME, num_conns_sups, 10),
     {ok, SocketOpts} = application:get_env(?APP_NAME, tcp_listen_options),
     {SslOpts, NumSslAcceptors, SslListeners}
         = case SslListeners0 of

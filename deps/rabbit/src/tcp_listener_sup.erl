@@ -35,17 +35,15 @@ start_link(IPAddress, Port, Transport, SocketOpts, ProtoSup, ProtoOpts, OnStartu
 init({IPAddress, Port, Transport, SocketOpts, ProtoSup, ProtoOpts, OnStartup, OnShutdown,
       ConcurrentAcceptorCount, ConcurrentConnsSups, ConnectionType, Label}) ->
     {ok, AckTimeout} = application:get_env(rabbit, ssl_handshake_timeout),
-    MaxConnections = max_conn(rabbit_misc:get_env(rabbit, ranch_connection_max, infinity),
-                              ConcurrentConnsSups),
-    RanchListenerOpts = #{
-      num_acceptors => ConcurrentAcceptorCount,
-      max_connections => MaxConnections,
+    ConnsOpts = rabbit_networking:ranch_conns_opts(
+                  rabbit_misc:get_env(rabbit, ranch_connection_max, infinity),
+                  ConcurrentAcceptorCount, ConcurrentConnsSups),
+    RanchListenerOpts = ConnsOpts#{
       handshake_timeout => AckTimeout,
       connection_type => ConnectionType,
       socket_opts => [{ip, IPAddress},
                       {port, Port} |
-                      SocketOpts],
-      num_conns_sups => ConcurrentConnsSups
+                      SocketOpts]
      },
     Flags = {one_for_all, 10, 10},
     OurChildSpecStart = {tcp_listener, start_link, [IPAddress, Port, OnStartup, OnShutdown, Label]},
@@ -54,9 +52,3 @@ init({IPAddress, Port, Transport, SocketOpts, ProtoSup, ProtoOpts, OnStartup, On
         Transport, RanchListenerOpts,
         ProtoSup, ProtoOpts),
     {ok, {Flags, [RanchChildSpec, OurChildSpec]}}.
-
-max_conn(infinity, _) ->
-    infinity;
-max_conn(Max, Sups) ->
-  %% connection_max in Ranch is per connection supervisor
-  Max div Sups.
