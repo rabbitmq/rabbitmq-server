@@ -54,6 +54,8 @@ groups() ->
        xa_retirement_rollback_after_prepare,
        xa_rollback_before_prepare,
        xa_rollback_open_branch,
+       xa_rollback_own_open_branch,
+       xa_commit_own_branch_while_committing,
        xa_prepare_subtracts_retirements_classic_queue,
        xa_resolve_prepared_branch_quorum_queue,
        xa_resolve_prepared_branch_classic_queue,
@@ -3431,6 +3433,52 @@ xa_rollback_open_branch(Config) ->
     eventually(?_assertMatch(#{num_pending_txns := 0}, qq_overview(Config, QName)), 100, 100),
     ?assertEqual(0, message_count(LinkPair2, QName)),
     ok = cleanup(Connection, LinkPair2, [QName]).
+
+xa_rollback_own_open_branch(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    {Connection, Session, Coordinator, LinkPair} = init_xa_with_link_pair(Config),
+    ok = declare_qq(LinkPair, QName),
+    Sender = attach_sender(Session, rabbitmq_amqp_address:queue(QName)),
+    Xid = {1, <<"gtrid">>, <<"bqual">>},
+    {ok, TxnId} = amqp10_client:xa_declare_txn(Coordinator, Xid),
+    ok = send_txn(Sender, TxnId, <<"m1">>, false),
+    ?assertEqual({transactional_state, TxnId, accepted}, receive_disposition(<<"m1">>)),
+    ok = amqp10_client:xa_rollback(Coordinator, Xid),
+    eventually(?_assertMatch(#{num_pending_txns := 0}, qq_overview(Config, QName)), 100, 100),
+    ?assertNot(is_map_key(TxnId, txn_log_records(Config))),
+    {ok, TxnId2} = amqp10_client:xa_declare_txn(Coordinator, Xid),
+    ok = send_txn(Sender, TxnId2, <<"m2">>, false),
+    ?assertEqual({transactional_state, TxnId2, accepted}, receive_disposition(<<"m2">>)),
+    ok = amqp10_client:xa_prepare(Coordinator, TxnId2),
+    ok = amqp10_client:xa_commit(Coordinator, Xid),
+    ?assertEqual([<<"m2">>], consume(Session, QName, 1)),
+    ok = cleanup(Connection, LinkPair, [QName]).
+
+xa_commit_own_branch_while_committing(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    {Connection, Session, Coordinator, LinkPair} = init_xa_with_link_pair(Config),
+    ok = declare_qq(LinkPair, QName),
+    Sender = attach_sender(Session, rabbitmq_amqp_address:queue(QName)),
+    Xid = {1, <<"gtrid">>, <<"bqual">>},
+    {ok, TxnId} = amqp10_client:xa_declare_txn(Coordinator, Xid),
+    ok = send_txn(Sender, TxnId, <<"m1">>, false),
+    ?assertEqual({transactional_state, TxnId, accepted}, receive_disposition(<<"m1">>)),
+    {RaName, _} = qq_server_id(Config, QName),
+    ok = rpc(Config, sys, suspend, [RaName]),
+    DischargeTag = send_control(Coordinator, #'v1_0.discharge'{txn_id = {binary, TxnId},
+                                                               fail = false}),
+    try
+        eventually(?_assertMatch(#{TxnId := #{status := committed}}, txn_log_records(Config))),
+        ?assertMatch({error, {rejected, #'v1_0.error'{condition = {symbol, <<"rabbitmq:xa:protocol-error">>}}}},
+                     amqp10_client:xa_commit(Coordinator, Xid))
+    after
+        ok = rpc(Config, sys, resume, [RaName])
+    end,
+    ?assertEqual(accepted, receive_control(DischargeTag)),
+    {ok, TxnId2} = amqp10_client:declare_txn(Coordinator, 2000),
+    ok = amqp10_client:discharge_txn(Coordinator, TxnId2, true),
+    ?assertEqual([<<"m1">>], consume(Session, QName, 1)),
+    ok = cleanup(Connection, LinkPair, [QName]).
 
 xa_session_dies_before_prepare(Config) ->
     QName = atom_to_binary(?FUNCTION_NAME),

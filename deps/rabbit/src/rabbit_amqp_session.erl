@@ -3633,6 +3633,23 @@ xa_scope(#state{cfg = #cfg{vhost = Vhost,
     {Vhost, Username}.
 
 handle_xa_complete(Outcome, DeliveryId, Xid,
+                   #state{txn = #txn{id = TxnId,
+                                     xid = Xid,
+                                     status = Status,
+                                     discharged = false}} = State)
+  when Status =:= open orelse
+       Status =:= rollback_only ->
+    case Outcome of
+        abort -> handle_discharge(DeliveryId, TxnId, true, State);
+        commit -> control_link_error(DeliveryId, xa_error(not_prepared), State)
+    end;
+handle_xa_complete(_Outcome, DeliveryId, Xid, #state{txn = #txn{xid = Xid}} = State) ->
+    control_link_error(
+      DeliveryId,
+      txn_error(?XA_ERROR_PROTOCOL_ERROR,
+                "the transaction is in progress on this session", []),
+      State);
+handle_xa_complete(Outcome, DeliveryId, Xid,
                    #state{xa_completions = Completions0,
                           queue_states = QStates0} = State0) ->
     Result = case Outcome of
