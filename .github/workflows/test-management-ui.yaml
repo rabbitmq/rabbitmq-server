@@ -86,7 +86,7 @@ jobs:
       SELENIUM_SET_COUNT: ${{ matrix.set_count }}
     steps:
     - name: Checkout
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
 
     - name: Download RabbitMQ OCI
       uses: actions/download-artifact@v8
