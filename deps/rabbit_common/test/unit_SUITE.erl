@@ -57,6 +57,7 @@ groups() ->
             data_coercion_atomize_keys_map,
             data_coercion_to_boolean,
             data_coercion_to_integer,
+            parse_information_unit,
             data_coercion_to_atom,
             data_coercion_to_existing_atom,
             data_coercion_to_existing_atom_rejects_unknown,
@@ -318,6 +319,45 @@ data_coercion_to_integer(_Config) ->
     %% Binaries are parsed
     ?assertEqual(42, rabbit_data_coercion:to_integer(<<"42">>)),
     ?assertEqual(-100, rabbit_data_coercion:to_integer(<<"-100">>)).
+
+parse_information_unit(_Config) ->
+    Cases = [{10, 10},
+             {"10", 10},
+             {<<"10">>, 10},
+             {" 10GB ", 10_000_000_000},
+             {"2k", 2_000},
+             {"2K", 2_000},
+             {"2kB", 2_000},
+             {"2KB", 2_000},
+             {"2M", 2_000_000},
+             {"2mB", 2_000_000},
+             {"2G", 2_000_000_000},
+             {"2T", 2_000_000_000_000},
+             {"2t", 2_000_000_000_000},
+             {"2TB", 2_000_000_000_000},
+             {"2P", 2_000_000_000_000_000},
+             {"2PB", 2_000_000_000_000_000},
+             {"8Ki", 8_192},
+             {"8kiB", 8_192},
+             {"8KiB", 8_192},
+             {"8KIB", 8_192},
+             {"2mi", 2_097_152},
+             {"2MiB", 2_097_152},
+             {"2gi", 2_147_483_648},
+             {"2GiB", 2_147_483_648},
+             {"2ti", 2_199_023_255_552},
+             {"2TiB", 2_199_023_255_552},
+             {"1pi", 1_125_899_906_842_624},
+             {"1PiB", 1_125_899_906_842_624}],
+    [?assertEqual({ok, Expected},
+                  rabbit_resource_monitor_misc:parse_information_unit(Value),
+                  Value)
+     || {Value, Expected} <- Cases],
+    [?assertEqual({error, parse_error},
+                  rabbit_resource_monitor_misc:parse_information_unit(Value),
+                  Value)
+     || Value <- ["", "GB", "abc", "10bytes", "10xkb", "10 GB", "1.5GB", "-1GB",
+                  "10ГБ", <<"10ГБ"/utf8>>, <<255, 254>>, -1, 5.0e9, undefined]].
 
 data_coercion_to_atom(_Config) ->
     %% Atoms pass through unchanged

@@ -10,39 +10,42 @@
 
 -export([parse_information_unit/1]).
 
--spec parse_information_unit(integer() | string()) ->
-          {ok, integer()} | {error, parse_error}.
+-spec parse_information_unit(integer() | string() | binary()) ->
+          {ok, non_neg_integer()} | {error, parse_error}.
 
-parse_information_unit(Value) when is_integer(Value) -> {ok, Value};
-parse_information_unit(Value0) ->
-    Value = rabbit_data_coercion:to_list(Value0),
-    case re:run(Value,
-                "^(?<VAL>[0-9]+)(?<UNIT>kB|Ki|Mi|Gi|Ti|Pi|KB|MB|GB|TB|PB|kb|ki|mb|gb|tb|pb|Kb|Mb|Gb|Tb|Pb|kiB|KiB|MiB|GiB|TiB|PiB|kib|mib|gib|tib|pib|KIB|MIB|GIB|TIB|PIB|k|K|m|M|g|G|p|P)?$",
-                [{capture, all_but_first, list}]) of
-    	{match, [[], _]} ->
-            {ok, list_to_integer(Value)};
-        {match, [Num]} ->
-            {ok, list_to_integer(Num)};
+parse_information_unit(Value) when is_integer(Value), Value >= 0 ->
+    {ok, Value};
+parse_information_unit(Value) when is_binary(Value) ->
+    parse_information_unit(unicode:characters_to_list(Value));
+parse_information_unit(Value0) when is_list(Value0) ->
+    Value = string:trim(Value0),
+    case re:run(Value, "^([0-9]+)([a-zA-Z]*)$", [unicode, {capture, all_but_first, list}]) of
         {match, [Num, Unit]} ->
-            %% Note: there is no industry standard on what K, M, G, T, P means (is G a gigabyte or a gibibyte?), so
-            %% starting with 3.13 we treat those the same way as Kubernetes does [1].
-            %%
-            %% 1. https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#meaning-of-memory
-            Multiplier = case Unit of
-                             KiB when KiB =:= "kiB"; KiB =:= "KIB"; KiB =:= "kib"; KiB =:= "ki"; KiB =:= "Ki" -> 1024;
-                             MiB when MiB =:= "MiB"; MiB =:= "MIB"; MiB =:= "mib"; MiB =:= "mi"; MiB =:= "Mi" -> 1024 * 1024;
-                             GiB when GiB =:= "GiB"; GiB =:= "GIB"; GiB =:= "gib"; GiB =:= "gi"; GiB =:= "Gi" -> 1024 * 1024 * 1024;
-                             TiB when TiB =:= "TiB"; TiB =:= "TIB"; TiB =:= "tib"; TiB =:= "ti"; TiB =:= "Ti" -> 1024 * 1024 * 1024 * 1024;
-                             PiB when PiB =:= "PiB"; PiB =:= "PIB"; PiB =:= "pib"; PiB =:= "pi"; PiB =:= "Pi" -> 1024 * 1024 * 1024 * 1024 * 2014;
-
-                             KB  when KB =:= "k"; KB =:= "K"; KB  =:= "KB"; KB  =:= "kB"; KB =:= "kb"; KB =:= "Kb"  -> 1000;
-                             MB  when MB =:= "m"; MB =:= "M"; MB  =:= "MB"; MB  =:= "mB"; MB =:= "mb"; MB =:= "Mb"  -> 1000_000;
-                             GB  when GB =:= "g"; GB =:= "G"; GB  =:= "GB"; GB  =:= "gB"; GB =:= "gb"; GB =:= "Gb"  -> 1000_000_000;
-                             TB  when TB =:= "t"; TB =:= "T"; TB  =:= "TB"; TB  =:= "tB"; TB =:= "tb"; TB =:= "Tb"  -> 1000_000_000_000;
-                             PB  when PB =:= "p"; PB =:= "P"; PB  =:= "PB"; PB  =:= "pB"; PB =:= "pb"; PB =:= "Pb"  -> 1000_000_000_000_000
-                         end,
-            {ok, list_to_integer(Num) * Multiplier};
+            case multiplier(string:lowercase(Unit)) of
+                undefined ->
+                    {error, parse_error};
+                Multiplier ->
+                    {ok, list_to_integer(Num) * Multiplier}
+            end;
         nomatch ->
-                                                % log error
             {error, parse_error}
-    end.
+    end;
+parse_information_unit(_) ->
+    {error, parse_error}.
+
+%% There is no industry standard on what K, M, G, T, P means (is G a gigabyte or a gibibyte?), so
+%% starting with `3.13` we treat those the same way as Kubernetes does [1].
+%%
+%% 1. https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#meaning-of-memory
+multiplier("") -> 1;
+multiplier(U) when U =:= "k"; U =:= "kb" -> 1000;
+multiplier(U) when U =:= "m"; U =:= "mb" -> 1000_000;
+multiplier(U) when U =:= "g"; U =:= "gb" -> 1000_000_000;
+multiplier(U) when U =:= "t"; U =:= "tb" -> 1000_000_000_000;
+multiplier(U) when U =:= "p"; U =:= "pb" -> 1000_000_000_000_000;
+multiplier(U) when U =:= "ki"; U =:= "kib" -> 1024;
+multiplier(U) when U =:= "mi"; U =:= "mib" -> 1024 * 1024;
+multiplier(U) when U =:= "gi"; U =:= "gib" -> 1024 * 1024 * 1024;
+multiplier(U) when U =:= "ti"; U =:= "tib" -> 1024 * 1024 * 1024 * 1024;
+multiplier(U) when U =:= "pi"; U =:= "pib" -> 1024 * 1024 * 1024 * 1024 * 1024;
+multiplier(_) -> undefined.
