@@ -1902,20 +1902,30 @@ The new memory limit at which flow control is triggered, expressed in
 bytes as an integer number greater than or equal to 0 or as a string
 with memory unit symbol(e.g. 512M or 1G).
 Available unit symbols are:
-.Bl -tag -width Ds
-.It Cm k , Cm kiB
-kibibytes (2^10 bytes)
-.It Cm M , Cm MiB
-mebibytes (2^20 bytes)
-.It Cm G , Cm GiB
-gibibytes (2^30 bytes)
-.It Cm kB
+.Bl -tag -width 8n
+.It Cm k , Cm kB
 kilobytes (10^3 bytes)
-.It Cm MB
+.It Cm M , Cm MB
 megabytes (10^6 bytes)
-.It Cm GB
+.It Cm G , Cm GB
 gigabytes (10^9 bytes)
+.It Cm T , Cm TB
+terabytes (10^12 bytes)
+.It Cm P , Cm PB
+petabytes (10^15 bytes)
+.It Cm Ki , Cm KiB
+kibibytes (2^10 bytes)
+.It Cm Mi , Cm MiB
+mebibytes (2^20 bytes)
+.It Cm Gi , Cm GiB
+gibibytes (2^30 bytes)
+.It Cm Ti , Cm TiB
+tebibytes (2^40 bytes)
+.It Cm Pi , Cm PiB
+pebibytes (2^50 bytes)
 .El
+.Pp
+Unit symbols are case-insensitive.
 .El
 .El
 .\" ------------------------------------------------------------------
