@@ -108,6 +108,19 @@ defmodule SetVmMemoryHighWatermarkCommandTest do
              {:validation_failure, {:bad_argument, "Invalid units."}}
   end
 
+  test "validate: a single absolute negative integer fails", context do
+    assert @command.validate(["absolute", "-10GB"], context[:opts]) ==
+             {:validation_failure,
+              {:bad_argument, "The threshold should be greater than or equal to 0."}}
+  end
+
+  test "run: a single absolute zero returns ok", context do
+    on_exit(fn -> reset_vm_memory_high_watermark() end)
+
+    assert @command.run(["absolute", "0"], context[:opts]) == :ok
+    assert status()[:vm_memory_high_watermark] == {:absolute, 0}
+  end
+
   test "validate: a single absolute float with a valid memory unit fails ", context do
     assert @command.validate(["absolute", "10.0MB"], context[:opts]) ==
              {:validation_failure, {:bad_argument, "The threshold should be an integer."}}
