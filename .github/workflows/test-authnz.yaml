@@ -1,21 +1,5 @@
 name: Test Authentication/Authorization backends via mutiple messaging protocols
 on:
-<<<<<<< HEAD
-  push:
-    branches:
-      - main
-      - v4.3.x
-    paths:
-      - 'deps/rabbit/src/rabbit_auth**'
-      - 'deps/rabbit/src/rabbit_access_control**'
-      - 'deps/rabbitmq_auth_**'
-      - 'deps/rabbitmq_management/src/**'
-      - 'deps/rabbitmq_management/priv/**'
-      - 'selenium/**'
-      - 'scripts/**'
-      - .github/workflows/test-authnz.yaml
-=======
->>>>>>> a88bf71 (Selenium: build the image once and run UI suites in parallel sets)
   pull_request:
     paths:
       - 'selenium/**'

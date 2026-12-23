@@ -15,34 +15,8 @@ env:
   ERLANG_VERSION: "29.1"
   ELIXIR_VERSION: "1.20"
 jobs:
-<<<<<<< HEAD
-  selenium:
-    runs-on: ubuntu-22.04
-=======
   build:
     runs-on: ubuntu-latest
-<<<<<<< HEAD
-<<<<<<< HEAD
->>>>>>> a88bf71 (Selenium: build the image once and run UI suites in parallel sets)
-    # Hard timeout of 1h. This should be more than sufficient to complete. If the workflow times outputs,
-    # it very likely there's an issue with either infra or some script.
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        erlang_version:
-        - "29.0"
-        browser:
-        - chrome
-        include:
-        - erlang_version: "29.0"
-          elixir_version: "1.20"
-    env:
-      SELENIUM_DIR: selenium
-      DOCKER_NETWORK: rabbitmq_net
-=======
-=======
->>>>>>> b877510 (Resolve conflicts #18881 #18873)
     timeout-minutes: 30
     outputs:
       image_tag: ${{ steps.image.outputs.image_tag }}
