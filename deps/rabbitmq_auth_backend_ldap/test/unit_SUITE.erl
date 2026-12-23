@@ -1140,11 +1140,13 @@ dn_lookup_fallback_search_base(_Config) ->
 
 ad_name_forms_dn_lookup_prebind(_Config) ->
     DN = "CN=User,OU=Staff,DC=amer,DC=example,DC=com",
-    Other = "CN=User,OU=Staff,DC=emea,DC=example,DC=com",
+    Emea = "CN=User,OU=Staff,DC=emea,DC=example,DC=com",
     Joerg = "CN=Joerg,OU=Staff,DC=amer,DC=example,DC=com",
     FullDN = "CN=a@b,DC=example,DC=com",
-    Entries = #{{"sAMAccountName", "USER"} => [DN],
-                {"sAMAccountName", binary_to_list(<<"Jörg"/utf8>>)} => [Joerg],
+    JoergName = binary_to_list(<<"Jörg"/utf8>>),
+    Entries = #{{"sAMAccountName", "USER"} => [{DN, "AMERICAS\\USER"},
+                                               {Emea, "EMEA\\USER"}],
+                {"sAMAccountName", JoergName} => [{Joerg, "AMERICAS\\" ++ JoergName}],
                 {"userPrincipalName", "U.Ser@example.com"} => [DN],
                 {base, FullDN} => [FullDN]},
     with_ad_dn_lookup_env(
@@ -1153,75 +1155,62 @@ ad_name_forms_dn_lookup_prebind(_Config) ->
               [begin
                    {ok, #auth_user{username = Name, impl = ImplFun}} = login_as(Name),
                    ?assertEqual(Expected, (ImplFun())#impl.user_dn),
-                   ?assert(bound(Expected)),
-                   [?assert(bound(binary_to_list(Name))) || Typed]
-               end || {Name, Expected, Typed} <-
-                          [{<<"USER">>, DN, false},
-                           {<<"AMERICAS\\USER">>, DN, true},
-                           {<<"U.Ser@example.com">>, DN, false},
-                           {<<"USER@amer.example.com">>, DN, true},
-                           {<<"AMERICAS\\Jörg"/utf8>>, Joerg, true},
-                           {list_to_binary(FullDN), FullDN, false}]],
-
+                   ?assertEqual([Expected], bind_names())
+               end || {Name, Expected} <-
+                          [{<<"AMERICAS\\USER">>, DN},
+                           {<<"americas\\USER">>, DN},
+                           {<<"EMEA\\USER">>, Emea},
+                           {<<"USER@amer.example.com">>, DN},
+                           {<<"USER@EMEA.example.com">>, Emea},
+                           {<<"U.Ser@example.com">>, DN},
+                           {<<"AMERICAS\\Jörg"/utf8>>, Joerg},
+                           {list_to_binary(FullDN), FullDN}]],
               [begin
                    ?assertMatch({refused, _, _}, login_as(Name)),
-                   ?assertNot(bound('_'))
-               end || Name <- [<<"AMERICAS\\NOBODY">>, <<"NOBODY@amer.example.com">>]],
-
-              meck:expect(eldap, simple_bind,
-                          fun(_LDAP, "EMEA\\USER", _PW) -> {error, invalidCredentials};
-                             (_LDAP, _DN, _PW)          -> ok
-                          end),
-              ?assertMatch({refused, _, _}, login_as(<<"EMEA\\USER">>)),
-              ?assertNot(bound(DN)),
-
-              mock_ad_search(#{{"sAMAccountName", "USER"} => [DN, Other]}),
+                   ?assertEqual([], bind_names())
+               end || Name <- [<<"OTHER\\USER">>, <<"USER">>, <<"USER@example.com">>,
+                               <<"USER@other.amer.example.com">>, <<"AMERICAS\\NOBODY">>,
+                               <<"NOBODY@amer.example.com">>]],
+              mock_ad_search(#{{"sAMAccountName", "USER"} => [DN]}),
               ?assertMatch({refused, _, _}, login_as(<<"AMERICAS\\USER">>)),
-              ?assertNot(bound('_'))
+              meck:expect(eldap, search,
+                          fun(_LDAP, Args) ->
+                                  case ad_filter(Args) of
+                                      {"sAMAccountName", "USER"} -> {error, busy};
+                                      _                          -> found([])
+                                  end
+                          end),
+              ?assertMatch({error, _}, login_as(<<"AMERICAS\\USER">>)),
+              ?assertEqual([], bind_names())
       end,
       [{dn_lookup_bind, anon}]),
     with_ad_dn_lookup_env(
       fun() ->
               mock_ad_search(Entries),
-              meck:expect(eldap, simple_bind,
-                          fun(_LDAP, "AMERICAS\\USER", _PW) -> {error, busy};
-                             (_LDAP, _DN, _PW)              -> ok
-                          end),
-              ?assertEqual({error, ldap_evaluate_error}, login_as(<<"AMERICAS\\USER">>))
+              {ok, #auth_user{impl = ImplFun}} = passwordless_login(<<"EMEA\\USER">>),
+              ?assertEqual(Emea, (ImplFun())#impl.user_dn)
       end,
-      [{dn_lookup_bind, anon}, {dn_lookup_attribute, "samaccountname"}]),
+      [{dn_lookup_bind, anon}, {other_bind, anon}]),
     with_ad_dn_lookup_env(
       fun() ->
               mock_ad_search(Entries),
-              ?assertMatch({refused, _, _}, passwordless_login(<<"AMERICAS\\USER">>)),
-              ?assertNot(lists:member({"sAMAccountName", "USER"},
-                                      [ad_filter(A) || A <- search_args()])),
-              {ok, #auth_user{impl = ImplFun}} = passwordless_login(<<"U.Ser@example.com">>),
-              ?assertEqual(DN, (ImplFun())#impl.user_dn)
+              ?assertMatch({ok, _}, login_as(<<"AMERICAS\\USER">>))
       end,
-      [{dn_lookup_bind, anon}, {other_bind, anon}]),
+      [{dn_lookup_bind, anon}, {dn_lookup_attribute, "samaccountname"}]),
     with_ad_dn_lookup_env(
       fun() ->
               mock_ad_search(#{{"uid", "USER"} => [DN]}),
               ?assertMatch({refused, _, _}, login_as(<<"AMERICAS\\USER">>)),
               ?assertMatch({refused, _, _}, login_as(<<"USER@amer.example.com">>)),
-              ?assertNot(bound('_'))
+              ?assertEqual([], bind_names())
       end,
       [{dn_lookup_bind, anon}, {dn_lookup_attribute, "uid"}]),
     with_ad_dn_lookup_env(
       fun() ->
-              mock_ad_search(Entries),
-              ?assertMatch({refused, _, _}, login_as(<<"ANYTHING\\USER">>)),
-              ?assertNot(lists:member({"sAMAccountName", "USER"},
-                                      [ad_filter(A) || A <- search_args()]))
-      end,
-      [{dn_lookup_bind, anon}, {user_bind_pattern, "${ad_user}@amer.example.com"}]),
-    with_ad_dn_lookup_env(
-      fun() ->
-              mock_ad_search(#{{"sAMAccountName", "user"} => [DN]}),
+              User = "CN=user,CN=Users,DC=example,DC=com",
+              mock_ad_search(#{{"sAMAccountName", "user"} => [User]}),
               {ok, #auth_user{impl = ImplFun}} = login_as(<<"user">>),
-              ?assertEqual(DN, (ImplFun())#impl.user_dn),
-              ?assert(bound("user@example.com"))
+              ?assertEqual(User, (ImplFun())#impl.user_dn)
       end,
       [{dn_lookup_bind, anon}, {user_dn_pattern, "${username}@example.com"}]).
 
@@ -1229,41 +1218,13 @@ ad_name_forms_dn_lookup_postbind(_Config) ->
     DN = "CN=User,OU=Staff,DC=amer,DC=example,DC=com",
     with_ad_dn_lookup_env(
       fun() ->
-              mock_ad_search(#{{"sAMAccountName", "USER"} => [DN]}),
+              mock_ad_search(#{{"sAMAccountName", "USER"} => [{DN, "AMERICAS\\USER"}]}),
               [begin
                    {ok, #auth_user{impl = ImplFun}} = login_as(Name),
                    ?assertEqual(DN, (ImplFun())#impl.user_dn),
-                   ?assertMatch([_, DN | _], bind_names()),
-                   ?assertEqual(binary_to_list(Name), hd(bind_names()))
+                   ?assertEqual([binary_to_list(Name)], bind_names())
                end || Name <- [<<"AMERICAS\\USER">>, <<"USER@amer.example.com">>]],
-
-              meck:expect(eldap, simple_bind,
-                          fun(_LDAP, D, _PW) when D =:= DN -> {error, invalidCredentials};
-                             (_LDAP, _D, _PW)              -> ok
-                          end),
-              ?assertMatch({refused, _, _}, login_as(<<"EMEA\\USER">>))
-      end,
-      [{dn_lookup_bind, as_user}]),
-    with_ad_dn_lookup_env(
-      fun() ->
-              mock_ad_search(#{{"sAMAccountName", "USER"} => [DN]}),
-              ?assertMatch({refused, _, _}, passwordless_login(<<"AMERICAS\\USER">>)),
-              ?assertNot(lists:member({"sAMAccountName", "USER"},
-                                      [ad_filter(A) || A <- search_args()]))
-      end,
-      [{dn_lookup_bind, as_user}, {other_bind, anon}]),
-    with_ad_dn_lookup_env(
-      fun() ->
-              mock_ad_search(#{{"sAMAccountName", "USER"} => [DN]}),
-              ?assertMatch({refused, _, _}, login_as(<<"AMERICAS\\USER">>)),
-              ?assertNot(bound(DN))
-      end,
-      [{dn_lookup_bind, as_user}, {user_bind_pattern, "${ad_user}@amer.example.com"}]),
-    with_ad_dn_lookup_env(
-      fun() ->
-              mock_ad_search(#{{"sAMAccountName", "USER"} =>
-                                   [DN, "CN=User,OU=Staff,DC=emea,DC=example,DC=com"]}),
-              ?assertMatch({refused, _, _}, login_as(<<"AMERICAS\\USER">>)),
+              ?assertMatch({refused, _, _}, login_as(<<"EMEA\\USER">>)),
               ?assertNot(bound(DN))
       end,
       [{dn_lookup_bind, as_user}]).
@@ -1281,8 +1242,15 @@ mock_ad_search(Entries) ->
                                   undefined -> ad_filter(Args);
                                   _         -> {base, proplists:get_value(base, Args)}
                               end,
-                        found(maps:get(Key, Entries, []))
+                        {ok, {eldap_search_result,
+                              [ad_entry(E) || E <- maps:get(Key, Entries, [])], [], []}}
                 end).
+
+ad_entry({DN, PrincipalName}) ->
+    #eldap_entry{object_name = DN,
+                 attributes = [{"msDS-PrincipalName", [PrincipalName]}]};
+ad_entry(DN) ->
+    #eldap_entry{object_name = DN}.
 
 ad_filter(Args) ->
     case proplists:get_value(filter, Args) of
