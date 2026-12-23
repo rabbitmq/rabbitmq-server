@@ -20,7 +20,8 @@ groups() ->
     [
       {sequential_tests, [], [
           disk_monitor,
-          disk_monitor_enable
+          disk_monitor_enable,
+          disk_monitor_reenable
         ]}
     ].
 
@@ -92,3 +93,22 @@ disk_monitor_enable1(_Config) ->
     application:set_env(rabbit, disk_monitor_failure_retries, 10),
     application:set_env(rabbit, disk_monitor_failure_retry_interval, 120000),
     ok.
+
+disk_monitor_reenable(Config) ->
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE,
+                                      disk_monitor_reenable1, [Config]).
+
+disk_monitor_reenable1(_Config) ->
+    Timer0 = disk_monitor_timer(),
+    ok = rabbit_disk_monitor:set_enabled(true),
+    Timer1 = disk_monitor_timer(),
+    ?assertNotEqual(Timer0, Timer1),
+    ?assertEqual(false, erlang:read_timer(Timer0)),
+    ok = rabbit_disk_monitor:set_enabled(false),
+    ?assertEqual(false, erlang:read_timer(Timer1)),
+    ok = rabbit_disk_monitor:set_enabled(true),
+    ok.
+
+disk_monitor_timer() ->
+    %% `timer' is the sixth field of the `state' record in `rabbit_disk_monitor'.
+    element(7, sys:get_state(rabbit_disk_monitor)).

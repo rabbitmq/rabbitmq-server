@@ -165,14 +165,15 @@ handle_call({set_max_check_interval, MaxInterval}, _From, State) ->
     {reply, ok, set_max_check_interval(MaxInterval, State)};
 
 handle_call({set_enabled, _Enabled = true}, _From, State = #state{enabled = true}) ->
-    _ = start_timer(set_disk_limits(State, State#state.limit)),
+    _ = erlang:cancel_timer(State#state.timer),
+    State1 = start_timer(set_disk_limits(State, State#state.limit)),
     ?LOG_INFO("Free disk space monitor was already enabled"),
-    {reply, ok, State#state{enabled = true}};
+    {reply, ok, State1#state{enabled = true}};
 
 handle_call({set_enabled, _Enabled = true}, _From, State = #state{enabled = false}) ->
-  _ = start_timer(set_disk_limits(State, State#state.limit)),
+  State1 = start_timer(set_disk_limits(State, State#state.limit)),
   ?LOG_INFO("Free disk space monitor was manually enabled"),
-  {reply, ok, State#state{enabled = true}};
+  {reply, ok, State1#state{enabled = true}};
 
 handle_call({set_enabled, _Enabled = false}, _From, State = #state{enabled = true}) ->
     _ = erlang:cancel_timer(State#state.timer),
