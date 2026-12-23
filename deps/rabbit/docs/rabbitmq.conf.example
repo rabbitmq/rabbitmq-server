@@ -646,18 +646,24 @@
 # vm_memory_high_watermark.absolute = 1073741824
 
 ## Or you can set absolute value using memory units (with RabbitMQ 3.6.0+).
-## Absolute watermark will be ignored if relative is defined!
+## If both the absolute and the relative watermark are set, the absolute one is used.
 ##
 # vm_memory_high_watermark.absolute = 2GB
 ##
 ## Supported unit symbols:
 ##
-## k, kiB: kibibytes (2^10 - 1,024 bytes)
-## M, MiB: mebibytes (2^20 - 1,048,576 bytes)
-## G, GiB: gibibytes (2^30 - 1,073,741,824 bytes)
-## kB: kilobytes (10^3 - 1,000 bytes)
-## MB: megabytes (10^6 - 1,000,000 bytes)
-## GB: gigabytes (10^9 - 1,000,000,000 bytes)
+## k, kB: kilobytes (10^3 - 1,000 bytes)
+## M, MB: megabytes (10^6 - 1,000,000 bytes)
+## G, GB: gigabytes (10^9 - 1,000,000,000 bytes)
+## T, TB: terabytes (10^12 - 1,000,000,000,000 bytes)
+## P, PB: petabytes (10^15 - 1,000,000,000,000,000 bytes)
+## Ki, KiB: kibibytes (2^10 - 1,024 bytes)
+## Mi, MiB: mebibytes (2^20 - 1,048,576 bytes)
+## Gi, GiB: gibibytes (2^30 - 1,073,741,824 bytes)
+## Ti, TiB: tebibytes (2^40 - 1,099,511,627,776 bytes)
+## Pi, PiB: pebibytes (2^50 - 1,125,899,906,842,624 bytes)
+##
+## Unit symbols are case-insensitive.
 
 
 
@@ -675,7 +681,7 @@
 ##
 ## Relevant doc guide: https://www.rabbitmq.com/docs/memory
 ##
-## Absolute watermark will be ignored if relative is defined!
+## If both the absolute and the relative limit are set, the absolute one is used.
 # disk_free_limit.absolute = 50000
 
 ## Or you can set it using memory units (same as in vm_memory_high_watermark)
