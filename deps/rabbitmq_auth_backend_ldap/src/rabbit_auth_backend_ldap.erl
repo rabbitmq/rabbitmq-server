@@ -89,7 +89,7 @@ user_login_authentication(Username, AuthProps) when is_list(AuthProps) ->
         PW ->
             ?L("CHECK: login for ~ts", [Username]),
             R = case dn_lookup_when() of
-                    prebind -> case username_to_dn_prebind(Username) of
+                    prebind -> case username_to_dn_prebind(Username, PW) of
                                    UserDN when is_list(UserDN) ->
                                        with_ldap({ok, {UserDN, PW}},
                                                  login_fun(Username, UserDN, PW, AuthProps));
@@ -934,7 +934,7 @@ do_login(Username, PrebindUserDN, Password, LDAP) ->
     do_login(Username, PrebindUserDN, Password, <<>>, LDAP).
 
 do_login(Username, unknown, Password, VHost, LDAP) ->
-    case username_to_dn(Username, LDAP, dn_lookup_when()) of
+    case username_to_dn(Username, Password, LDAP, dn_lookup_when()) of
         UserDN when is_list(UserDN) -> do_login1(Username, UserDN, Password, VHost, LDAP);
         Refused                     -> Refused
     end;
@@ -986,37 +986,122 @@ dn_lookup_when() ->
             prebind
     end.
 
-username_to_dn_prebind(Username) ->
+username_to_dn_prebind(Username, Password) ->
     with_ldap({ok, env(dn_lookup_bind)},
-              fun (LDAP) -> dn_lookup(Username, LDAP, prebind) end).
+              fun (LDAP) -> dn_lookup(Username, Password, LDAP, prebind) end).
 
-username_to_dn(Username, LDAP,  postbind) -> dn_lookup(Username, LDAP, postbind);
-username_to_dn(Username, _LDAP, prebind)  -> username_to_dn_prebind(Username);
-username_to_dn(Username, _LDAP, _When)    -> escaped_user_dn(Username).
+username_to_dn(Username, Password, LDAP,  postbind) ->
+    dn_lookup(Username, Password, LDAP, postbind);
+username_to_dn(Username, Password, _LDAP, prebind) ->
+    username_to_dn_prebind(Username, Password);
+username_to_dn(Username, _Password, _LDAP, _When) ->
+    escaped_user_dn(Username).
 
-dn_lookup(Username, LDAP, When) ->
+dn_lookup(Username, Password, LDAP, When) ->
     Filled = fill_user_dn_pattern(Username),
-    DnLookupBase = get_expected_env_str(dn_lookup_base, none),
-    DnLookupAttribute = get_expected_env_str(dn_lookup_attribute, none),
-    case search(LDAP,
-                      [{base, DnLookupBase},
-                       {filter, eldap:equalityMatch(DnLookupAttribute, Filled)},
-                       {attributes, ["distinguishedName"]}]) of
-        {ok, {referral, Referrals}} ->
-            {error, {referrals_not_supported, Referrals}};
-        {ok, {eldap_search_result, [#eldap_entry{object_name = DN}], _Referrals, _Controls}}->
+    case dn_search(LDAP, get_expected_env_str(dn_lookup_attribute, none), Filled) of
+        {ok, DN} ->
             ?L1("DN lookup: ~ts -> ~ts", [Username, DN]),
             DN;
-        {ok, {eldap_search_result, Entries, _Referrals, _Controls}} ->
-            ?LOG_WARNING("Searching for DN for ~ts, got back ~tp",
-                         [Filled, Entries],
-                         #{domain => ?RMQLOG_DOMAIN_LDAP}),
-            case {Entries, When =:= prebind orelse env(user_bind_pattern) =:= none} of
-                {[], true} -> existing_user_dn(Username, LDAP);
-                _          -> dn_lookup_refused(Username)
+        not_found ->
+            ?L1("DN lookup: no entry for ~ts", [Filled]),
+            case When =:= prebind orelse env(user_bind_pattern) =:= none of
+                true  -> ad_dn_lookup(Username, Filled, Password, LDAP, When);
+                false -> dn_lookup_refused(Username)
             end;
+        {not_unique, Entries} ->
+            log_not_unique(Filled, Entries),
+            dn_lookup_refused(Username);
         {error, _} = E ->
             E
+    end.
+
+log_not_unique(Value, Entries) ->
+    ?LOG_WARNING("Searching for DN for ~ts, got back ~tp",
+                 [Value, Entries],
+                 #{domain => ?RMQLOG_DOMAIN_LDAP}).
+
+dn_search(LDAP, Attribute, Value) ->
+    case search(LDAP,
+                [{base, get_expected_env_str(dn_lookup_base, none)},
+                 {filter, eldap:equalityMatch(Attribute, rabbit_data_coercion:to_list(Value))},
+                 {attributes, ["distinguishedName"]}]) of
+        {ok, {referral, Referrals}} ->
+            {error, {referrals_not_supported, Referrals}};
+        {ok, {eldap_search_result, [#eldap_entry{object_name = DN}], _Referrals, _Controls}} ->
+            {ok, DN};
+        {ok, {eldap_search_result, [], _Referrals, _Controls}} ->
+            not_found;
+        {ok, {eldap_search_result, Entries, _Referrals, _Controls}} ->
+            {not_unique, Entries};
+        {error, _} = E ->
+            E
+    end.
+
+%% Active Directory also accepts `DOMAIN\user` and `user@domain` as bind names.
+ad_dn_lookup(Username, Filled, Password, LDAP, When) ->
+    try_ad_lookups(ad_lookups(Username, Filled, Password), Username, Password, LDAP, When).
+
+try_ad_lookups([], Username, _Password, LDAP, _When) ->
+    existing_user_dn(Username, LDAP);
+try_ad_lookups([{Attribute, Value, Check} | Rest], Username, Password, LDAP, When) ->
+    case dn_search(LDAP, Attribute, Value) of
+        {ok, DN} ->
+            ?L1("DN lookup: ~ts -> ~ts", [Username, DN]),
+            check_ad_dn(Check, DN, Username, Password, When);
+        not_found ->
+            try_ad_lookups(Rest, Username, Password, LDAP, When);
+        {not_unique, Entries} ->
+            log_not_unique(Value, Entries),
+            dn_lookup_refused(Username);
+        {error, _} = E ->
+            E
+    end.
+
+ad_lookups(Username, Filled, Password) ->
+    case string:equal(get_expected_env_str(dn_lookup_attribute, none),
+                      "sAMAccountName", true) of
+        true ->
+            Name = list_to_binary(Filled),
+            UPN = case string:split(Name, "@", trailing) of
+                      [_, _] -> [{"userPrincipalName", Name, none}];
+                      _      -> []
+                  end,
+            IsBindName = simple_bind_fill_pattern(Username) =:= Filled,
+            SAM = case {Password, IsBindName, ad_user_part(Name)} of
+                      {none, _, _}     -> [];
+                      {_, false, _}    -> [];
+                      {_, true, <<>>}  -> [];
+                      {_, true, User}  -> [{"sAMAccountName", User, bind}]
+                  end,
+            UPN ++ SAM;
+        false ->
+            []
+    end.
+
+ad_user_part(Username) ->
+    case {rabbit_auth_backend_ldap_util:get_active_directory_args(Username),
+          string:split(Username, "@", trailing)} of
+        {[{ad_domain, _}, {ad_user, User}], _} -> User;
+        {[], [User, _]}                        -> User;
+        _                                      -> <<>>
+    end.
+
+%% A lookup by the user part ignores the domain, so the entry found can be
+%% someone else's. Accept it only if the password binds with both the name as
+%% typed, which Active Directory checks against the domain, and the entry's DN.
+check_ad_dn(none, DN, _Username, _Password, _When) ->
+    DN;
+check_ad_dn(bind, DN, Username, Password, prebind) ->
+    ad_bind_check(simple_bind_fill_pattern(Username), DN, Username, Password);
+check_ad_dn(bind, DN, Username, Password, postbind) ->
+    ad_bind_check(DN, DN, Username, Password).
+
+ad_bind_check(BindName, DN, Username, Password) ->
+    case with_ldap({ok, {BindName, Password}}, fun(_LDAP) -> ok end) of
+        ok              -> DN;
+        {refused, _, _} -> dn_lookup_refused(Username);
+        {error, _} = E  -> E
     end.
 
 existing_user_dn(Username, LDAP) ->
