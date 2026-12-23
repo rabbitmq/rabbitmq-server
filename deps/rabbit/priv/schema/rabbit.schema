@@ -2921,10 +2921,31 @@ end}.
     {validators, ["is_stream_read_ahead"]}
 ]}.
 
-{mapping, "stream.read_ahead_limit", "rabbit.stream_read_ahead_limit", [
+%% Superseded by `stream.read_ahead`, but still accepted because `4.3.x`
+%% and `4.4.x` releases ship it.
+{mapping, "stream.read_ahead_limit", "rabbit.stream_read_ahead", [
     {datatype, [integer, string]},
     {validators, ["is_supported_information_unit"]}
 ]}.
+
+{translation, "rabbit.stream_read_ahead",
+fun(Conf) ->
+    case cuttlefish:conf_get("stream.read_ahead", Conf, undefined) of
+        undefined ->
+            case cuttlefish:conf_get("stream.read_ahead_limit", Conf, undefined) of
+                undefined -> cuttlefish:unset();
+                Limit -> Limit
+            end;
+        ReadAhead ->
+            case cuttlefish:conf_get("stream.read_ahead_limit", Conf, undefined) of
+                undefined -> ok;
+                _ -> cuttlefish:warn("Both stream.read_ahead and "
+                                     "stream.read_ahead_limit are configured. "
+                                     "stream.read_ahead has precedence")
+            end,
+            ReadAhead
+    end
+end}.
 
 {mapping, "cluster_tags.$tag", "rabbit.cluster_tags", [
     {datatype, [binary]}
