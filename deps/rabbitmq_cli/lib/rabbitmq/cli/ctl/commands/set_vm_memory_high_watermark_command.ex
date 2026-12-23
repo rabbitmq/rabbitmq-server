@@ -30,7 +30,7 @@ defmodule RabbitMQ.CLI.Ctl.Commands.SetVmMemoryHighWatermarkCommand do
         {:validation_failure, :bad_argument}
 
       {_, rest} ->
-        case Enum.member?(memory_units(), rest) do
+        case valid_memory_unit?(rest) do
           true ->
             :ok
 
@@ -76,7 +76,7 @@ defmodule RabbitMQ.CLI.Ctl.Commands.SetVmMemoryHighWatermarkCommand do
   def run(["absolute", arg], opts) do
     case Integer.parse(arg) do
       {num, rest} ->
-        valid_units = rest in memory_units()
+        valid_units = valid_memory_unit?(rest)
         set_vm_memory_high_watermark_absolute({num, rest}, valid_units, opts)
     end
   end
