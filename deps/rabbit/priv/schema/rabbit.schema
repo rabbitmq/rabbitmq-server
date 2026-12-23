@@ -1154,7 +1154,9 @@ end}.
 %% The total memory available can be calculated from the OS resources
 %% (default option) or provided as a configuration parameter
 {mapping, "total_memory_available_override_value", "rabbit.total_memory_available_override_value", [
-    {datatype, [integer, string]}]}.
+    {datatype, [integer, string]},
+    {validators, ["is_supported_information_unit"]}
+]}.
 
 %% Set disk free limit (in bytes). Once free disk space reaches this
 %% lower bound, a disk alarm will be set - see the documentation
@@ -1173,7 +1175,8 @@ end}.
 %% {disk_free_limit, {mem_relative, 2.0}},
 
 {mapping, "disk_free_limit.relative", "rabbit.disk_free_limit", [
-    {datatype, float}]}.
+    {datatype, float},
+    {validators, ["non_negative_float"]}]}.
 
 {mapping, "disk_free_limit.absolute", "rabbit.disk_free_limit", [
     {datatype, [integer, string]},
@@ -2913,8 +2916,10 @@ end}.
     end
 }.
 
-{mapping, "stream.read_ahead", "rabbit.stream_read_ahead",
-    [{datatype, [boolean, integer, string]}]}.
+{mapping, "stream.read_ahead", "rabbit.stream_read_ahead", [
+    {datatype, [boolean, integer, string]},
+    {validators, ["is_stream_read_ahead"]}
+]}.
 
 {mapping, "stream.read_ahead_limit", "rabbit.stream_read_ahead_limit", [
     {datatype, [integer, string]},
@@ -3227,6 +3232,11 @@ fun(infinity) -> true;
    (_) -> false
 end}.
 
+{validator, "non_negative_float", "number should be greater or equal to zero",
+fun(F) when is_number(F) -> F >= 0;
+   (_) -> false
+end}.
+
 {validator, "non_zero_positive_integer", "number should be greater or equal to one",
 fun(Int) when is_integer(Int) ->
     Int >= 1
@@ -3249,25 +3259,19 @@ end}.
  end}.
 
 {validator, "is_supported_information_unit", "supported formats: 500MB, 500MiB, 10GB, 10GiB, 2TB, 2TiB, 10000000000",
- fun(S0) ->
-    case is_integer(S0) of
-       true -> true;
-       false ->
-         %% this is a string
-         S = string:strip(S0, right),
-         %% The suffix is optional
-         {ok, HasIUSuffix} = re:compile("([0-9]+)([a-zA-Z]){1,3}$", [dollar_endonly, caseless]),
-         %% Here are the prefixes we accept. This must match
-         %% what rabbit_resource_monitor_misc and 'rabbitmq-diagnostics status' can format.
-         {ok, SuffixExtractor} = re:compile("(k|ki|kb|kib|m|mi|mb|mib|g|gi|gb|gib|t|ti|tb|tib|p|pi|pb|pib)$", [dollar_endonly, caseless]),
-         case re:run(S, HasIUSuffix) of
-             nomatch -> false;
-             {match, _} ->
-                 case re:split(S, SuffixExtractor) of
-                     [] -> false;
-                    [_CompleteMatch] -> false;
-                     [_CompleteMatch, Suffix | _] -> true
-                 end
-         end
+ fun(S) ->
+    case rabbit_resource_monitor_misc:parse_information_unit(S) of
+        {ok, _} -> true;
+        {error, parse_error} -> false
     end
+ end}.
+
+{validator, "is_stream_read_ahead", "supported values: true, false, or a size such as 4096, 64KiB or 1MB",
+ fun(B) when is_boolean(B) ->
+        true;
+    (S) ->
+        case rabbit_resource_monitor_misc:parse_information_unit(S) of
+            {ok, _} -> true;
+            {error, parse_error} -> false
+        end
  end}.
