@@ -1061,28 +1061,39 @@ ad_lookups(Filled) ->
     case {IsAD,
           rabbit_auth_backend_ldap_util:get_active_directory_args(Name),
           string:split(Name, "@", trailing)} of
-        {true, [{ad_domain, _}, {ad_user, User}], _} ->
-            [{"sAMAccountName", User, {principal_name, Name}}];
+        {true, [{ad_domain, Domain}, {ad_user, User}], _} ->
+            [{"sAMAccountName", User, {principal_name, Domain, User}}];
         {true, [], [User, DNSDomain]} when User =/= <<>>, DNSDomain =/= <<>> ->
             [{"userPrincipalName", Name, any}];
         _ ->
             []
     end.
 
-domain_attributes({principal_name, _}) -> ["msDS-PrincipalName"];
-domain_attributes(_)                   -> [].
+domain_attributes({principal_name, _, _}) -> ["msDS-PrincipalName"];
+domain_attributes(_)                      -> [].
 
 %% A lookup by the user part matches in every domain, so keep only the entries
 %% in the domain the user named.
 in_domain(any, _Entry) ->
     true;
-in_domain({principal_name, Name}, #eldap_entry{attributes = Attrs}) ->
+in_domain({principal_name, Domain, User}, #eldap_entry{attributes = Attrs}) ->
     lists:any(fun({Attr, [Value]}) ->
                       string:equal(Attr, "msDS-PrincipalName", true) andalso
-                          string:equal(list_to_binary(Value), Name, true);
+                          case binary:split(list_to_binary(Value), <<"\\">>) of
+                              [EntryDomain, EntryUser] ->
+                                  ascii_lowercase(EntryDomain) =:= ascii_lowercase(Domain)
+                                      andalso string:equal(EntryUser, User, true, nfc);
+                              _ ->
+                                  false
+                          end;
                  (_) ->
                       false
               end, Attrs).
+
+%% The client chooses the domain. Unicode case folding matches look-alikes,
+%% such as U+212A KELVIN SIGN for `K`, and fails on invalid UTF-8.
+ascii_lowercase(Bin) ->
+    << <<(if C >= $A, C =< $Z -> C + 32; true -> C end)>> || <<C>> <= Bin >>.
 
 existing_user_dn(Username, LDAP) ->
     case search(LDAP,
