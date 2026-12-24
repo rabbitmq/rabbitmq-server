@@ -83,7 +83,8 @@
                         durable => terminus_durability()}.
 -type source_def() :: #{address => terminus_address(),
                         durable => terminus_durability(),
-                        distribution_mode => distribution_mode()}.
+                        distribution_mode => distribution_mode(),
+                        default_outcome => amqp10_client_types:delivery_state()}.
 
 %% A sender link to `coordinator' is a control link for transactions [4.2].
 -type attach_role() :: {sender, target_def() | coordinator} | {receiver, source_def(), pid()}.
@@ -913,6 +914,7 @@ make_source(#{role := {receiver, Source, _Pid}} = AttachArgs) ->
                        undefined
                end,
     Dynamic = maps:get(dynamic, Source, false),
+    DefaultOutcome = translate_delivery_state(maps:get(default_outcome, Source, undefined)),
     TranslatedFilter = translate_filters(maps:get(filter, AttachArgs, #{})),
     #'v1_0.source'{address = make_address(Source),
                    durable = {uint, Durable},
@@ -920,6 +922,7 @@ make_source(#{role := {receiver, Source, _Pid}} = AttachArgs) ->
                    dynamic = Dynamic,
                    distribution_mode = DistMode,
                    filter = TranslatedFilter,
+                   default_outcome = DefaultOutcome,
                    capabilities = make_capabilities(Source)}.
 
 make_target(#{role := {receiver, _Source, _Pid}}) ->

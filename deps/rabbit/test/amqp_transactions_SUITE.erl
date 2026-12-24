@@ -29,6 +29,7 @@
          close_connection_sync/1]).
 
 -define(TIMEOUT, 30_000).
+-define(MODIFIED_FAILED, {modified, true, false, #{}}).
 
 all() ->
     [
@@ -165,11 +166,16 @@ groups() ->
        commit_retirement,
        rollback_retirement,
        rollback_settled_retirement,
+       rollback_settled_retirement_modified,
+       rollback_settled_retirement_delivery_limit,
+       default_outcome_in_attach_reply,
+       detach_does_not_apply_default_outcome,
        retired_delivery_ignores_disposition,
        retirement_unknown_txn_id,
        retirement_from_classic_queue,
        commit_retirement_from_transient_classic_queue,
        rollback_retirement_from_transient_classic_queue,
+       rollback_settled_retirement_from_transient_classic_queue,
        detach_consumer_with_pending_retirement_from_transient_classic_queue_rollback,
        detach_consumer_with_pending_retirement_from_transient_classic_queue_commit,
        retirement_from_transient_classic_queue_session_dies,
@@ -1467,6 +1473,110 @@ rollback_settled_retirement(Config) ->
     eventually(?_assertMatch(#{num_messages := 0}, qq_overview(Config, QName))),
     ok = cleanup(Connection, LinkPair, [QName]).
 
+%% Each link has its own default outcome.
+rollback_settled_retirement_modified(Config) ->
+    QName1 = <<(atom_to_binary(?FUNCTION_NAME))/binary, "-1">>,
+    QName2 = <<(atom_to_binary(?FUNCTION_NAME))/binary, "-2">>,
+    %% A map with more than 32 keys is not ordered.
+    N = 50,
+    Bodies = [integer_to_binary(I) || I <- lists:seq(1, N)],
+    {Connection, Session, Coordinator, LinkPair} = init_txn_with_link_pair(Config),
+    [begin
+         ok = declare_qq(LinkPair, QName),
+         ok = publish(Session, QName, Bodies)
+     end || QName <- [QName1, QName2]],
+    Receiver1 = attach_receiver(Session, <<"receiver 1">>, QName1, ?MODIFIED_FAILED),
+    Receiver2 = attach_receiver(Session, <<"receiver 2">>, QName2, released),
+    {ok, TxnId} = amqp10_client:declare_txn(Coordinator),
+    [begin
+         ok = amqp10_client:flow_link_credit(Receiver, N, never),
+         Ds = [amqp10_msg:delivery_id(Msg) || Msg <- amqp_utils:receive_messages(Receiver, N)],
+         ok = amqp10_client_session:disposition(
+                Receiver, hd(Ds), lists:last(Ds), true, {transactional_state, TxnId, accepted})
+     end || Receiver <- [Receiver1, Receiver2]],
+    ok = amqp10_client:discharge_txn(Coordinator, TxnId, true),
+    [begin
+         ok = amqp10_client:flow_link_credit(Receiver, N, never),
+         Msgs = amqp_utils:receive_messages(Receiver, N),
+         ?assertEqual(Bodies, [amqp10_msg:body_bin(Msg) || Msg <- Msgs]),
+         [?assertEqual(DeliveryCount, maps:get(delivery_count, amqp10_msg:headers(Msg), 0))
+          || Msg <- Msgs],
+         [ok = amqp10_client:accept_msg(Receiver, Msg) || Msg <- Msgs]
+     end || {Receiver, DeliveryCount} <- [{Receiver1, 1}, {Receiver2, 0}]],
+    [eventually(?_assertMatch(#{num_messages := 0}, qq_overview(Config, QName)))
+     || QName <- [QName1, QName2]],
+    ok = cleanup(Connection, LinkPair, [QName1, QName2]).
+
+rollback_settled_retirement_delivery_limit(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    {Connection, Session, Coordinator, LinkPair} = init_txn_with_link_pair(Config),
+    ok = declare_qq(LinkPair, QName, #{<<"x-delivery-limit">> => {ulong, 2}}),
+    ok = publish(Session, QName, [<<"m1">>]),
+    Receiver = attach_receiver(Session, <<"receiver">>, QName, ?MODIFIED_FAILED),
+    [begin
+         ok = amqp10_client:flow_link_credit(Receiver, 1, never),
+         [Msg] = amqp_utils:receive_messages(Receiver, 1),
+         ?assertEqual(DeliveryCount, maps:get(delivery_count, amqp10_msg:headers(Msg), 0)),
+         D = amqp10_msg:delivery_id(Msg),
+         {ok, TxnId} = amqp10_client:declare_txn(Coordinator),
+         ok = amqp10_client_session:disposition(
+                Receiver, D, D, true, {transactional_state, TxnId, accepted}),
+         ok = amqp10_client:discharge_txn(Coordinator, TxnId, true)
+     end || DeliveryCount <- [0, 1, 2]],
+    eventually(?_assertMatch(#{num_messages := 0}, qq_overview(Config, QName))),
+    ok = cleanup(Connection, LinkPair, [QName]).
+
+%% "the sending endpoint sets the filter actually in place" [3.5.3], and
+%% likewise the default outcome.
+default_outcome_in_attach_reply(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    {Connection, _, _, LinkPair} = init_txn_with_link_pair(Config),
+    ok = declare_qq(LinkPair, QName),
+    OpnConf = (connection_config(Config))#{container_id => <<"default outcome">>,
+                                           notify_with_performative => true},
+    {ok, Connection2} = amqp10_client:open_connection(OpnConf),
+    {ok, Session2} = amqp10_client:begin_session_sync(Connection2),
+    Modified = #'v1_0.modified'{delivery_failed = true},
+    Released = #'v1_0.released'{},
+    [begin
+         {ok, Receiver} = amqp10_client:attach_link(
+                            Session2, receiver_args(<<"receiver">>, QName, Requested)),
+         receive {amqp10_event, {link, Receiver, {attached, #'v1_0.attach'{source = Source}}}} ->
+                     ?assertEqual(Expected, Source#'v1_0.source'.default_outcome)
+         after ?TIMEOUT -> ct:fail({missing_attached, Requested})
+         end,
+         ok = amqp10_client:detach_link(Receiver),
+         receive {amqp10_event, {link, Receiver, {detached, _}}} -> ok
+         after ?TIMEOUT -> ct:fail({missing_detached, Requested})
+         end
+     end || {Requested, Expected} <- [{?MODIFIED_FAILED, Modified},
+                                      {{modified, true, true, #{}}, Modified},
+                                      {{modified, false, false, #{}}, Released},
+                                      {released, Released},
+                                      {accepted, Released},
+                                      {rejected, Released},
+                                      {undefined, Released}]],
+    ok = amqp10_client:close_connection(Connection2),
+    ok = cleanup(Connection, LinkPair, [QName]).
+
+%% The client might not have looked at the messages of a link that it detaches.
+detach_does_not_apply_default_outcome(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    {Connection, Session, _Coordinator, LinkPair} = init_txn_with_link_pair(Config),
+    ok = declare_qq(LinkPair, QName),
+    ok = publish(Session, QName, [<<"m1">>]),
+    Receiver1 = attach_receiver(Session, <<"receiver 1">>, QName, ?MODIFIED_FAILED),
+    ok = amqp10_client:flow_link_credit(Receiver1, 1, never),
+    [_] = amqp_utils:receive_messages(Receiver1, 1),
+    ok = amqp_utils:detach_link_sync(Receiver1),
+    Receiver2 = attach_receiver(Session, <<"receiver 2">>, QName, ?MODIFIED_FAILED),
+    ok = amqp10_client:flow_link_credit(Receiver2, 1, never),
+    [Msg] = amqp_utils:receive_messages(Receiver2, 1),
+    ?assertEqual(0, maps:get(delivery_count, amqp10_msg:headers(Msg), 0)),
+    ok = amqp10_client:accept_msg(Receiver2, Msg),
+    eventually(?_assertMatch(#{num_messages := 0}, qq_overview(Config, QName))),
+    ok = cleanup(Connection, LinkPair, [QName]).
+
 %% A disposition for a retired delivery is ignored until the outcome is decided.
 retired_delivery_ignores_disposition(Config) ->
     QName = atom_to_binary(?FUNCTION_NAME),
@@ -1751,6 +1861,26 @@ rollback_retirement_from_transient_classic_queue(Config) ->
     ok = amqp10_client_session:disposition(Receiver, D1, D2, true, released),
     eventually(?_assertEqual(2, message_count(LinkPair, QName))),
     ?assertEqual([<<"m1">>, <<"m2">>], consume(Session, QName, 2)),
+    ok = cleanup(Connection, LinkPair, [QName]).
+
+rollback_settled_retirement_from_transient_classic_queue(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    {Connection, Session, Coordinator, LinkPair} = init_txn_with_link_pair(Config),
+    ok = declare_transient_classic_queue(LinkPair, QName),
+    ok = publish(Session, QName, [<<"m1">>, <<"m2">>]),
+    Receiver = attach_receiver(Session, <<"receiver">>, QName, ?MODIFIED_FAILED),
+    ok = amqp10_client:flow_link_credit(Receiver, 2, never),
+    [D1, D2] = [amqp10_msg:delivery_id(Msg) || Msg <- amqp_utils:receive_messages(Receiver, 2)],
+    {ok, TxnId} = amqp10_client:declare_txn(Coordinator),
+    ok = amqp10_client_session:disposition(
+           Receiver, D1, D2, true, {transactional_state, TxnId, accepted}),
+    ok = amqp10_client:discharge_txn(Coordinator, TxnId, true),
+    ok = amqp10_client:flow_link_credit(Receiver, 2, never),
+    Msgs = amqp_utils:receive_messages(Receiver, 2),
+    ?assertEqual([<<"m1">>, <<"m2">>], [amqp10_msg:body_bin(Msg) || Msg <- Msgs]),
+    [?assertMatch(#{delivery_count := 1}, amqp10_msg:headers(Msg)) || Msg <- Msgs],
+    [ok = amqp10_client:accept_msg(Receiver, Msg) || Msg <- Msgs],
+    eventually(?_assertEqual(0, message_count(LinkPair, QName))),
     ok = cleanup(Connection, LinkPair, [QName]).
 
 %% The queue returns the messages of a consumer that has been detached when
@@ -3016,6 +3146,20 @@ receive_deliveries(Session, QName, N) ->
     ok = amqp10_client:flow_link_credit(Receiver, N, never),
     Msgs = amqp_utils:receive_messages(Receiver, N),
     {Receiver, [amqp10_msg:delivery_id(Msg) || Msg <- Msgs]}.
+
+receiver_args(Name, QName, DefaultOutcome) ->
+    #{name => Name,
+      role => {receiver, #{address => rabbitmq_amqp_address:queue(QName),
+                           durable => none,
+                           default_outcome => DefaultOutcome}, self()},
+      snd_settle_mode => unsettled,
+      rcv_settle_mode => first}.
+
+attach_receiver(Session, Name, QName, DefaultOutcome) ->
+    {ok, Receiver} = amqp10_client:attach_link(Session, receiver_args(Name, QName, DefaultOutcome)),
+    receive {amqp10_event, {link, Receiver, attached}} -> Receiver
+    after ?TIMEOUT -> ct:fail({missing_attached, Name})
+    end.
 
 %% The sender settles a delivery that we received.
 receive_settled(Receiver) ->

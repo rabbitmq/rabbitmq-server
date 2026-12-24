@@ -102,7 +102,9 @@
                    ?V_1_0_SYMBOL_MODIFIED]).
 %% The queue process monitors our session process. When our session process
 %% terminates (abnormally) any messages checked out to our session process
-%% will be requeued. That's why the we only support RELEASED as the default outcome.
+%% will be requeued. The queue also decides how it returns the messages of a
+%% detached link. The default outcome therefore only applies to deliveries that
+%% the client settled in a transaction that rolled back [4.4.4.2].
 -define(DEFAULT_OUTCOME, #'v1_0.released'{}).
 -define(DEFAULT_EXCHANGE_NAME, <<>>).
 -define(PROTOCOL, amqp10).
@@ -129,7 +131,8 @@
          info/1,
          connection_pid/1,
          is_local/1,
-         outcomes/1
+         outcomes/1,
+         default_outcome/1
         ]).
 
 -export([init/1,
@@ -260,6 +263,7 @@
           consumer_tag :: rabbit_types:ctag(),
           dynamic :: boolean(),
           send_settled :: boolean(),
+          default_outcome = ?DEFAULT_OUTCOME :: outcome(),
           max_message_size :: unlimited | pos_integer(),
           filter :: list(),
 
@@ -1938,6 +1942,7 @@ handle_attach(#'v1_0.attach'{role = ?AMQP_ROLE_RECEIVER,
                                           consumer_tag = Ctag,
                                           dynamic = default(Source#'v1_0.source'.dynamic, false),
                                           send_settled = SndSettled,
+                                          default_outcome = Source#'v1_0.source'.default_outcome,
                                           max_message_size = max_message_size(MaybeMaxMessageSize),
                                           filter = format_filter(EffectiveFilter),
                                           client_flow_ctl = #client_flow_ctl{
@@ -3911,10 +3916,11 @@ settle_messages(Outcome, MsgIdsByConsumer, QStates0) ->
 %% We apply the default outcome to the deliveries the client already
 %% settled [4.4.4.2].
 restore_retired(#state{txn = #txn{retired = Retired} = Txn,
+                       outgoing_links = OutgoingLinks,
                        outgoing_unsettled_map = UnsettledMap0,
                        queue_states = QStates0} = State0)
   when map_size(Retired) > 0 ->
-    {UnsettledMap, Release} =
+    {UnsettledMap, ClientSettled} =
     maps:fold(
       fun(_DeliveryId, {#outgoing_unsettled{consumer_tag = Ctag,
                                             queue_name = QName,
@@ -3925,7 +3931,14 @@ restore_retired(#state{txn = #txn{retired = Retired} = Txn,
          (DeliveryId, {Unsettled, false, _Outcome}, {U, R}) ->
               {U#{DeliveryId => Unsettled}, R}
       end, {UnsettledMap0, #{}}, Retired),
-    {QStates, Actions} = settle_messages(?DEFAULT_OUTCOME, Release, QStates0),
+    {QStates, Actions} =
+    maps:fold(
+      fun({_QName, Ctag} = Key, MsgIds, {QS0, Acts}) ->
+              Handle = ctag_to_handle(Ctag),
+              #{Handle := #outgoing_link{default_outcome = Outcome}} = OutgoingLinks,
+              {QS, Acts1} = settle_messages(Outcome, #{Key => MsgIds}, QS0),
+              {QS, Acts ++ Acts1}
+      end, {QStates0, []}, ClientSettled),
     State = State0#state{txn = Txn#txn{retired = #{}},
                          outgoing_unsettled_map = UnsettledMap,
                          queue_states = QStates},
@@ -4779,7 +4792,7 @@ ensure_source(#'v1_0.source'{
                         dynamic = true,
                         dynamic_node_properties = dynamic_node_properties(),
                         distribution_mode = ?V_1_0_STD_DIST_MODE_MOVE,
-                        default_outcome = ?DEFAULT_OUTCOME,
+                        default_outcome = default_outcome(Source0),
                         outcomes = outcomes(Source0),
                         capabilities = amqp10_util:capabilities_from_list([?CAP_TEMPORARY_QUEUE])
                        },
@@ -4810,7 +4823,7 @@ ensure_source(Source0 = #'v1_0.source'{address = Address},
                     Result
             end;
         false ->
-            Source = Source0#'v1_0.source'{default_outcome = ?DEFAULT_OUTCOME,
+            Source = Source0#'v1_0.source'{default_outcome = default_outcome(Source0),
                                            outcomes = outcomes(Source0),
                                            capabilities = undefined},
             case Address of
@@ -5641,6 +5654,13 @@ outcomes(#'v1_0.source'{outcomes = Unsupported}) ->
     exit_not_implemented("Outcomes not supported: ~tP", [Unsupported, ?FORMAT_DEPTH_LIMIT]);
 outcomes(_) ->
     {array, symbol, ?OUTCOMES}.
+
+%% Any other default outcome could drop messages when a transaction rolls back.
+-spec default_outcome(#'v1_0.source'{}) -> outcome().
+default_outcome(#'v1_0.source'{default_outcome = #'v1_0.modified'{delivery_failed = true}}) ->
+    #'v1_0.modified'{delivery_failed = true};
+default_outcome(#'v1_0.source'{}) ->
+    ?DEFAULT_OUTCOME.
 
 %% The suffix makes the consumer tag unique within the session, so that a queue
 %% event for a detached link is not applied to a later link on the same handle.
