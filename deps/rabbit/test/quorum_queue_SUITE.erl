@@ -460,6 +460,10 @@ init_per_testcase(Testcase, Config) ->
                               add_member_with_leftover_member]) andalso
       not rabbit_ct_broker_helpers:is_feature_flag_enabled(
             Config, track_qq_members_uids)),
+    NoRabbitMQ500 = (
+      Testcase =:= policy_repair_delivery_limit andalso
+      not rabbit_ct_broker_helpers:is_feature_flag_enabled(
+            Config, 'rabbitmq_5.0.0')),
     case Testcase of
         leader_locator_balanced_random_maintenance when IsMixed ->
             {skip, "leader_locator_balanced_random_maintenance isn't mixed "
@@ -480,6 +484,8 @@ init_per_testcase(Testcase, Config) ->
             {skip, "requires the quorum_queue_deleting_state feature flag"};
         _ when NoUIds ->
             {skip, "requires the track_qq_members_uids feature flag"};
+        _ when NoRabbitMQ500 ->
+            {skip, "requires the rabbitmq_5.0.0 feature flag"};
         _ ->
             Config1 = rabbit_ct_helpers:testcase_started(Config, Testcase),
             rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, delete_queues, []),
