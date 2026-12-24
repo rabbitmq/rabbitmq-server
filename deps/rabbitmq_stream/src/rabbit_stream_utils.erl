@@ -294,6 +294,8 @@ auth_mechanisms(Sock) ->
     {ok, Configured} = application:get_env(rabbit, auth_mechanisms),
     [rabbit_data_coercion:to_binary(Name)
      || {Name, Module} <- rabbit_registry:lookup_all(auth_mechanism),
+        %% AMQPLAIN responses are AMQP 0-9-1 field tables.
+        Name =/= 'AMQPLAIN',
         Module:should_offer(Sock), lists:member(Name, Configured)].
 
 auth_mechanism_to_module(TypeBin, Sock) ->

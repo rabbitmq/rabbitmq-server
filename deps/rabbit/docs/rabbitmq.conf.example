@@ -259,7 +259,7 @@
 ## Authentication
 ## The built-in mechanisms are 'PLAIN',
 ## 'AMQPLAIN', and 'EXTERNAL'. Additional mechanisms can be added via
-## plugins.
+## plugins. 'AMQPLAIN' is never offered to AMQP 1.0 and stream clients.
 ##
 ## Relevant doc guide: https://www.rabbitmq.com/docs/authentication.
 ##

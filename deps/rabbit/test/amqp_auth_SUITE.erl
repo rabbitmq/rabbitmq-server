@@ -59,6 +59,7 @@ groups() ->
        sasl_anonymous_failure,
        sasl_plain_failure,
        sasl_none_failure,
+       sasl_amqplain_not_offered,
        vhost_absent,
        clear_permissions_closes_connection,
 
@@ -547,6 +548,19 @@ sasl_none_failure(Config) ->
     receive {amqp10_event, {connection, Connection, {closed, _Reason}}} -> ok
     after ?TIMEOUT -> ct:fail(missing_closed)
     end.
+
+%% AMQPLAIN is configured by default, but is specific to AMQP 0-9-1.
+sasl_amqplain_not_offered(Config) ->
+    Port = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_amqp),
+    {ok, Sock} = gen_tcp:connect("localhost", Port, [binary, {active, false}]),
+    ok = gen_tcp:send(Sock, <<"AMQP", 3, 1, 0, 0>>),
+    {ok, <<"AMQP", 3, 1, 0, 0>>} = gen_tcp:recv(Sock, 8, ?TIMEOUT),
+    {ok, <<Size:32, 2, 1, 0:16>>} = gen_tcp:recv(Sock, 8, ?TIMEOUT),
+    {ok, Body} = gen_tcp:recv(Sock, Size - 8, ?TIMEOUT),
+    [#'v1_0.sasl_mechanisms'{sasl_server_mechanisms = {array, symbol, Mechs}}] =
+        amqp10_framing:decode_bin(Body),
+    ?assertEqual([{symbol, <<"PLAIN">>}, {symbol, <<"ANONYMOUS">>}], Mechs),
+    ok = gen_tcp:close(Sock).
 
 vhost_absent(Config) ->
     OpnConf = connection_config(Config, <<"this vhost does not exist">>),

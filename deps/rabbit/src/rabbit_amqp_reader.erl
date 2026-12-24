@@ -898,7 +898,10 @@ auth_mechanisms(Sock) ->
     {ok, ConfiguredMechs} = application:get_env(rabbit, auth_mechanisms),
     RegisteredMechs = rabbit_registry:lookup_all(auth_mechanism),
     lists:filter(
-      fun(Mech) ->
+      fun('AMQPLAIN') ->
+              %% AMQPLAIN responses are AMQP 0-9-1 field tables.
+              false;
+         (Mech) ->
               case proplists:lookup(Mech, RegisteredMechs) of
                   {Mech, Mod} ->
                       Mod:should_offer(Sock);
