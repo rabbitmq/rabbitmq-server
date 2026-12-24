@@ -4732,7 +4732,8 @@ ensure_source(#'v1_0.source'{
         #{{symbol, ?CAP_TEMPORARY_QUEUE} := true}  ->
             %% create exclusive classic queue
             {QNameBin, Address, PermCache} =
-            declare_exclusive_queue(ContainerId, LinkName, Vhost, User, ConnPid, PermCache0),
+            declare_exclusive_queue(ContainerId, LinkName, Vhost, User, ConnPid,
+                                    [configure, read], PermCache0),
             Source = #'v1_0.source'{
                         address = {utf8, Address},
                         %% While Khepri stores queue records durably, the terminus
@@ -4837,7 +4838,8 @@ ensure_target(#'v1_0.target'{
         #{{symbol, ?CAP_TEMPORARY_QUEUE} := ok} ->
             {ok, Exchange, PermCache1} = check_exchange(?DEFAULT_EXCHANGE_NAME, User, Vhost, PermCache0),
             {QNameBin, Address, PermCache} =
-            declare_exclusive_queue(ContainerId, LinkName, Vhost, User, ConnPid, PermCache1),
+            declare_exclusive_queue(ContainerId, LinkName, Vhost, User, ConnPid,
+                                    [configure], PermCache1),
             Target = #'v1_0.target'{
                         address = {utf8, Address},
                         %% While Khepri stores queue records durably,
@@ -5522,11 +5524,13 @@ generate_queue_name_dynamic(_, _) ->
     rabbit_guid:binary(rabbit_guid:gen_secure(), "amq.dyn.gen").
 
 declare_exclusive_queue(ContainerId, LinkName, Vhost,
-                        User = #user{username = Username}, ConnPid, PermCache0) ->
+                        User = #user{username = Username}, ConnPid, Perms, PermCache0) ->
     QNameBin = generate_queue_name_dynamic(ContainerId, LinkName),
     Address = queue_address(QNameBin),
     QName = queue_resource(Vhost, QNameBin),
-    PermCache = check_resource_access(QName, configure, User, PermCache0),
+    PermCache = lists:foldl(fun(Perm, Cache) ->
+                                    check_resource_access(QName, Perm, User, Cache)
+                            end, PermCache0, Perms),
     rabbit_core_metrics:queue_declared(QName),
     Q0 = amqqueue:new(QName,
                       _Pid = none,
