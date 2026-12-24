@@ -19,7 +19,7 @@
 -type stream_id() :: string().
 -type stream() :: #{conf := osiris:config(),
                     atom() => term()}.
--type monitor_role() :: member | listener.
+-type monitor_role() :: member | listener | disconnected_listener.
 -type queue_ref() :: rabbit_types:r(queue).
 -type tail() :: {osiris:epoch(), osiris:offset()} | empty.
 
@@ -47,7 +47,9 @@
                     {sleeping, nodeup | non_neg_integer()},
          %% record the "current" config used
          conf :: undefined | osiris:config(),
-         target = running :: running | stopped | deleted}).
+         target = running :: running | stopped | deleted,
+         %% v10+: must remain the last field, see `member_from_v9/1`.
+         last_running_epoch :: undefined | osiris:epoch()}).
 
 %% member lifecycle:
 %% down(epoch) ->
@@ -66,8 +68,8 @@
                  members = #{} :: #{node() := #member{}},
                  listeners = #{} :: #{pid() | %% v0 & v1
                                       {pid(), leader | member} %% v2
-                                      := LeaderPid :: pid()} |
-                                     {node(), LocalPid :: pid()},
+                                      := LeaderPid :: undefined | pid() |
+                                         {node(), LocalPid :: undefined | pid()}},
                  reply_to :: undefined | from(),
                  mnesia = {updated, 0} :: {updated | updating, osiris:epoch()},
                  target = running :: running | deleted
