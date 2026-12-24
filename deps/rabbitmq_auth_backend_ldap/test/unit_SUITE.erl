@@ -1156,7 +1156,12 @@ ad_name_forms_dn_lookup_prebind(_Config) ->
                                                     16#FF32/utf8>>)} =>
                     [{DN, "AMERICAS\\USER"}],
                 {"sAMAccountName", [255]} => [{DN, "AMERICAS\\USER"}],
-                {"userPrincipalName", "U.Ser@example.com"} => [DN],
+                {"userPrincipalName", "U.Ser@example.com"} => [{upn, DN, "U.Ser@example.com"}],
+                {"userPrincipalName", "u.ser@EXAMPLE.com"} => [{upn, DN, "U.Ser@example.com"}],
+                {"userPrincipalName", binary_to_list(<<"Jo", 16#308/utf8, "rg@example.com">>)} =>
+                    [{upn, Joerg, binary_to_list(<<"Jörg@example.com"/utf8>>)}],
+                {"userPrincipalName", binary_to_list(<<16#FF35/utf8, ".Ser@example.com">>)} =>
+                    [{upn, DN, "U.Ser@example.com"}],
                 {base, FullDN} => [FullDN]},
     with_ad_dn_lookup_env(
       fun() ->
@@ -1170,6 +1175,8 @@ ad_name_forms_dn_lookup_prebind(_Config) ->
                            {<<"americas\\USER">>, DN},
                            {<<"EMEA\\USER">>, Emea},
                            {<<"U.Ser@example.com">>, DN},
+                           {<<"u.ser@EXAMPLE.com">>, DN},
+                           {<<"Jo", 16#308/utf8, "rg@example.com">>, Joerg},
                            {<<"AMERICAS\\Jörg"/utf8>>, Joerg},
                            {<<"AMERICAS\\JÖRG"/utf8>>, Joerg},
                            {<<"AMERICAS\\Jo", 16#308/utf8, "rg">>, Joerg},
@@ -1185,7 +1192,7 @@ ad_name_forms_dn_lookup_prebind(_Config) ->
                                <<"S-1-5-21-1-2-3-1104\\SVC">>,
                                <<"AMERICAS\\", 16#FF35/utf8, 16#FF33/utf8, 16#FF25/utf8,
                                  16#FF32/utf8>>,
-                               <<"AMERICAS\\", 255>>]],
+                               <<"AMERICAS\\", 255>>, <<16#FF35/utf8, ".Ser@example.com">>]],
               ?assertMatch({refused, "LDAP DN lookup for '~ts' found more than one matching entry", _},
                            login_as(<<"USER">>)),
               mock_ad_search(#{{"sAMAccountName", "USER"} => [DN]}),
@@ -1211,7 +1218,8 @@ ad_name_forms_dn_lookup_prebind(_Config) ->
                                            {<<"U.Ser@example.com">>, DN}]],
               [?assertMatch({refused, _, _}, passwordless_login(Name))
                || Name <- [<<"USER@amer.example.com">>,
-                           <<"AMERICA", 16#17F/utf8, "\\USER">>]]
+                           <<"AMERICA", 16#17F/utf8, "\\USER">>,
+                           <<16#FF35/utf8, ".Ser@example.com">>]]
       end,
       [{dn_lookup_bind, anon}, {other_bind, anon}]),
     with_ad_dn_lookup_env(
@@ -1231,7 +1239,8 @@ ad_name_forms_dn_lookup_prebind(_Config) ->
     with_ad_dn_lookup_env(
       fun() ->
               User = "CN=user,CN=Users,DC=example,DC=com",
-              mock_ad_search(#{{"userPrincipalName", "user@example.com"} => [User]}),
+              mock_ad_search(#{{"userPrincipalName", "user@example.com"} =>
+                                   [{upn, User, "user@example.com"}]}),
               {ok, #auth_user{impl = ImplFun}} = login_as(<<"user">>),
               ?assertEqual(User, (ImplFun())#impl.user_dn)
       end,
@@ -1240,7 +1249,7 @@ ad_name_forms_dn_lookup_prebind(_Config) ->
 ad_name_forms_dn_lookup_postbind(_Config) ->
     DN = "CN=User,OU=Staff,DC=amer,DC=example,DC=com",
     Entries = #{{"sAMAccountName", "USER"} => [{DN, "AMERICAS\\USER"}],
-                {"userPrincipalName", "U.Ser@example.com"} => [DN]},
+                {"userPrincipalName", "U.Ser@example.com"} => [{upn, DN, "U.Ser@example.com"}]},
     with_ad_dn_lookup_env(
       fun() ->
               mock_ad_search(Entries),
@@ -1282,14 +1291,18 @@ mock_ad_search(Entries) ->
                               [ad_entry(E, Attrs) || E <- maps:get(Key, Entries, [])], [], []}}
                 end).
 
+ad_entry({upn, DN, UPN}, Attrs) ->
+    ad_entry(DN, "userPrincipalName", UPN, Attrs);
 ad_entry({DN, PrincipalName}, Attrs) ->
-    case lists:member("msDS-PrincipalName", Attrs) of
-        true  -> #eldap_entry{object_name = DN,
-                              attributes = [{"msDS-PrincipalName", [PrincipalName]}]};
-        false -> #eldap_entry{object_name = DN}
-    end;
+    ad_entry(DN, "msDS-PrincipalName", PrincipalName, Attrs);
 ad_entry(DN, _Attrs) ->
     #eldap_entry{object_name = DN}.
+
+ad_entry(DN, Attr, Value, Attrs) ->
+    case lists:member(Attr, Attrs) of
+        true  -> #eldap_entry{object_name = DN, attributes = [{Attr, [Value]}]};
+        false -> #eldap_entry{object_name = DN}
+    end.
 
 ad_filter(Args) ->
     case proplists:get_value(filter, Args) of

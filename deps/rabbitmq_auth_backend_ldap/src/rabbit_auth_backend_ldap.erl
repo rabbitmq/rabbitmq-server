@@ -1064,13 +1064,14 @@ ad_lookups(Filled) ->
         {true, [{ad_domain, Domain}, {ad_user, User}], _} ->
             [{"sAMAccountName", User, {principal_name, Domain, User}}];
         {true, [], [User, DNSDomain]} when User =/= <<>>, DNSDomain =/= <<>> ->
-            [{"userPrincipalName", Name, any}];
+            [{"userPrincipalName", Name, {user_principal_name, Name}}];
         _ ->
             []
     end.
 
-domain_attributes({principal_name, _, _}) -> ["msDS-PrincipalName"];
-domain_attributes(_)                      -> [].
+domain_attributes({principal_name, _, _})  -> ["msDS-PrincipalName"];
+domain_attributes({user_principal_name, _}) -> ["userPrincipalName"];
+domain_attributes(_)                        -> [].
 
 %% A lookup by the user part matches in every domain, so keep only the entries
 %% in the domain the user named.
@@ -1086,6 +1087,14 @@ in_domain({principal_name, Domain, User}, #eldap_entry{attributes = Attrs}) ->
                               _ ->
                                   false
                           end;
+                 (_) ->
+                      false
+              end, Attrs);
+%% AD's equality match also folds character width.
+in_domain({user_principal_name, Name}, #eldap_entry{attributes = Attrs}) ->
+    lists:any(fun({Attr, [Value]}) ->
+                      string:equal(Attr, "userPrincipalName", true) andalso
+                          string:equal(list_to_binary(Value), Name, true, nfc);
                  (_) ->
                       false
               end, Attrs).
