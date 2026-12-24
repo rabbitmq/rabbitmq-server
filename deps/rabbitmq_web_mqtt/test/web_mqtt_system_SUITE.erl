@@ -11,12 +11,7 @@
 
 -compile([export_all, nowarn_export_all]).
 
-<<<<<<< HEAD
--import(rabbit_ct_helpers, [eventually/1]).
-=======
 -import(rabbit_ct_helpers, [eventually/1, eventually/3]).
--import(rabbit_ct_broker_helpers, [rpc/4]).
->>>>>>> 7e26e8c (Web MQTT: do not log the payload of an unexpected WebSocket frame)
 
 all() ->
     [{group, tests}].
@@ -171,31 +166,8 @@ wss_http2(Config) ->
 %% Web mqtt connections are tracked together with mqtt connections
 num_mqtt_connections(Config, Node) ->
     length(rabbit_ct_broker_helpers:rpc(Config, Node, rabbit_mqtt, local_connection_pids, [])).
-<<<<<<< HEAD
-=======
-
-open_wss_http2(Config) ->
-    open_wss_http2(Config, #{}).
-
-open_wss_http2(Config, Http2Opts) ->
-    {ok, _} = application:ensure_all_started(gun),
-    Port = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_web_mqtt_tls),
-    {ok, ConnPid} = gun:open("localhost", Port, #{
-        transport => tls,
-        tls_opts => [{verify, verify_none}],
-        protocols => [http2],
-        http2_opts => Http2Opts#{notify_settings_changed => true},
-        ws_opts => #{protocols => [{<<"mqtt">>, gun_ws_h}]}
-    }),
-    {ok, http2} = gun:await_up(ConnPid),
-    {notify, settings_changed, #{enable_connect_protocol := true}}
-        = gun:await(ConnPid, undefined),
-    StreamRef = gun:ws_upgrade(ConnPid, "/ws", []),
-    {upgrade, [<<"websocket">>], _} = gun:await(ConnPid, StreamRef),
-    {ConnPid, StreamRef}.
 
 node_log(Config) ->
     [LogFile | _] = rabbit_ct_broker_helpers:get_node_config(Config, 0, log_locations),
     {ok, Log} = file:read_file(LogFile),
     Log.
->>>>>>> 7e26e8c (Web MQTT: do not log the payload of an unexpected WebSocket frame)
