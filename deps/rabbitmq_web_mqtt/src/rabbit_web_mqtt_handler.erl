@@ -187,8 +187,9 @@ websocket_handle(Ping, State)
   when Ping =:= ping orelse Ping =:= pong ->
     {[], State, hibernate};
 %% Log and close connection when receiving any other unexpected frames.
-websocket_handle(Frame, State) ->
-    ?LOG_INFO("Web MQTT: unexpected WebSocket frame ~tp", [Frame]),
+websocket_handle({Type, Data}, State) ->
+    ?LOG_INFO("Web MQTT: unexpected WebSocket frame, type: ~ts, size: ~b bytes",
+              [Type, byte_size(Data)]),
     stop(State, ?CLOSE_UNACCEPTABLE_DATA_TYPE, <<"unexpected WebSocket frame">>).
 
 -spec websocket_info(any(), State) ->
