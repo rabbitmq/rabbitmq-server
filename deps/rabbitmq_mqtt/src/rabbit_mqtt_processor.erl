@@ -1180,11 +1180,11 @@ check_user_login(VHost, Username, Password, ClientId, PeerIp, ConnName) ->
         {ok, User = #user{username = Username1}} ->
             notify_auth_result(user_authentication_success, Username1, ConnName),
             {ok, User};
-        {refused, Username, Msg, Args} ->
+        {refused, Username1, Msg, Args} ->
             ?LOG_ERROR("MQTT connection failed: access refused for user '~s':" ++ Msg,
-                       [Username | Args]),
-            notify_auth_result(user_authentication_failure, Username, ConnName),
-            auth_attempt_failed(PeerIp, Username),
+                       [Username1 | Args]),
+            notify_auth_result(user_authentication_failure, Username1, ConnName),
+            auth_attempt_failed(PeerIp, Username1),
             {error, ?RC_BAD_USER_NAME_OR_PASSWORD}
     end.
 
