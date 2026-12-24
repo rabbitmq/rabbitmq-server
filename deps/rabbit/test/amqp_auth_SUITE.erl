@@ -42,6 +42,7 @@ groups() ->
        %% authz
        attach_source_queue,
        attach_source_queue_dynamic_exclusive,
+       attach_source_queue_dynamic_exclusive_read,
        attach_source_queue_dynamic_volatile,
        attach_target_exchange,
        attach_target_topic_exchange,
@@ -199,6 +200,42 @@ attach_source_queue_dynamic_exclusive(Config) ->
                           [{capture, none}]))
     after ?TIMEOUT -> ct:fail({missing_event, ?LINE})
     end,
+    ok = close_connection_sync(Connection).
+
+attach_source_queue_dynamic_exclusive_read(Config) ->
+    OpnConf = connection_config(Config),
+    {ok, Connection} = amqp10_client:open_connection(OpnConf),
+    {ok, Session} = amqp10_client:begin_session_sync(Connection),
+
+    %% missing read permission to queue
+    ok = set_permissions(Config, <<".*">>, <<".*">>, <<>>),
+
+    Source = #{address => undefined,
+               dynamic => true,
+               capabilities => [<<"temporary-queue">>],
+               durable => none},
+    AttachArgs = #{name => <<"my link">>,
+                   role => {receiver, Source, self()},
+                   snd_settle_mode => unsettled,
+                   rcv_settle_mode => first,
+                   filter => #{}},
+    {ok, _Recv} = amqp10_client:attach_link(Session, AttachArgs),
+    receive {amqp10_event,
+             {session, Session,
+              {ended, Error}}} ->
+                #'v1_0.error'{condition = ?V_1_0_AMQP_ERROR_UNAUTHORIZED_ACCESS,
+                              description = {utf8, Description}} = Error,
+                ?assertEqual(
+                   match,
+                   re:run(Description,
+                          <<"^read access to queue 'amq\.dyn-.*' in vhost "
+                            "'test vhost' refused for user 'test user'$">>,
+                          [{capture, none}]))
+    after ?TIMEOUT -> ct:fail({missing_event, ?LINE})
+    end,
+    %% The queue must not have been declared.
+    QNames = rpc(Config, rabbit_amqqueue, list_names, [?config(test_vhost, Config)]),
+    ?assertEqual([], [Name || #resource{name = <<"amq.dyn", _/binary>> = Name} <- QNames]),
     ok = close_connection_sync(Connection).
 
 attach_source_queue_dynamic_volatile(Config) ->
