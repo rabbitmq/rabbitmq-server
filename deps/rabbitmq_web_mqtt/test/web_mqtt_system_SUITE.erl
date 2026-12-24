@@ -13,7 +13,7 @@
 
 -compile([export_all, nowarn_export_all]).
 
--import(rabbit_ct_helpers, [eventually/1]).
+-import(rabbit_ct_helpers, [eventually/1, eventually/3]).
 -import(rabbit_ct_broker_helpers, [rpc/4]).
 
 all() ->
@@ -111,7 +111,13 @@ unacceptable_data_type(Config) ->
     WS = rfc6455_client:new("ws://localhost:" ++ PortStr ++ "/ws", self(), undefined, ["mqtt"]),
     {ok, _} = rfc6455_client:open(WS),
     rfc6455_client:send(WS, "not-binary-data"),
-    {close, {1003, _}} = rfc6455_client:recv(WS, timer:seconds(1)).
+    {close, {1003, _}} = rfc6455_client:recv(WS, timer:seconds(1)),
+
+    %% The refusal is logged, but without the payload of the frame.
+    eventually(?_assertMatch({_, _}, binary:match(node_log(Config),
+                                                  <<"unexpected WebSocket frame">>)),
+               500, 20),
+    ?assertEqual(nomatch, binary:match(node_log(Config), <<"not-binary-data">>)).
 
 handle_invalid_packets(Config) ->
     PortStr = rabbit_ws_test_util:get_web_mqtt_port_str(Config),
@@ -335,3 +341,8 @@ open_wss_http2(Config, Http2Opts) ->
     StreamRef = gun:ws_upgrade(ConnPid, "/ws", []),
     {upgrade, [<<"websocket">>], _} = gun:await(ConnPid, StreamRef),
     {ConnPid, StreamRef}.
+
+node_log(Config) ->
+    [LogFile | _] = rabbit_ct_broker_helpers:get_node_config(Config, 0, log_locations),
+    {ok, Log} = file:read_file(LogFile),
+    Log.
