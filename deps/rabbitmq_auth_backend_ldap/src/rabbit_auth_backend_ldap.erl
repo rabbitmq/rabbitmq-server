@@ -996,7 +996,8 @@ username_to_dn(Username, _LDAP, _When)    -> escaped_user_dn(Username).
 
 dn_lookup(Username, LDAP, When) ->
     Filled = fill_user_dn_pattern(Username),
-    case dn_search(LDAP, get_expected_env_str(dn_lookup_attribute, none), Filled, any) of
+    Attribute = get_expected_env_str(dn_lookup_attribute, none),
+    case dn_search(LDAP, Attribute, Filled, {value, Attribute, list_to_binary(Filled)}) of
         {ok, DN} ->
             ?L1("DN lookup: ~ts -> ~ts", [Username, DN]),
             DN;
@@ -1018,16 +1019,16 @@ log_not_unique(Value, DNs) ->
                  [Value, DNs],
                  #{domain => ?RMQLOG_DOMAIN_LDAP}).
 
-dn_search(LDAP, Attribute, Value, Domain) ->
+dn_search(LDAP, Attribute, Value, Match) ->
     case search(LDAP,
                 [{base, get_expected_env_str(dn_lookup_base, none)},
                  {filter, eldap:equalityMatch(Attribute, rabbit_data_coercion:to_list(Value))},
-                 {attributes, ["distinguishedName" | domain_attributes(Domain)]}]) of
+                 {attributes, match_attributes(Match)}]) of
         {ok, {referral, Referrals}} ->
             {error, {referrals_not_supported, Referrals}};
         {ok, {eldap_search_result, Entries, _Referrals, _Controls}} ->
             case [DN || #eldap_entry{object_name = DN} = E <- Entries,
-                        in_domain(Domain, E)] of
+                        entry_matches(Match, E)] of
                 [DN] -> {ok, DN};
                 []   -> not_found;
                 DNs  -> {not_unique, DNs}
@@ -1039,8 +1040,8 @@ dn_search(LDAP, Attribute, Value, Domain) ->
 %% Active Directory also accepts `DOMAIN\user` and `user@domain` as bind names.
 try_ad_lookups([], Username, LDAP) ->
     existing_user_dn(Username, LDAP);
-try_ad_lookups([{Attribute, Value, Domain} | Rest], Username, LDAP) ->
-    case dn_search(LDAP, Attribute, Value, Domain) of
+try_ad_lookups([{Attribute, Value, Match} | Rest], Username, LDAP) ->
+    case dn_search(LDAP, Attribute, Value, Match) of
         {ok, DN} ->
             ?L1("DN lookup: ~ts -> ~ts", [Username, DN]),
             DN;
@@ -1064,40 +1065,53 @@ ad_lookups(Filled) ->
         {true, [{ad_domain, Domain}, {ad_user, User}], _} ->
             [{"sAMAccountName", User, {principal_name, Domain, User}}];
         {true, [], [User, DNSDomain]} when User =/= <<>>, DNSDomain =/= <<>> ->
-            [{"userPrincipalName", Name, {user_principal_name, Name}}];
+            [{"userPrincipalName", Name, {value, "userPrincipalName", Name}}];
         _ ->
             []
     end.
 
-domain_attributes({principal_name, _, _})  -> ["msDS-PrincipalName"];
-domain_attributes({user_principal_name, _}) -> ["userPrincipalName"];
-domain_attributes(_)                        -> [].
+match_attributes({principal_name, _, _}) -> ["msDS-PrincipalName"];
+match_attributes({value, Attribute, _})  -> [Attribute].
 
 %% A lookup by the user part matches in every domain, so keep only the entries
 %% in the domain the user named.
-in_domain(any, _Entry) ->
-    true;
-in_domain({principal_name, Domain, User}, #eldap_entry{attributes = Attrs}) ->
+entry_matches({principal_name, Domain, User}, #eldap_entry{attributes = Attrs}) ->
     lists:any(fun({Attr, [Value]}) ->
                       string:equal(Attr, "msDS-PrincipalName", true) andalso
                           case binary:split(list_to_binary(Value), <<"\\">>) of
                               [EntryDomain, EntryUser] ->
                                   ascii_lowercase(EntryDomain) =:= ascii_lowercase(Domain)
-                                      andalso string:equal(EntryUser, User, true, nfc);
+                                      andalso names_equal(EntryUser, User);
                               _ ->
                                   false
                           end;
                  (_) ->
                       false
               end, Attrs);
-%% AD's equality match also folds character width.
-in_domain({user_principal_name, Name}, #eldap_entry{attributes = Attrs}) ->
-    lists:any(fun({Attr, [Value]}) ->
-                      string:equal(Attr, "userPrincipalName", true) andalso
-                          string:equal(list_to_binary(Value), Name, true, nfc);
-                 (_) ->
-                      false
-              end, Attrs).
+%% The directory's equality match can fold more than case, such as character
+%% width in AD.
+entry_matches({value, Attribute, Name}, #eldap_entry{object_name = DN, attributes = Attrs}) ->
+    %% The server can return the attribute under another name, such as `uid`
+    %% for `userid`.
+    case [list_to_binary(V) || {_, Vs} <- Attrs, V <- Vs] of
+        [] ->
+            ?LOG_WARNING("LDAP DN lookup: entry ~ts has no readable ~ts attribute",
+                         [DN, Attribute],
+                         #{domain => ?RMQLOG_DOMAIN_LDAP}),
+            false;
+        Values ->
+            lists:any(fun(Value) -> names_equal(Value, Name) end, Values)
+    end.
+
+%% Unicode case folding also matches look-alikes, such as `ß` for `ss`, so
+%% compare lowercased NFC forms.
+names_equal(A, B) ->
+    unicode:characters_to_binary(A) =:= A andalso
+        unicode:characters_to_binary(B) =:= B andalso
+        lowercase_nfc(A) =:= lowercase_nfc(B).
+
+lowercase_nfc(Bin) ->
+    unicode:characters_to_nfc_binary(string:lowercase(unicode:characters_to_nfc_binary(Bin))).
 
 %% The client chooses the domain. Unicode case folding matches look-alikes,
 %% such as U+212A KELVIN SIGN for `K`, and fails on invalid UTF-8.

@@ -30,6 +30,7 @@ all() ->
      query_evaluation_with_search_errors,
      dn_lookup_result_handling,
      passwordless_login_dn_lookup,
+     dn_lookup_compares_attribute_value,
      dn_lookup_fallback_search_failures,
      dn_lookup_fallback_search_base,
      ad_name_forms_dn_lookup_prebind,
@@ -1013,13 +1014,10 @@ dn_lookup_result_handling(_Config) ->
     Search = fun(LookupEntries, BaseEntries) ->
                      meck:expect(eldap, search,
                                  fun(_LDAP, Args) ->
-                                         Entries = case proplists:get_value(scope, Args) of
-                                                       undefined -> LookupEntries;
-                                                       _         -> BaseEntries
-                                                   end,
-                                         {ok, {eldap_search_result,
-                                               [#eldap_entry{object_name = DN} || DN <- Entries],
-                                               [], []}}
+                                         case proplists:get_value(scope, Args) of
+                                             undefined -> lookup_result(found(LookupEntries), Args);
+                                             _         -> found(BaseEntries)
+                                         end
                                  end)
              end,
     Bound = fun(DN) -> meck:called(eldap, simple_bind, ['_', DN, <<"password">>]) end,
@@ -1084,6 +1082,99 @@ passwordless_login_dn_lookup(_Config) ->
                            rabbit_auth_backend_ldap:user_login_authentication(<<"dave">>, []))
       end,
       [{other_bind, anon}]).
+
+dn_lookup_compares_attribute_value(_Config) ->
+    Dave = "uid=dave,ou=People,dc=example,dc=com",
+    Joerg = "uid=joerg,ou=People,dc=example,dc=com",
+    FullwidthDave = binary_to_list(<<16#FF44/utf8, 16#FF41/utf8, 16#FF56/utf8, 16#FF45/utf8>>),
+    JoergName = binary_to_list(<<"Jörg"/utf8>>),
+    Entries = #{"dave" => [{Dave, ["dave"]}],
+                "DAVE" => [{Dave, ["dave"]}],
+                FullwidthDave => [{Dave, ["dave"]}],
+                [255] => [{Dave, ["dave"]}],
+                "d.smith" => [{Dave, ["dave", "d.smith"]}],
+                "nouid" => [{Dave, []}],
+                binary_to_list(<<"Dave", 16#DF/utf8>>) => [{Dave, ["davess"]}],
+                binary_to_list(<<16#17F/utf8, "mith">>) => [{Dave, ["smith"]}],
+                binary_to_list(<<16#212A/utf8, "elvin">>) => [{Dave, ["kelvin"]}],
+                binary_to_list(<<"Jo", 16#308/utf8, "rg">>) => [{Joerg, [JoergName]}]},
+    with_dn_lookup_env(
+      fun() ->
+              meck:expect(eldap, search,
+                          fun(_LDAP, Args) ->
+                                  case proplists:get_value(scope, Args) of
+                                      undefined ->
+                                          {ok, {eldap_search_result,
+                                                [#eldap_entry{object_name = DN,
+                                                              attributes = [{"uid", Vs} || Vs =/= [],
+                                                                            lists:member("uid", proplists:get_value(attributes, Args))]}
+                                                 || {DN, Vs} <- maps:get(filter_value(Args), Entries)],
+                                                [], []}};
+                                      _ ->
+                                          found([])
+                                  end
+                          end),
+              [begin
+                   {ok, #auth_user{impl = ImplFun}} = Login(Name),
+                   ?assertEqual(Expected, (ImplFun())#impl.user_dn)
+               end || Login <- [fun login_as/1, fun passwordless_login/1],
+                      {Name, Expected} <- [{<<"dave">>, Dave}, {<<"DAVE">>, Dave},
+                                           {<<"d.smith">>, Dave},
+                                           {<<16#212A/utf8, "elvin">>, Dave},
+                                           {<<"Jo", 16#308/utf8, "rg">>, Joerg}]],
+              [begin
+                   ?assertMatch({refused, _, _}, Login(Name)),
+                   ?assertEqual([], bind_names())
+               end || Login <- [fun login_as/1, fun passwordless_login/1],
+                      Name <- [list_to_binary(FullwidthDave), <<255>>, <<"nouid">>,
+                               <<"Dave", 16#DF/utf8>>, <<16#17F/utf8, "mith">>]]
+      end,
+      [{other_bind, anon}, {user_dn_pattern, "${username}"}]),
+    with_dn_lookup_env(
+      fun() ->
+              meck:expect(eldap, search,
+                          fun(_LDAP, Args) ->
+                                  case proplists:get_value(scope, Args) of
+                                      undefined ->
+                                          {ok, {eldap_search_result,
+                                                [#eldap_entry{
+                                                    object_name = Dave,
+                                                    attributes = [{"uid", ["dave"]}]}],
+                                                [], []}};
+                                      _ ->
+                                          found([])
+                                  end
+                          end),
+              {ok, #auth_user{impl = ImplFun}} = passwordless_login(<<"dave">>),
+              ?assertEqual(Dave, (ImplFun())#impl.user_dn),
+              ?assertMatch({refused, _, _}, passwordless_login(list_to_binary(Dave)))
+      end,
+      [{other_bind, anon}, {user_dn_pattern, "${username}"}, {dn_lookup_attribute, "userid"}]),
+    with_dn_lookup_env(
+      fun() ->
+              meck:expect(eldap, search,
+                          fun(_LDAP, Args) ->
+                                  case proplists:get_value(scope, Args) of
+                                      undefined ->
+                                          {ok, {eldap_search_result,
+                                                [#eldap_entry{
+                                                    object_name = Dave,
+                                                    attributes =
+                                                        [{"distinguishedName", [Dave]}
+                                                         || lists:member(
+                                                              "distinguishedName",
+                                                              proplists:get_value(attributes,
+                                                                                  Args))]}],
+                                                [], []}};
+                                      _ ->
+                                          found([])
+                                  end
+                          end),
+              {ok, #auth_user{impl = ImplFun}} = passwordless_login(list_to_binary(Dave)),
+              ?assertEqual(Dave, (ImplFun())#impl.user_dn)
+      end,
+      [{other_bind, anon}, {user_dn_pattern, "${username}"},
+       {dn_lookup_attribute, "distinguishedName"}]).
 
 dn_lookup_fallback_search_failures(_Config) ->
     Failures = [{error, noSuchObject},
@@ -1294,7 +1385,13 @@ mock_ad_search(Entries) ->
 ad_entry({upn, DN, UPN}, Attrs) ->
     ad_entry(DN, "userPrincipalName", UPN, Attrs);
 ad_entry({DN, PrincipalName}, Attrs) ->
-    ad_entry(DN, "msDS-PrincipalName", PrincipalName, Attrs);
+    Values = [{"msDS-PrincipalName", PrincipalName} |
+              case string:split(PrincipalName, "\\") of
+                  [_, User] -> [{"sAMAccountName", User}];
+                  _         -> []
+              end],
+    #eldap_entry{object_name = DN,
+                 attributes = [{A, [V]} || {A, V} <- Values, lists:member(A, Attrs)]};
 ad_entry(DN, _Attrs) ->
     #eldap_entry{object_name = DN}.
 
@@ -1382,7 +1479,7 @@ passwordless_login_lookup_failures_and_tags(_Config) ->
                           fun(_LDAP, Args) ->
                                   Base = proplists:get_value(base, Args),
                                   case {proplists:get_value(scope, Args), filter_value(Args)} of
-                                      {undefined, _} -> found([Found]);
+                                      {undefined, _} -> lookup_result(found([Found]), Args);
                                       {_, Found}     -> found([Base]);
                                       {_, _}         -> found([])
                                   end
@@ -1546,7 +1643,7 @@ authorisation_callbacks_deny_on_search_errors(_Config) ->
               meck:expect(eldap, search,
                           fun(_LDAP, Args) ->
                                   case proplists:get_value(scope, Args) of
-                                      undefined -> found([UserDN]);
+                                      undefined -> lookup_result(found([UserDN]), Args);
                                       _         -> {error, adminLimitExceeded}
                                   end
                           end),
@@ -1575,10 +1672,22 @@ mock_dn_search(Lookup, Base) ->
     meck:expect(eldap, search,
                 fun(_LDAP, Args) ->
                         case proplists:get_value(scope, Args) of
-                            undefined -> Lookup;
+                            undefined -> lookup_result(Lookup, Args);
                             _         -> Base
                         end
                 end).
+
+lookup_result({ok, {eldap_search_result, Entries, Referrals, Controls}}, Args) ->
+    {ok, {eldap_search_result,
+          [E#eldap_entry{attributes = filter_attribute(Args)} || E <- Entries],
+          Referrals, Controls}};
+lookup_result(Result, _Args) ->
+    Result.
+
+filter_attribute(Args) ->
+    {equalityMatch, {'AttributeValueAssertion', Attr, Value}} =
+        proplists:get_value(filter, Args),
+    [{Attr, [Value]}].
 
 mock_by_filter(Results) ->
     meck:expect(eldap, search,
