@@ -36,6 +36,7 @@
 
 -define(NET_TICKTIME_S, 5).
 -define(DEFAULT_AWAIT, 10_000).
+% -define(DEFAULT_AWAIT, 30_000).
 -define(TIMEOUT, 30_000).
 
 suite() ->
