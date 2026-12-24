@@ -21,6 +21,7 @@ groups() ->
     [
       {parallel_tests, [parallel], [
           merge_operator_policy_definitions,
+          operator_policy_wins_for_stream_max_segment_size_bytes,
           conflict_resolution_for_booleans
         ]}
     ].
@@ -104,6 +105,14 @@ merge_operator_policy_definitions(_Config) ->
                     ]}])
     ).
 
+
+operator_policy_wins_for_stream_max_segment_size_bytes(_Config) ->
+    [?assertEqual([{<<"stream-max-segment-size-bytes">>, OpVal}],
+                  rabbit_policy:merge_operator_definitions(
+                    [{definition, [{<<"stream-max-segment-size-bytes">>, Val}]}],
+                    [{definition, [{<<"stream-max-segment-size-bytes">>, OpVal}]}]))
+     || {Val, OpVal} <- [{500_000_000, 100_000_000},
+                         {100_000_000, 500_000_000}]].
 
   conflict_resolution_for_booleans(_Config) ->
     ?assertEqual(

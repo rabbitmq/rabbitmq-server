@@ -801,6 +801,11 @@ end}.
     {datatype, {integer, positive}}
 ]}.
 
+{mapping, "default_policies.operator.$id.stream_max_segment_size_bytes", "rabbit.default_policies.operator", [
+    {validators, ["stream_max_segment_size_bytes"]},
+    {datatype, bytesize}
+]}.
+
 {mapping, "default_policies.operator.$id.classic_queues.ha_mode", "rabbit.default_policies.operator", [
     {datatype, string}
 ]}.
@@ -3173,6 +3178,13 @@ end}.
 {validator, "max_message_size", "Max message size should be between 0 and 512MB",
 fun(Size) when is_integer(Size) ->
     Size > 0 andalso Size =< 536870912
+end}.
+
+%% Matches `MIN_STREAM_MAX_SEGMENT_SIZE` and `MAX_STREAM_MAX_SEGMENT_SIZE`
+%% in `rabbit_common/include/rabbit.hrl`.
+{validator, "stream_max_segment_size_bytes", "Stream max segment size should be between 4096 and 3000000000 bytes",
+fun(Size) when is_integer(Size) ->
+    Size >= 4096 andalso Size =< 3000000000
 end}.
 
 {validator, "less_than_1", "Float is not between 0 and 1",

@@ -243,6 +243,16 @@ ssl_options.crl_sources.1.path = /var/lib/rabbitmq/crls",
                  {<<"vhost_pattern">>, "banana"}]}]}]}]}],
   []},
 
+ {default_policies_operator_stream_max_segment_size_bytes,
+ "
+  default_policies.operator.a.apply_to = streams
+  default_policies.operator.a.stream_max_segment_size_bytes = 128MB
+ ",
+  [{rabbit, [{default_policies, [{operator, [
+      {<<"a">>, [{<<"apply_to">>, <<"streams">>},
+                 {<<"stream_max_segment_size_bytes">>, 134217728}]}]}]}]}],
+  []},
+
  {default_vhost_limits,
  "
   default_limits.vhosts.a.pattern = banana

@@ -163,6 +163,7 @@ all_tests_4() ->
      initial_offset_requires_feature_flag,
      max_segment_size_bytes_validation,
      max_segment_size_bytes_policy,
+     max_segment_size_bytes_operator_policy,
      max_segment_size_bytes_policy_validation,
      purge,
      update_retention_policy,
@@ -2708,6 +2709,36 @@ max_segment_size_bytes_policy(Config) ->
     ?assertEqual('', proplists:get_value(operator_policy, Info)),
     ?assertEqual([{<<"stream-max-segment-size-bytes">>, 5000}],
                  proplists:get_value(effective_policy_definition, Info)),
+    ok = rabbit_ct_broker_helpers:clear_policy(Config, 0, PolicyName),
+    rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, delete_testcase_queue, [Q]).
+
+max_segment_size_bytes_operator_policy(Config) ->
+    PolicyName = atom_to_binary(?FUNCTION_NAME),
+    Pattern = <<PolicyName/binary, ".*">>,
+    ok = rabbit_ct_broker_helpers:set_policy(
+           Config, 0, PolicyName, Pattern, <<"queues">>,
+           [{<<"stream-max-segment-size-bytes">>, 20_000_000}]),
+    ok = rabbit_ct_broker_helpers:set_operator_policy(
+           Config, 0, PolicyName, Pattern, <<"queues">>,
+           [{<<"stream-max-segment-size-bytes">>, 5000}]),
+
+    [Server | _] = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+    Q = ?config(queue_name, Config),
+    ?assertEqual({'queue.declare_ok', Q, 0, 0},
+                 declare(Config, Server, Q, [{<<"x-queue-type">>, longstr, <<"stream">>},
+                                             {<<"x-stream-max-segment-size-bytes">>, long, 10_000_000}])),
+    Info = find_queue_info(Config, [operator_policy, effective_policy_definition]),
+    ?assertEqual(PolicyName, proplists:get_value(operator_policy, Info)),
+    ?assertEqual(5000, proplists:get_value(<<"stream-max-segment-size-bytes">>,
+                                           proplists:get_value(effective_policy_definition, Info))),
+
+    {ok, AQ} = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_amqqueue, lookup,
+                                            [rabbit_misc:r(<<"/">>, queue, Q)]),
+    ?assertMatch(#{max_segment_size_bytes := 5000},
+                 rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_stream_queue,
+                                              update_stream_conf, [AQ, #{}])),
+
+    ok = rabbit_ct_broker_helpers:clear_operator_policy(Config, 0, PolicyName),
     ok = rabbit_ct_broker_helpers:clear_policy(Config, 0, PolicyName),
     rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, delete_testcase_queue, [Q]).
 
