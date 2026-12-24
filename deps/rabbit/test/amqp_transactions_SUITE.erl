@@ -3386,21 +3386,22 @@ xa_rollback_before_prepare(Config) ->
     QName = atom_to_binary(?FUNCTION_NAME),
     {Connection, Session, Coordinator, LinkPair} = init_xa_with_link_pair(Config),
     ok = declare_qq(LinkPair, QName),
-    ok = publish(Session, QName, [<<"m1">>]),
-    {Receiver, [D1]} = receive_deliveries(Session, QName, 1),
+    ok = publish(Session, QName, [<<"m1">>, <<"m2">>]),
+    {Receiver, [D1, D2]} = receive_deliveries(Session, QName, 2),
     Xid = {1, <<"gtrid">>, <<"bqual">>},
     {ok, TxnId} = amqp10_client:xa_declare_txn(Coordinator, Xid),
     ok = amqp10_client_session:disposition(
-           Receiver, D1, D1, false, {transactional_state, TxnId, accepted}),
-    eventually(?_assertMatch(#{num_pending_txn_retirements := 1}, qq_overview(Config, QName))),
+           Receiver, D1, D2, false, {transactional_state, TxnId, accepted}),
+    eventually(?_assertMatch(#{num_pending_txn_retirements := 2}, qq_overview(Config, QName))),
     ok = amqp10_client:discharge_txn(Coordinator, TxnId, true),
-    %% The session settled the delivery as failed, and the queue returned the
-    %% message.
-    ?assertEqual({modified, D1}, receive_settled(Receiver)),
-    ok = amqp10_client:flow_link_credit(Receiver, 1, never),
-    [Msg] = amqp_utils:receive_messages(Receiver, 1),
-    ?assertEqual(<<"m1">>, amqp10_msg:body_bin(Msg)),
-    ?assertMatch(#{delivery_count := 1}, amqp10_msg:headers(Msg)),
+    %% The session settled the deliveries as failed, and the queue returned the
+    %% messages.
+    ?assertEqual([{modified, D1}, {modified, D2}],
+                 lists:sort([receive_settled(Receiver) || _ <- [D1, D2]])),
+    ok = amqp10_client:flow_link_credit(Receiver, 2, never),
+    Msgs = amqp_utils:receive_messages(Receiver, 2),
+    ?assertEqual([<<"m1">>, <<"m2">>], [amqp10_msg:body_bin(Msg) || Msg <- Msgs]),
+    [?assertMatch(#{delivery_count := 1}, amqp10_msg:headers(Msg)) || Msg <- Msgs],
     ok = cleanup(Connection, LinkPair, [QName]).
 
 xa_detach_control_link_settles_retired_deliveries(Config) ->

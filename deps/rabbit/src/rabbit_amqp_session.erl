@@ -3893,9 +3893,11 @@ settle_retired(#state{txn = #txn{retired = Retired},
               end, [], ByOutcome).
 
 %% Applies Outcome to messages that were checked out.
+%% Quorum queues return messages in the order of the given message IDs.
 settle_messages(Outcome, MsgIdsByConsumer, QStates0) ->
     SettleOp = settle_op_from_outcome(Outcome),
-    maps:fold(fun({QName, Ctag}, MsgIds, {QS0, Acts}) ->
+    maps:fold(fun({QName, Ctag}, MsgIds0, {QS0, Acts}) ->
+                      MsgIds = lists:sort(MsgIds0),
                       case rabbit_queue_type:settle(QName, SettleOp, Ctag, MsgIds, QS0) of
                           {ok, QS, Acts1} ->
                               {QS, Acts ++ Acts1};
