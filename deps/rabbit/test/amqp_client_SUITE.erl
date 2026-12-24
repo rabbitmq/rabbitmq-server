@@ -247,6 +247,7 @@ groups() ->
        quorum_queue_on_old_node,
        quorum_queue_on_new_node,
        maintenance,
+       maintenance_ignore_loopback_only,
        leader_transfer_quorum_queue_credit_single,
        leader_transfer_quorum_queue_credit_batches,
        leader_transfer_stream_credit_single,
@@ -5676,6 +5677,61 @@ maintenance(Config) ->
     ok = revive_node(Config, 2),
 
     ok = close_connection_sync(C0).
+
+maintenance_ignore_loopback_only(Config) ->
+    case non_loopback_ipv4_address() of
+        undefined ->
+            {skip, "no non-loopback IPv4 address available"};
+        Addr ->
+            maintenance_ignore_loopback_only0(Addr, Config)
+    end.
+
+maintenance_ignore_loopback_only0(Addr, Config) ->
+    %% guest cannot connect to a non-loopback address.
+    User = atom_to_binary(?FUNCTION_NAME),
+    ok = rabbit_ct_broker_helpers:add_user(Config, User),
+    ok = rabbit_ct_broker_helpers:set_full_permissions(Config, User, <<"/">>),
+    Props = #{<<"ignore-maintenance">> => {boolean, true}},
+    OpnConf0 = connection_config(2, Config),
+    OpnConf = OpnConf0#{sasl => {plain, User, User},
+                        properties => Props},
+    {ok, Local} = amqp10_client:open_connection(OpnConf),
+    {ok, Remote} = amqp10_client:open_connection(OpnConf#{address => Addr}),
+    receive {amqp10_event, {connection, Local, opened}} -> ok
+    after 30000 -> ct:fail({missing_event, ?LINE})
+    end,
+    receive {amqp10_event, {connection, Remote, opened}} -> ok
+    after 30000 -> ct:fail({missing_event, ?LINE})
+    end,
+
+    ok = drain_node(Config, 2),
+    receive
+        {amqp10_event,
+         {connection, Remote,
+          {closed,
+           {internal_error, <<"Connection forced: \"Node was put into maintenance mode\"">>}}}} ->
+            ok
+    after 30000 ->
+              flush(?LINE),
+              ct:fail({missing_event, ?LINE})
+    end,
+    {ok, Session} = amqp10_client:begin_session_sync(Local),
+    ok = revive_node(Config, 2),
+
+    ok = end_session_sync(Session),
+    ok = close_connection_sync(Local),
+    ok = rabbit_ct_broker_helpers:delete_user(Config, User).
+
+non_loopback_ipv4_address() ->
+    {ok, IfAddrs} = inet:getifaddrs(),
+    case [A || {_, Opts} <- IfAddrs,
+               Flags <- [proplists:get_value(flags, Opts, [])],
+               lists:member(up, Flags), lists:member(running, Flags),
+               {addr, A = {_, _, _, _}} <- Opts,
+               not rabbit_net:is_loopback(A)] of
+        []         -> undefined;
+        [Addr | _] -> Addr
+    end.
 
 %% https://github.com/rabbitmq/rabbitmq-server/issues/11841
 leader_transfer_quorum_queue_credit_single(Config) ->

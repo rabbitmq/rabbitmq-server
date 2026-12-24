@@ -250,6 +250,7 @@ connect(Name, SndSettleMode, Uri, Postfix, Addr, Map, AttachFun, LinkNameOverrid
     {ok, Config0} = amqp10_client:parse_uri(Uri),
     %% As done for AMQP 0.9.1, exclude AMQP 1.0 shovel connections from maintenance mode
     %% to prevent crashes and errors being logged by the shovel plugin when a node gets drained.
+    %% The broker honours this only for connections over loopback.
     %% A better solution would be that the shovel plugin subscribes to event
     %% maintenance_connections_closed to gracefully transfer shovels over to other live nodes.
     Config = Config0#{properties => #{<<"ignore-maintenance">> => {boolean, true}}},
