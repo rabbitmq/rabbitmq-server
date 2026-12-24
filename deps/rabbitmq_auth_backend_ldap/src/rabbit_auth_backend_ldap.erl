@@ -1011,7 +1011,7 @@ dn_lookup(Username, Password, LDAP, When) ->
             end;
         {not_unique, DNs} ->
             log_not_unique(Filled, DNs),
-            dn_lookup_refused(Username);
+            dn_lookup_not_unique(Username);
         {error, _} = E ->
             E
     end.
@@ -1051,7 +1051,7 @@ try_ad_lookups([{Attribute, Value, Domain} | Rest], Username, LDAP) ->
             try_ad_lookups(Rest, Username, LDAP);
         {not_unique, DNs} ->
             log_not_unique(Value, DNs),
-            dn_lookup_refused(Username);
+            dn_lookup_not_unique(Username);
         {error, _} = E ->
             E
     end.
@@ -1114,6 +1114,9 @@ existing_user_dn(Username, LDAP) ->
 
 dn_lookup_refused(Username) ->
     {refused, "LDAP DN lookup for '~ts' did not find a matching entry", [Username]}.
+
+dn_lookup_not_unique(Username) ->
+    {refused, "LDAP DN lookup for '~ts' found more than one matching entry", [Username]}.
 
 invalid_credentials_refused(UserDN) ->
     {refused, "LDAP bind failed with invalid credentials for DN '~ts'", [UserDN]}.
