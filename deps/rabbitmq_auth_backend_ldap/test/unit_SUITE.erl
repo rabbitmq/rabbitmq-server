@@ -1172,6 +1172,8 @@ ad_name_forms_dn_lookup_prebind(_Config) ->
                                <<"USER@other.amer.example.com">>, <<"AMERICAS\\NOBODY">>,
                                <<"NOBODY@amer.example.com">>,
                                <<255, "\\USER">>, <<"USER@", 255>>]],
+              ?assertMatch({refused, "LDAP DN lookup for '~ts' found more than one matching entry", _},
+                           login_as(<<"USER">>)),
               mock_ad_search(#{{"sAMAccountName", "USER"} => [DN]}),
               ?assertMatch({refused, _, _}, login_as(<<"AMERICAS\\USER">>)),
               meck:expect(eldap, search,
