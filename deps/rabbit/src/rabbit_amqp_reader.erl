@@ -219,9 +219,12 @@ handle_other(heartbeat_timeout, State) ->
                         "no frame received from client within idle timeout threshold", []),
     handle_exception(State, 0, Error);
 handle_other({rabbit_call, From, {shutdown, Explanation}},
-             State = #v1{connection = #v1_connection{properties = Properties}}) ->
+             State = #v1{connection = #v1_connection{properties = Properties},
+                         sock = Sock,
+                         proxy_socket = ProxySock}) ->
     Ret = case Explanation =:= "Node was put into maintenance mode" andalso
-               ignore_maintenance(Properties) of
+               ignore_maintenance(Properties) andalso
+               rabbit_net:is_loopback(client_socket(Sock, ProxySock)) of
               true -> State;
               false -> terminate(Explanation, State)
           end,
