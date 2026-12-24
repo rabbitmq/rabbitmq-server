@@ -2722,7 +2722,7 @@ sasl_handshake(Transport, S, C0) ->
     {Cmd, C1} = receive_commands(Transport, S, C0),
     case Cmd of
         {response, _, {sasl_handshake, ?RESPONSE_CODE_OK, Mechanisms}} ->
-            ?assertEqual([<<"AMQPLAIN">>, <<"ANONYMOUS">>, <<"PLAIN">>],
+            ?assertEqual([<<"ANONYMOUS">>, <<"PLAIN">>],
                          lists:sort(Mechanisms));
         _ ->
             ct:fail("invalid cmd ~tp", [Cmd])
