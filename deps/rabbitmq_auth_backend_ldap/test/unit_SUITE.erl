@@ -1190,6 +1190,9 @@ ad_name_forms_dn_lookup_prebind(_Config) ->
               mock_ad_search(Entries),
               {ok, #auth_user{impl = ImplFun}} = passwordless_login(<<"EMEA\\USER">>),
               ?assertEqual(Emea, (ImplFun())#impl.user_dn)
+              {ok, #auth_user{impl = UPNImplFun}} = passwordless_login(<<"U.Ser@example.com">>),
+              ?assertEqual(DN, (UPNImplFun())#impl.user_dn),
+              ?assertMatch({refused, _, _}, passwordless_login(<<"USER@amer.example.com">>))
       end,
       [{dn_lookup_bind, anon}, {other_bind, anon}]),
     with_ad_dn_lookup_env(

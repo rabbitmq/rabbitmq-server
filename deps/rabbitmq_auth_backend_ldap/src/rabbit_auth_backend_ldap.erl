@@ -89,7 +89,7 @@ user_login_authentication(Username, AuthProps) when is_list(AuthProps) ->
         PW ->
             ?L("CHECK: login for ~ts", [Username]),
             R = case dn_lookup_when() of
-                    prebind -> case username_to_dn_prebind(Username) of
+                    prebind -> case username_to_dn_prebind(Username, PW) of
                                    UserDN when is_list(UserDN) ->
                                        with_ldap({ok, {UserDN, PW}},
                                                  login_fun(Username, UserDN, PW, AuthProps));
@@ -934,7 +934,7 @@ do_login(Username, PrebindUserDN, Password, LDAP) ->
     do_login(Username, PrebindUserDN, Password, <<>>, LDAP).
 
 do_login(Username, unknown, Password, VHost, LDAP) ->
-    case username_to_dn(Username, LDAP, dn_lookup_when()) of
+    case username_to_dn(Username, Password, LDAP, dn_lookup_when()) of
         UserDN when is_list(UserDN) -> do_login1(Username, UserDN, Password, VHost, LDAP);
         Refused                     -> Refused
     end;
@@ -986,15 +986,18 @@ dn_lookup_when() ->
             prebind
     end.
 
-username_to_dn_prebind(Username) ->
+username_to_dn_prebind(Username, Password) ->
     with_ldap({ok, env(dn_lookup_bind)},
-              fun (LDAP) -> dn_lookup(Username, LDAP, prebind) end).
+              fun (LDAP) -> dn_lookup(Username, Password, LDAP, prebind) end).
 
-username_to_dn(Username, LDAP,  postbind) -> dn_lookup(Username, LDAP, postbind);
-username_to_dn(Username, _LDAP, prebind)  -> username_to_dn_prebind(Username);
-username_to_dn(Username, _LDAP, _When)    -> escaped_user_dn(Username).
+username_to_dn(Username, Password, LDAP, postbind) ->
+    dn_lookup(Username, Password, LDAP, postbind);
+username_to_dn(Username, Password, _LDAP, prebind) ->
+    username_to_dn_prebind(Username, Password);
+username_to_dn(Username, _Password, _LDAP, _When) ->
+    escaped_user_dn(Username).
 
-dn_lookup(Username, LDAP, When) ->
+dn_lookup(Username, Password, LDAP, When) ->
     Filled = fill_user_dn_pattern(Username),
     case dn_search(LDAP, get_expected_env_str(dn_lookup_attribute, none), Filled, any) of
         {ok, DN} ->
@@ -1003,7 +1006,7 @@ dn_lookup(Username, LDAP, When) ->
         not_found ->
             ?L1("DN lookup: no entry for ~ts", [Filled]),
             case When =:= prebind orelse env(user_bind_pattern) =:= none of
-                true  -> try_ad_lookups(ad_lookups(Filled), Username, LDAP);
+                true  -> try_ad_lookups(ad_lookups(Filled, Password), Username, LDAP);
                 false -> dn_lookup_refused(Username)
             end;
         {not_unique, DNs} ->
@@ -1053,7 +1056,7 @@ try_ad_lookups([{Attribute, Value, Domain} | Rest], Username, LDAP) ->
             E
     end.
 
-ad_lookups(Filled) ->
+ad_lookups(Filled, Password) ->
     Name = list_to_binary(Filled),
     IsAD = is_binary(unicode:characters_to_binary(Name)) andalso
         string:equal(get_expected_env_str(dn_lookup_attribute, none),
@@ -1064,8 +1067,8 @@ ad_lookups(Filled) ->
         {true, [{ad_domain, _}, {ad_user, User}], _} ->
             [{"sAMAccountName", User, {principal_name, Name}}];
         {true, [], [User, DNSDomain]} when User =/= <<>>, DNSDomain =/= <<>> ->
-            [{"userPrincipalName", Name, any},
-             {"sAMAccountName", User, {dns_domain, DNSDomain}}];
+            [{"userPrincipalName", Name, any} |
+             [{"sAMAccountName", User, {dns_domain, DNSDomain}} || Password =/= none]];
         _ ->
             []
     end.
