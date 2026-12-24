@@ -1170,7 +1170,8 @@ ad_name_forms_dn_lookup_prebind(_Config) ->
                    ?assertEqual([], bind_names())
                end || Name <- [<<"OTHER\\USER">>, <<"USER">>, <<"USER@example.com">>,
                                <<"USER@other.amer.example.com">>, <<"AMERICAS\\NOBODY">>,
-                               <<"NOBODY@amer.example.com">>]],
+                               <<"NOBODY@amer.example.com">>,
+                               <<255, "\\USER">>, <<"USER@", 255>>]],
               mock_ad_search(#{{"sAMAccountName", "USER"} => [DN]}),
               ?assertMatch({refused, _, _}, login_as(<<"AMERICAS\\USER">>)),
               meck:expect(eldap, search,

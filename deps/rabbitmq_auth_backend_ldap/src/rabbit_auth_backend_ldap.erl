@@ -1055,8 +1055,9 @@ try_ad_lookups([{Attribute, Value, Domain} | Rest], Username, LDAP) ->
 
 ad_lookups(Filled) ->
     Name = list_to_binary(Filled),
-    IsAD = string:equal(get_expected_env_str(dn_lookup_attribute, none),
-                        "sAMAccountName", true),
+    IsAD = is_binary(unicode:characters_to_binary(Name)) andalso
+        string:equal(get_expected_env_str(dn_lookup_attribute, none),
+                     "sAMAccountName", true),
     case {IsAD,
           rabbit_auth_backend_ldap_util:get_active_directory_args(Name),
           string:split(Name, "@", trailing)} of
