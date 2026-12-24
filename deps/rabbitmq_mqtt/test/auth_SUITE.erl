@@ -98,6 +98,9 @@ sub_groups() ->
      {client_id_propagation, [shuffle],
       [client_id_propagation]
      },
+     {renamed_user, [],
+      [renamed_user_auth_failure]
+     },
      {authz, [],
       [queue_bind_permission,
        queue_unbind_permission,
@@ -272,6 +275,12 @@ auth_config(T) when T == client_id_propagation;
             {test_auth_backends, [rabbit_auth_backend_mqtt_mock]}
           ]
     };
+auth_config(renamed_user) ->
+    {rabbit, [
+            {auth_backends, [{rabbit_auth_backend_mqtt_mock, rabbit_auth_backend_internal}]},
+            {test_auth_backends, [rabbit_auth_backend_mqtt_mock]}
+          ]
+    };
 
 auth_config(_) ->
     undefined.
@@ -374,6 +383,7 @@ init_per_testcase(T, Config)
     end;
 init_per_testcase(T, Config)
   when T =:= client_id_propagation;
+       T =:= renamed_user_auth_failure;
        T =:= invalid_client_id_from_cert_san_dns;
        T =:= client_id_from_cert_san_dns;
        T =:= client_id_from_cert_san_dns_1;
@@ -517,6 +527,7 @@ end_per_testcase(T, Config) when T == queue_bind_permission;
 
 end_per_testcase(T, Config)
    when T =:= client_id_propagation;
+       T =:= renamed_user_auth_failure;
        T =:= invalid_client_id_from_cert_san_dns;
        T =:= client_id_from_cert_san_dns;
        T =:= client_id_from_cert_san_dns_1;
@@ -786,6 +797,13 @@ client_id_propagation(Config) ->
 
     emqtt:disconnect(C).
 
+
+%% The mock backend resolves any username to `dummy`, which the internal backend refuses.
+renamed_user_auth_failure(Config) ->
+    expect_authentication_failure(
+        fun(Conf) -> connect_user(<<"fake-user">>, <<"fake-password">>, Conf) end,
+        Config
+    ).
 
 %% These tests try to cover all operations that are listed in the
 %% table in https://www.rabbitmq.com/access-control.html#authorisation

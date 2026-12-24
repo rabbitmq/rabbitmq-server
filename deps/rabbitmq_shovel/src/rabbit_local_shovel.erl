@@ -926,9 +926,9 @@ get_user_vhost_from_amqp_param(Uri) ->
                 exit:#amqp_error{name = not_allowed} ->
                     exit({shutdown, {access_refused, Username}})
             end;
-        {refused, Username, _Msg, _Module} ->
-            ?LOG_ERROR("Local shovel user ~ts was refused access", [Username]),
-            exit({shutdown, {access_refused, Username}})
+        {refused, Username1, _Msg, _Module} ->
+            ?LOG_ERROR("Local shovel user ~ts was refused access", [Username1]),
+            exit({shutdown, {access_refused, Username1}})
     end.
 
 settle(Op, MsgIds, UAMQ,
