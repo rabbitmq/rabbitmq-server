@@ -35,7 +35,8 @@ groups() ->
                                 queue_metric_count_channel_per_queue_test,
                                 connection_metric_idemp_test,
                                 channel_metric_idemp_test,
-                                queue_metric_idemp_test
+                                queue_metric_idemp_test,
+                                auth_attempt_challenge_response
                                ]}
     ].
 
@@ -106,6 +107,31 @@ channel_metric_idemp_test(Config) ->
 
 queue_metric_idemp_test(Config) ->
     rabbit_ct_proper_helpers:run_proper(fun prop_queue_metric_idemp/1, [Config], 25).
+
+%% A challenge is not an outcome: only the final round counts as an attempt.
+auth_attempt_challenge_response(Config) ->
+    {ok, Mechanisms} = rabbit_ct_broker_helpers:rpc(
+                         Config, 0, application, get_env, [rabbit, auth_mechanisms]),
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env,
+                                      [rabbit, auth_mechanisms,
+                                       ['RABBIT-CR-DEMO' | Mechanisms]]),
+    try
+        ok = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_core_metrics,
+                                          reset_auth_attempt_metrics, []),
+        Port = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_amqp),
+        {ok, Conn} = amqp_connection:start(
+                       #amqp_params_network{
+                          port = Port,
+                          auth_mechanisms = [fun amqp_auth_mechanisms:crdemo/3]}),
+        ok = amqp_connection:close(Conn),
+        [Attempts] = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_core_metrics,
+                                                  get_auth_attempts, []),
+        ?assertEqual(1, proplists:get_value(auth_attempts, Attempts)),
+        ?assertEqual(1, proplists:get_value(auth_attempts_succeeded, Attempts))
+    after
+        ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env,
+                                          [rabbit, auth_mechanisms, Mechanisms])
+    end.
 
 prop_connection_metric_idemp(Config) ->
     ?FORALL(N, {integer(1, 25), integer(1, 25)},

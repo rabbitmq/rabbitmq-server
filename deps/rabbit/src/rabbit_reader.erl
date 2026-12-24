@@ -1570,7 +1570,6 @@ auth_phase(Response,
                                State),
             rabbit_misc:protocol_error(syntax_error, Msg, Args);
         {challenge, Challenge, AuthState1} ->
-            rabbit_core_metrics:auth_attempt_succeeded(RemoteAddress, <<>>, amqp091),
             Secure = #'connection.secure'{challenge = Challenge},
             ok = send_on_channel0(Sock, Secure),
             State#v1{connection = Connection#connection{
