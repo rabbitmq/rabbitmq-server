@@ -609,6 +609,13 @@
 ##
 # stream.replication.address_family = inet6
 
+## Retention for streams that get neither max-age nor max-length-bytes
+## from queue arguments or policies. A stream that sets either one
+## gets none of these defaults.
+##
+# stream.default_retention.max_age = 7D
+# stream.default_retention.max_length_bytes = 10GB
+
 ## Advertised hostname and port for stream clients. Use when RabbitMQ
 ## is behind a load balancer or in a container environment.
 ##

@@ -12,6 +12,7 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("amqp_client/include/amqp_client.hrl").
 -include_lib("rabbitmq_ct_helpers/include/rabbit_assert.hrl").
+-include_lib("rabbit/src/rabbit_stream_coordinator.hrl").
 
 -compile(nowarn_export_all).
 -compile(export_all).
@@ -54,7 +55,9 @@ groups() ->
      {single_node, [],
       [restart_single_node,
        recover,
-       format]},
+       format,
+       default_retention,
+       default_retention_policy]},
      {single_node_parallel_1, [parallel], all_tests_1()},
      {single_node_parallel_2, [parallel], all_tests_2()},
      {single_node_parallel_3, [parallel], all_tests_3() ++ [max_length_bytes]},
@@ -2632,6 +2635,56 @@ update_retention_policy(Config) ->
 
     ok = rabbit_ct_broker_helpers:clear_policy(Config, 0, PolicyName),
     rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, delete_testcase_queue, [Q]).
+
+default_retention(Config) ->
+    Server = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env,
+                                      [rabbit, stream_default_retention,
+                                       [{max_bytes, 1_000_000}, {max_age, 3_600_000}]]),
+    Q = ?config(queue_name, Config),
+    QArg = <<Q/binary, "_arg">>,
+    ?assertEqual({'queue.declare_ok', Q, 0, 0},
+                 declare(Config, Server, Q, [{<<"x-queue-type">>, longstr, <<"stream">>}])),
+    ?assertEqual({'queue.declare_ok', QArg, 0, 0},
+                 declare(Config, Server, QArg, [{<<"x-queue-type">>, longstr, <<"stream">>},
+                                                {<<"x-max-age">>, longstr, <<"1D">>}])),
+    ?assertEqual([{max_bytes, 1_000_000}, {max_age, 3_600_000}], stream_retention(Config, Q)),
+    ?assertEqual([{max_age, 86_400_000}], stream_retention(Config, QArg)),
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, unset_env,
+                                      [rabbit, stream_default_retention]),
+    rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, delete_testcase_queue, [Q]),
+    rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, delete_testcase_queue, [QArg]).
+
+default_retention_policy(Config) ->
+    Server = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env,
+                                      [rabbit, stream_default_retention,
+                                       [{max_age, 3_600_000}]]),
+    Q = ?config(queue_name, Config),
+    ?assertEqual({'queue.declare_ok', Q, 0, 0},
+                 declare(Config, Server, Q, [{<<"x-queue-type">>, longstr, <<"stream">>}])),
+    ?assertEqual([{max_age, 3_600_000}], stream_retention(Config, Q)),
+
+    PolicyName = atom_to_binary(?FUNCTION_NAME),
+    ok = rabbit_ct_broker_helpers:set_policy(
+           Config, 0, PolicyName, Q, <<"queues">>,
+           [{<<"max-length-bytes">>, 10_000}]),
+    ?awaitMatch([{max_bytes, 10_000}], stream_retention(Config, Q), ?TIMEOUT),
+
+    ok = rabbit_ct_broker_helpers:clear_policy(Config, 0, PolicyName),
+    ?awaitMatch([{max_age, 3_600_000}], stream_retention(Config, Q), ?TIMEOUT),
+
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, unset_env,
+                                      [rabbit, stream_default_retention]),
+    rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, delete_testcase_queue, [Q]).
+
+stream_retention(Config, Q) ->
+    {ok, Queue} = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_amqqueue, lookup,
+                                               [rabbit_misc:r(<<"/">>, queue, Q)]),
+    #{name := StreamId} = amqqueue:get_type_state(Queue),
+    #rabbit_stream_coordinator{streams = #{StreamId := #stream{conf = Conf}}} =
+        rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_stream_coordinator, state, []),
+    maps:get(retention, Conf).
 
 queue_info(Config) ->
     [Server | _] = Servers = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),

@@ -259,7 +259,8 @@ delete_replica(StreamId, Node) ->
 
 policy_changed(Q) when ?is_amqqueue(Q) ->
     StreamId = maps:get(name, amqqueue:get_type_state(Q)),
-    Config = rabbit_stream_queue:update_stream_conf(Q, #{}),
+    Config = rabbit_stream_queue:with_default_retention(
+               rabbit_stream_queue:update_stream_conf(Q, #{})),
     case update_config(Q, Config) of
         {ok, ok, _} = Res ->
             Res;
