@@ -70,8 +70,7 @@ check() ->
                               "connections: ~w, limit: ~w",
                               [ActiveConns, Limit]),
                             {error, #{status => failed,
-                                      reason => <<"node connection limit is reached">>,
-                                      connections => ActiveConns}}
+                                      reason => <<"node connection limit is reached">>}}
                     end;
                 [] ->
                     {error, #{status => failed,
