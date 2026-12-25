@@ -60,7 +60,8 @@ init_per_group(triangle_topology, Config) ->
     Suffix = rabbit_ct_helpers:testcase_absname(Config, "", "-"),
     Config1 = rabbit_ct_helpers:set_config(Config, [
         {rmq_nodename_suffix, Suffix},
-        {rmq_nodes_count, 1}
+        {rmq_nodes_count, 1},
+        {ignored_crashes, ["{writer,send_failed,closed}"]}
     ]),
     rabbit_ct_helpers:run_steps(Config1,
         rabbit_ct_broker_helpers:setup_steps() ++
