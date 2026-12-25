@@ -4056,8 +4056,14 @@ terminate_dlx_worker(Pid) ->
         true ->
             %% Note that we can't return a mod_call effect here
             %% because mod_call is executed on the leader only.
-            ok = supervisor:terminate_child(rabbit_fifo_dlx_sup, Pid),
-            ?LOG_DEBUG("terminated rabbit_fifo_dlx_worker ~tp", [Pid]);
+            %% The pid can belong to an unrelated process after a restart
+            %% with the same node creation. Discussion #18924.
+            case supervisor:terminate_child(rabbit_fifo_dlx_sup, Pid) of
+                ok ->
+                    ?LOG_DEBUG("terminated rabbit_fifo_dlx_worker ~tp", [Pid]);
+                {error, not_found} ->
+                    ok
+            end;
         false ->
             ok
     end.
