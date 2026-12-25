@@ -39,7 +39,10 @@ start_link() ->
 %% Note that the next supervisor down, rabbit_federation_link_sup, is common
 %% between exchanges and queues.
 start_child(X) ->
-    try mirrored_supervisor:start_child(
+    start_child(X, true).
+
+start_child(X, Retry) ->
+    try case mirrored_supervisor:start_child(
            ?SUPERVISOR,
            {id(X), {rabbit_federation_link_sup, start_link,
                     [rabbit_federation_exchange_link, X]},
@@ -51,15 +54,18 @@ start_child(X) ->
           ?LOG_DEBUG("Federation link for exchange ~tp was already started",
                      [rabbit_misc:rs(ExchangeName)]),
           ok;
-        {error, already_present} ->
+        {error, already_present} when Retry ->
           #exchange{name = ExchangeName} = X,
           ?LOG_WARNING("Federation link for exchange ~tp had a stale child spec; "
                        "removing it so the link can be restarted",
                        [rabbit_misc:rs(ExchangeName)]),
           _ = mirrored_supervisor:delete_child(?SUPERVISOR, id(X)),
+          start_child(X, false);
+        {error, already_present} ->
           ok;
         %% A link returned {stop, gone}, the link_sup shut down, that's OK.
         {error, {shutdown, _}} -> ok
+    end
     catch
         exit:{noproc, _} -> ok;
         exit:{shutdown, _} -> ok;
