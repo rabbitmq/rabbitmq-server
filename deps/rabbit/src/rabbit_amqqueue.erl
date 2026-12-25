@@ -74,7 +74,8 @@
 
 %% internal
 -export([internal_declare/2, internal_delete/2, run_backing_queue/3,
-         emit_consumers_local/3, internal_delete/3]).
+         emit_consumers_local/3, internal_delete/3,
+         internal_delete_if_ret/2]).
 
 %% Deprecated feature callback.
 -export([are_transient_nonexcl_used/1]).
@@ -1947,20 +1948,34 @@ internal_delete(Queue, ActingUser, Reason) ->
                          [#if_data_matches{pattern = Pattern}]
                  end,
     OnlyDurable = Reason =:= missing_owner,
-    case rabbit_db_queue:delete_if(QueueName, Conditions, OnlyDurable) of
-        ok ->
-            ok;
-        {error, timeout} = Err ->
-            Err;
-        Deletions ->
-            ok = rabbit_binding:process_deletions(Deletions),
-            ok = rabbit_binding:notify_deletions(Deletions, ?INTERNAL_USER),
-            rabbit_core_metrics:queue_deleted(QueueName),
-            ok = rabbit_event:notify(queue_deleted,
-                                     [{name, QueueName},
-                                      {type, amqqueue:get_type(Queue)},
-                                      {user_who_performed_action, ActingUser}])
+    Ret = rabbit_db_queue:delete_if(QueueName, Conditions, OnlyDurable),
+    queue_deleted(Queue, Ret, ActingUser).
+
+-spec internal_delete_if_ret(Ret, ActingUser) -> ok when
+      Ret :: {ok, map()},
+      ActingUser :: rabbit_types:username().
+
+internal_delete_if_ret(Ret, ActingUser) ->
+    case rabbit_db_queue:delete_if_ret(Ret) of
+        ok -> ok;
+        {Queue, Deletions} -> queue_deleted(Queue, Deletions, ActingUser)
     end.
+
+queue_deleted(_Queue, ok, _ActingUser) ->
+    ok;
+queue_deleted(_Queue, {error, timeout} = Err, _ActingUser) ->
+    Err;
+queue_deleted(_Queue, {error, Reason}, _ActingUser) ->
+    error(Reason);
+queue_deleted(Queue, Deletions, ActingUser) ->
+    QueueName = amqqueue:get_name(Queue),
+    ok = rabbit_binding:process_deletions(Deletions),
+    ok = rabbit_binding:notify_deletions(Deletions, ?INTERNAL_USER),
+    rabbit_core_metrics:queue_deleted(QueueName),
+    ok = rabbit_event:notify(queue_deleted,
+                             [{name, QueueName},
+                              {type, amqqueue:get_type(Queue)},
+                              {user_who_performed_action, ActingUser}]).
 
 -spec forget_all(node()) -> 'ok'.
 
