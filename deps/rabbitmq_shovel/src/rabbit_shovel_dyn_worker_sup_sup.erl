@@ -58,7 +58,8 @@ start_child({VHost, ShovelName} = Name, Def) ->
             transient, ?WORKER_WAIT, worker, [rabbit_shovel_dyn_worker_sup]}) of
         true                             -> ok;
         {ok,                      _Pid}  -> ok;
-        {error, {already_started, _Pid}} -> ok
+        {error, {already_started, _Pid}} -> ok;
+        {error, already_present}         -> ok
     end,
     %% release the lock if we managed to acquire one
     rabbit_shovel_locks:unlock(LockId),
