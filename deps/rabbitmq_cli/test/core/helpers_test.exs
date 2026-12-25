@@ -21,6 +21,7 @@ defmodule HelpersTest do
 
   test "an invalid memory unit fails " do
     assert memory_unit_absolute(10, "gigantibytes") == {:bad_argument, ["gigantibytes"]}
+    assert memory_unit_absolute(10, "ГБ") == {:bad_argument, ["ГБ"]}
   end
 
   test "an invalid number fails " do
@@ -31,15 +32,19 @@ defmodule HelpersTest do
   end
 
   test "valid number and unit returns a valid result  " do
-    assert memory_unit_absolute(10, "k") == 10240
-    assert memory_unit_absolute(10, "kiB") == 10240
-    assert memory_unit_absolute(10, "M") == 10_485_760
-    assert memory_unit_absolute(10, "MiB") == 10_485_760
-    assert memory_unit_absolute(10, "G") == 10_737_418_240
-    assert memory_unit_absolute(10, "GiB") == 10_737_418_240
+    assert memory_unit_absolute(10, "k") == 10000
     assert memory_unit_absolute(10, "kB") == 10000
+    assert memory_unit_absolute(10, "kiB") == 10240
+    assert memory_unit_absolute(10, "KiB") == 10240
+    assert memory_unit_absolute(10, "M") == 10_000_000
     assert memory_unit_absolute(10, "MB") == 10_000_000
+    assert memory_unit_absolute(10, "MiB") == 10_485_760
+    assert memory_unit_absolute(10, "G") == 10_000_000_000
     assert memory_unit_absolute(10, "GB") == 10_000_000_000
+    assert memory_unit_absolute(10, "GiB") == 10_737_418_240
+    assert memory_unit_absolute(10, "T") == 10_000_000_000_000
+    assert memory_unit_absolute(10, "TiB") == 10_995_116_277_760
+    assert memory_unit_absolute(1, "PiB") == 1_125_899_906_842_624
     assert memory_unit_absolute(10, "") == 10
   end
 

@@ -7,27 +7,16 @@
 defmodule RabbitMQ.CLI.Core.Memory do
   alias RabbitMQ.CLI.InformationUnit, as: IU
 
-  def memory_units do
-    ["k", "kiB", "M", "MiB", "G", "GiB", "kB", "MB", "GB", ""]
+  def valid_memory_unit?(unit) when is_binary(unit), do: is_integer(memory_unit_absolute(0, unit))
+
+  def memory_unit_absolute(num, unit) when is_integer(num) and num >= 0 and is_binary(unit) do
+    case IU.parse(to_charlist("#{num}#{unit}")) do
+      {:ok, bytes} -> bytes
+      {:error, :parse_error} -> {:bad_argument, [unit]}
+    end
   end
 
-  def memory_unit_absolute(num, unit) when is_number(num) and num < 0,
-    do: {:bad_argument, [num, unit]}
-
-  def memory_unit_absolute(num, "k") when is_number(num), do: power_as_int(num, 2, 10)
-  def memory_unit_absolute(num, "kiB") when is_number(num), do: power_as_int(num, 2, 10)
-  def memory_unit_absolute(num, "M") when is_number(num), do: power_as_int(num, 2, 20)
-  def memory_unit_absolute(num, "MiB") when is_number(num), do: power_as_int(num, 2, 20)
-  def memory_unit_absolute(num, "G") when is_number(num), do: power_as_int(num, 2, 30)
-  def memory_unit_absolute(num, "GiB") when is_number(num), do: power_as_int(num, 2, 30)
-  def memory_unit_absolute(num, "kB") when is_number(num), do: power_as_int(num, 10, 3)
-  def memory_unit_absolute(num, "MB") when is_number(num), do: power_as_int(num, 10, 6)
-  def memory_unit_absolute(num, "GB") when is_number(num), do: power_as_int(num, 10, 9)
-  def memory_unit_absolute(num, "") when is_number(num), do: num
-  def memory_unit_absolute(num, unit) when is_number(num), do: {:bad_argument, [unit]}
   def memory_unit_absolute(num, unit), do: {:bad_argument, [num, unit]}
-
-  def power_as_int(num, x, y), do: round(num * :math.pow(x, y))
 
   def compute_relative_values(all_pairs) when is_map(all_pairs) do
     compute_relative_values(Enum.into(all_pairs, []))

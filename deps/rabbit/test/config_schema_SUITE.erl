@@ -9,9 +9,12 @@
 
 -compile(export_all).
 
+-include_lib("eunit/include/eunit.hrl").
+
 all() ->
     [
-        run_snippets
+        run_snippets,
+        information_unit_validation
     ].
 
 %% -------------------------------------------------------------------
@@ -39,3 +42,25 @@ end_per_testcase(Testcase, Config) ->
 
 run_snippets(Config) ->
     rabbit_ct_config_schema:run_snippets(Config).
+
+information_unit_validation(_Config) ->
+    Schema = cuttlefish_schema:files(
+               rabbit_prelaunch_conf:find_cuttlefish_schemas(rabbit_env:get_context())),
+    LimitKeys = [["disk_free_limit", "absolute"],
+                 ["vm_memory_high_watermark", "absolute"],
+                 ["total_memory_available_override_value"]],
+    StreamKeys = [["stream", "read_ahead"],
+                  ["stream", "read_ahead_limit"]],
+    Keys = LimitKeys ++ StreamKeys,
+    Accepted = [{Key, Value} || Key <- LimitKeys, Value <- ["512KiB", "2t", "2Ti", "1pi"]] ++
+               [{Key, Value} || Key <- StreamKeys, Value <- ["512KiB", "64kb", "1mi"]],
+    [?assertNotMatch({error, _, _},
+                     cuttlefish_generator:map(Schema, [KV]),
+                     KV)
+     || KV <- Accepted],
+    ?assertMatch({error, validation, _},
+                 cuttlefish_generator:map(Schema, [{["disk_free_limit", "relative"], -1.0}])),
+    [?assertMatch({error, validation, _},
+                  cuttlefish_generator:map(Schema, [{Key, Value}]),
+                  {Key, Value})
+     || Key <- Keys, Value <- ["10xkb", "10bytes", "abc", "1.5GB", "-1GB", "-1", "10ГБ"]].

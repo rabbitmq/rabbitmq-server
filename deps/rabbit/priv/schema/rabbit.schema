@@ -1082,16 +1082,22 @@ end}.
 %%
 %% Or you can set absolute value using memory unit symbols.
 %%
-%% {vm_memory_high_watermark, {absolute, "1024M"}},
+%% {vm_memory_high_watermark, {absolute, "1024Mi"}},
 %%
 %% Supported unit symbols:
 %%
-%% k, kiB: kibibytes (2^10 - 1,024 bytes)
-%% M, MiB: mebibytes (2^20 - 1,048,576 bytes)
-%% G, GiB: gibibytes (2^30 - 1,073,741,824 bytes)
-%% kB: kilobytes (10^3 - 1,000 bytes)
-%% MB: megabytes (10^6 - 1,000,000 bytes)
-%% GB: gigabytes (10^9 - 1,000,000,000 bytes)
+%% k, kB: kilobytes (10^3 - 1,000 bytes)
+%% M, MB: megabytes (10^6 - 1,000,000 bytes)
+%% G, GB: gigabytes (10^9 - 1,000,000,000 bytes)
+%% T, TB: terabytes (10^12 - 1,000,000,000,000 bytes)
+%% P, PB: petabytes (10^15 - 1,000,000,000,000,000 bytes)
+%% Ki, KiB: kibibytes (2^10 - 1,024 bytes)
+%% Mi, MiB: mebibytes (2^20 - 1,048,576 bytes)
+%% Gi, GiB: gibibytes (2^30 - 1,073,741,824 bytes)
+%% Ti, TiB: tebibytes (2^40 - 1,099,511,627,776 bytes)
+%% Pi, PiB: pebibytes (2^50 - 1,125,899,906,842,624 bytes)
+%%
+%% Unit symbols are case-insensitive.
 
 {mapping, "vm_memory_high_watermark.relative", "rabbit.vm_memory_high_watermark", [
     {datatype, float}
@@ -1154,7 +1160,9 @@ end}.
 %% The total memory available can be calculated from the OS resources
 %% (default option) or provided as a configuration parameter
 {mapping, "total_memory_available_override_value", "rabbit.total_memory_available_override_value", [
-    {datatype, [integer, string]}]}.
+    {datatype, [integer, string]},
+    {validators, ["is_supported_information_unit"]}
+]}.
 
 %% Set disk free limit (in bytes). Once free disk space reaches this
 %% lower bound, a disk alarm will be set - see the documentation
@@ -1173,7 +1181,8 @@ end}.
 %% {disk_free_limit, {mem_relative, 2.0}},
 
 {mapping, "disk_free_limit.relative", "rabbit.disk_free_limit", [
-    {datatype, float}]}.
+    {datatype, float},
+    {validators, ["non_negative_float"]}]}.
 
 {mapping, "disk_free_limit.absolute", "rabbit.disk_free_limit", [
     {datatype, [integer, string]},
@@ -2913,13 +2922,36 @@ end}.
     end
 }.
 
-{mapping, "stream.read_ahead", "rabbit.stream_read_ahead",
-    [{datatype, [boolean, integer, string]}]}.
+{mapping, "stream.read_ahead", "rabbit.stream_read_ahead", [
+    {datatype, [boolean, integer, string]},
+    {validators, ["is_stream_read_ahead"]}
+]}.
 
-{mapping, "stream.read_ahead_limit", "rabbit.stream_read_ahead_limit", [
+%% Superseded by `stream.read_ahead`, but still accepted because `4.3.x`
+%% and `4.4.x` releases ship it.
+{mapping, "stream.read_ahead_limit", "rabbit.stream_read_ahead", [
     {datatype, [integer, string]},
     {validators, ["is_supported_information_unit"]}
 ]}.
+
+{translation, "rabbit.stream_read_ahead",
+fun(Conf) ->
+    case cuttlefish:conf_get("stream.read_ahead", Conf, undefined) of
+        undefined ->
+            case cuttlefish:conf_get("stream.read_ahead_limit", Conf, undefined) of
+                undefined -> cuttlefish:unset();
+                Limit -> Limit
+            end;
+        ReadAhead ->
+            case cuttlefish:conf_get("stream.read_ahead_limit", Conf, undefined) of
+                undefined -> ok;
+                _ -> cuttlefish:warn("Both stream.read_ahead and "
+                                     "stream.read_ahead_limit are configured. "
+                                     "stream.read_ahead has precedence")
+            end,
+            ReadAhead
+    end
+end}.
 
 {mapping, "cluster_tags.$tag", "rabbit.cluster_tags", [
     {datatype, [binary]}
@@ -3227,6 +3259,11 @@ fun(infinity) -> true;
    (_) -> false
 end}.
 
+{validator, "non_negative_float", "number should be greater or equal to zero",
+fun(F) when is_number(F) -> F >= 0;
+   (_) -> false
+end}.
+
 {validator, "non_zero_positive_integer", "number should be greater or equal to one",
 fun(Int) when is_integer(Int) ->
     Int >= 1
@@ -3249,25 +3286,19 @@ end}.
  end}.
 
 {validator, "is_supported_information_unit", "supported formats: 500MB, 500MiB, 10GB, 10GiB, 2TB, 2TiB, 10000000000",
- fun(S0) ->
-    case is_integer(S0) of
-       true -> true;
-       false ->
-         %% this is a string
-         S = string:strip(S0, right),
-         %% The suffix is optional
-         {ok, HasIUSuffix} = re:compile("([0-9]+)([a-zA-Z]){1,3}$", [dollar_endonly, caseless]),
-         %% Here are the prefixes we accept. This must match
-         %% what rabbit_resource_monitor_misc and 'rabbitmq-diagnostics status' can format.
-         {ok, SuffixExtractor} = re:compile("(k|ki|kb|kib|m|mi|mb|mib|g|gi|gb|gib|t|ti|tb|tib|p|pi|pb|pib)$", [dollar_endonly, caseless]),
-         case re:run(S, HasIUSuffix) of
-             nomatch -> false;
-             {match, _} ->
-                 case re:split(S, SuffixExtractor) of
-                     [] -> false;
-                    [_CompleteMatch] -> false;
-                     [_CompleteMatch, Suffix | _] -> true
-                 end
-         end
+ fun(S) ->
+    case rabbit_resource_monitor_misc:parse_information_unit(S) of
+        {ok, _} -> true;
+        {error, parse_error} -> false
     end
+ end}.
+
+{validator, "is_stream_read_ahead", "supported values: true, false, or a size such as 4096, 64KiB or 1MB",
+ fun(B) when is_boolean(B) ->
+        true;
+    (S) ->
+        case rabbit_resource_monitor_misc:parse_information_unit(S) of
+            {ok, _} -> true;
+            {error, parse_error} -> false
+        end
  end}.

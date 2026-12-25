@@ -7,7 +7,7 @@
 defmodule SetVmMemoryHighWatermarkCommandTest do
   use ExUnit.Case, async: false
   import TestHelper
-  import RabbitMQ.CLI.Core.{Alarms, Memory}
+  import RabbitMQ.CLI.Core.Alarms
 
   @command RabbitMQ.CLI.Ctl.Commands.SetVmMemoryHighWatermarkCommand
 
@@ -100,12 +100,25 @@ defmodule SetVmMemoryHighWatermarkCommandTest do
 
   test "run: a single absolute integer return ok", context do
     assert @command.run(["absolute", "10"], context[:opts]) == :ok
-    assert status()[:vm_memory_high_watermark] == {:absolute, memory_unit_absolute(10, "")}
+    assert status()[:vm_memory_high_watermark] == {:absolute, 10}
   end
 
   test "validate: a single absolute integer with an invalid memory unit fails ", context do
     assert @command.validate(["absolute", "10bytes"], context[:opts]) ==
              {:validation_failure, {:bad_argument, "Invalid units."}}
+  end
+
+  test "validate: a single absolute negative integer fails", context do
+    assert @command.validate(["absolute", "-10GB"], context[:opts]) ==
+             {:validation_failure,
+              {:bad_argument, "The threshold should be greater than or equal to 0."}}
+  end
+
+  test "run: a single absolute zero returns ok", context do
+    on_exit(fn -> reset_vm_memory_high_watermark() end)
+
+    assert @command.run(["absolute", "0"], context[:opts]) == :ok
+    assert status()[:vm_memory_high_watermark] == {:absolute, 0}
   end
 
   test "validate: a single absolute float with a valid memory unit fails ", context do
@@ -129,11 +142,18 @@ defmodule SetVmMemoryHighWatermarkCommandTest do
   end
 
   test "run: a single absolute integer with memory units return ok", context do
-    memory_units()
-    |> Enum.each(fn mu ->
-      arg = "10#{mu}"
+    [
+      {"10k", 10_000},
+      {"10MB", 10_000_000},
+      {"10MiB", 10_485_760},
+      {"10G", 10_000_000_000},
+      {"10Gi", 10_737_418_240},
+      {"10GiB", 10_737_418_240},
+      {"10TB", 10_000_000_000_000}
+    ]
+    |> Enum.each(fn {arg, bytes} ->
       assert @command.run(["absolute", arg], context[:opts]) == :ok
-      assert status()[:vm_memory_high_watermark] == {:absolute, memory_unit_absolute(10, mu)}
+      assert status()[:vm_memory_high_watermark] == {:absolute, bytes}
     end)
   end
 

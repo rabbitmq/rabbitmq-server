@@ -72,6 +72,11 @@ defmodule SetDiskFreeLimitCommandTest do
            ) == {:validation_failure, :bad_argument}
   end
 
+  test "validate: a negative absolute limit returns a bad argument", context do
+    assert @command.validate(["-1"], context[:opts]) == {:validation_failure, :bad_argument}
+    assert @command.validate(["0"], context[:opts]) == :ok
+  end
+
   @tag fraction: "1.3"
   test "validate: a valid float string input returns ok", context do
     assert @command.validate(
