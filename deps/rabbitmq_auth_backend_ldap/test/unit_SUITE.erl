@@ -1170,6 +1170,7 @@ ad_name_forms_dn_lookup_prebind(_Config) ->
                    ?assertEqual([], bind_names())
                end || Name <- [<<"OTHER\\USER">>, <<"USER">>, <<"USER@example.com">>,
                                <<"USER@other.amer.example.com">>, <<"AMERICAS\\NOBODY">>,
+                               <<"AMERICA", 16#17F/utf8, "\\USER">>,
                                <<"NOBODY@amer.example.com">>,
                                <<255, "\\USER">>, <<"USER@", 255>>]],
               ?assertMatch({refused, "LDAP DN lookup for '~ts' found more than one matching entry", _},

@@ -1064,8 +1064,8 @@ ad_lookups(Filled, Password) ->
     case {IsAD,
           rabbit_auth_backend_ldap_util:get_active_directory_args(Name),
           string:split(Name, "@", trailing)} of
-        {true, [{ad_domain, _}, {ad_user, User}], _} ->
-            [{"sAMAccountName", User, {principal_name, Name}}];
+        {true, [{ad_domain, Domain}, {ad_user, User}], _} ->
+            [{"sAMAccountName", User, {principal_name, Domain}}];
         {true, [], [User, DNSDomain]} when User =/= <<>>, DNSDomain =/= <<>> ->
             [{"userPrincipalName", Name, any} |
              [{"sAMAccountName", User, {dns_domain, DNSDomain}} || Password =/= none]];
@@ -1080,10 +1080,17 @@ domain_attributes(_)                   -> [].
 %% in the domain the user named.
 in_domain(any, _Entry) ->
     true;
-in_domain({principal_name, Name}, #eldap_entry{attributes = Attrs}) ->
+%% The search has already matched the user part, so only the domain
+%% part of `msDS-PrincipalName` is compared.
+in_domain({principal_name, Domain}, #eldap_entry{attributes = Attrs}) ->
     lists:any(fun({Attr, [Value]}) ->
                       string:equal(Attr, "msDS-PrincipalName", true) andalso
-                          string:equal(list_to_binary(Value), Name, true);
+                          case binary:split(list_to_binary(Value), <<"\\">>) of
+                              [EntryDomain, _] ->
+                                  ascii_lowercase(EntryDomain) =:= ascii_lowercase(Domain);
+                              _ ->
+                                  false
+                          end;
                  (_) ->
                       false
               end, Attrs);
@@ -1092,6 +1099,11 @@ in_domain({dns_domain, DNSDomain}, #eldap_entry{object_name = DN}) ->
         {ok, RDNs} -> string:equal(dc_suffix(RDNs), DNSDomain, true);
         _          -> false
     end.
+
+%% NetBIOS domain names are ASCII, and Unicode case folding would also match
+%% other characters, such as U+017F for `s`.
+ascii_lowercase(Bin) ->
+    << <<(if C >= $A, C =< $Z -> C + 32; true -> C end)>> || <<C>> <= Bin >>.
 
 dc_suffix(RDNs) ->
     DCs = lists:takewhile(
