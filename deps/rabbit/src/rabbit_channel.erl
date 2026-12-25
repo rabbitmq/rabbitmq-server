@@ -814,32 +814,17 @@ terminate(_Reason,
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
 
-<<<<<<< HEAD
 format_state(#ch{} = S) ->
     format_state(application:get_env(rabbit, summarize_process_state_when_logged, false), S).
 
 format_state(false, #ch{} = S) ->
     S;
-format_state(true, #ch{unacked_message_q = UAMQ} = S) ->
-    UAMQLen = ?QUEUE:len(UAMQ),
-    Msg0 = io_lib:format("unacked_message_q (~b elements) (truncated)", [UAMQLen]),
+format_state(true, #ch{} = S) ->
+    Msg0 = io_lib:format("unacked_message_q (~b elements) (truncated)", [unacked_len(S)]),
     Msg1 = rabbit_data_coercion:to_utf8_binary(Msg0),
-    S#ch{unacked_message_q = Msg1}.
+    S#ch{unacked_message_q = Msg1, unacked_skipped = gb_trees:empty()}.
 
 format_message_queue(Opt, MQ) -> rabbit_misc:format_message_queue(Opt, MQ).
-=======
-format_status(#{state := State} = Status) ->
-    case application:get_env(rabbit, summarize_process_state_when_logged, false) of
-        true ->
-            Msg = io_lib:format("unacked_message_q (~b elements) (truncated)",
-                                [unacked_len(State)]),
-            Status#{state := State#ch{unacked_message_q =
-                                          rabbit_data_coercion:to_utf8_binary(Msg),
-                                      unacked_skipped = gb_trees:empty()}};
-        false ->
-            Status
-    end.
->>>>>>> aaef52f (AMQP 0-9-1: avoid a linear scan for out of order acks)
 
 get_consumer_timeout() ->
     case application:get_env(rabbit, consumer_timeout) of

@@ -155,9 +155,6 @@ subtract_acks_out_of_order(_Config) ->
     unchanged = rabbit_queue_consumers:subtract_acks(self(), [4], State),
     unchanged = rabbit_queue_consumers:subtract_acks(self(), [6, 2], State),
     ?assertEqual(3, rabbit_queue_consumers:unacknowledged_message_count()),
-    ?assert(rabbit_queue_consumers:has_acks(self(), none, [1, 5])),
-    ?assertNot(rabbit_queue_consumers:has_acks(self(), none, [1, 2])),
-    ?assertNot(rabbit_queue_consumers:has_acks(self(), <<"1">>, [1])),
     %% an unknown ack tag does not affect the others
     unchanged = rabbit_queue_consumers:subtract_acks(self(), [7, 3], State),
     ok = rabbit_queue_consumers:record_ack(self(), self(), 8),

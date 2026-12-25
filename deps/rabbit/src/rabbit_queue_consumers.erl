@@ -370,33 +370,6 @@ record_ack(ChPid, LimiterPid, AckTag) ->
     update_ch_record(C#cr{acktags = ?QUEUE:in({AckTag, none}, ChAckTags)}),
     ok.
 
-<<<<<<< HEAD
-=======
-%% Whether the deliveries are still unacknowledged by the consumer.
--spec has_acks(ch(), rabbit_types:ctag(), [ack()]) -> boolean().
-has_acks(ChPid, CTag, AckTags) ->
-    case lookup_ch(ChPid) of
-        not_found ->
-            false;
-        #cr{acktags = ChAckTags, acktags_skipped = Skipped} ->
-            NotSkipped = [T || T <- AckTags, maps:find(T, Skipped) =/= {ok, CTag}],
-            find_acks(CTag, maps:from_keys(NotSkipped, ok), ChAckTags)
-    end.
-
-find_acks(_CTag, AckTags, _AckQ)
-  when map_size(AckTags) =:= 0 ->
-    true;
-find_acks(CTag, AckTags, AckQ) ->
-    case ?QUEUE:out(AckQ) of
-        {{value, {AckTag, CTag}}, QTail} ->
-            find_acks(CTag, maps:remove(AckTag, AckTags), QTail);
-        {{value, _}, QTail} ->
-            find_acks(CTag, AckTags, QTail);
-        {empty, _} ->
-            false
-    end.
-
->>>>>>> 09a850a (Out of order acks: cover multiple acks and classic queues)
 -spec subtract_acks(ch(), [ack()], state()) ->
                            'not_found' | 'unchanged' |
                            {'unblocked', [{ch(), consumer()}], state()}.
