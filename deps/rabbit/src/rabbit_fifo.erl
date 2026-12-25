@@ -936,7 +936,8 @@ apply_(#{system_time := Ts} = Meta,
                       owner_status = OwnerStatus,
                       orphans = Orphans}, Txns1} ->
             Txns = remove_settling(Settlements, Txns1),
-            State1 = State0#?STATE{txns = Txns},
+            State1 = State0#?STATE{txns = Txns,
+                                   last_active = Ts},
             {State2, Effects0} =
             case Outcome of
                 commit ->

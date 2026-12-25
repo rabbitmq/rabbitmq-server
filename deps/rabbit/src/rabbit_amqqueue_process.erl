@@ -29,6 +29,7 @@
          handle_info/2, handle_pre_hibernate/1, prioritise_call/4,
          prioritise_cast/3, prioritise_info/3, format_state/1, format_message_queue/2]).
 -export([is_policy_applicable/2]).
+-export([delete_txn_file/1, delete_unknown_txn_files/2]).
 
 %% A settlement that a session sent in a transaction.
 -record(retired, {
@@ -132,7 +133,9 @@
             %% {pid(), reference()} of the process that resolves transactions
             txn_resolver,
             %% When the queue last asked about its prepared branches
-            txn_prepared_asked_at
+            txn_prepared_asked_at,
+            %% The file of prepared branches still holds a completed branch.
+            txn_file_stale = false :: boolean()
            }).
 
 %%----------------------------------------------------------------------------
@@ -407,7 +410,7 @@ terminate(shutdown = R, State = #q{backing_queue = BQ, q = Q0}) ->
     fun (BQS) ->
         _ = update_state(stopped, Q0),
         BQ:terminate({R, #{idle_since => idle_since_on_shutdown(State)}}, BQS)
-    end, txn_sync(State));
+    end, txn_store_if_stale(State));
 terminate({shutdown, missing_owner = Reason}, {{reply_to, From}, #q{q = Q} = State}) ->
     %% if the owner was missing then there will be no queue, so don't emit stats
     State1 = terminate_shutdown(terminate_delete(false, Reason, none, State), State),
@@ -415,7 +418,7 @@ terminate({shutdown, missing_owner = Reason}, {{reply_to, From}, #q{q = Q} = Sta
     State1;
 terminate({shutdown, _} = R, State = #q{backing_queue = BQ}) ->
     rabbit_core_metrics:queue_deleted(qname(State)),
-    terminate_shutdown(fun (BQS) -> BQ:terminate(R, BQS) end, txn_sync(State));
+    terminate_shutdown(fun (BQS) -> BQ:terminate(R, BQS) end, txn_store_if_stale(State));
 terminate(normal, State = #q{status = {terminated_by, auto_delete}}) ->
     %% auto_delete case
     %% To increase performance we want to avoid a metadata store sync call
@@ -1449,13 +1452,14 @@ txn_prepare(TxnId, State0 = #q{txns = Txns,
                                                             retired = [],
                                                             detached = lists:reverse(Detached)}},
                               backing_queue_state = BQS},
-            case txn_write(State1, true) of
+            case txn_write(State1) of
                 ok ->
                     AckTags = lists:append([Tags || #retired{ack_tags = Tags} <- Retired]),
                     State2 = txn_ack(
                                AckTags,
                                State1#q{txn_num_retirements = State1#q.txn_num_retirements -
-                                         length(AckTags) + length(Detached)}),
+                                         length(AckTags) + length(Detached),
+                                        txn_file_stale = false}),
                     %% The index buffers acks. After a crash, the messages
                     %% that the file holds must not also be in the queue.
                     State3 = backing_queue_timeout(State2),
@@ -1484,25 +1488,25 @@ txn_subtract_acks(Owner, Retired, State) ->
               end
       end, State, Retired).
 
-%% TODO: The outcome is applied before the file is updated. If the update
-%% fails and the queue restarts, it reloads the branch and applies its
-%% outcome again.
+%% TODO: The outcome is applied before the file is updated, and a failed
+%% update is retried. If the queue restarts before the update succeeds, it
+%% reloads the branch and applies an outcome again.
 txn_store(State) ->
-    _ = txn_write(State, false),
+    case txn_write(State) of
+        ok -> State#q{txn_file_stale = false};
+        {error, _} -> txn_ensure_timer(State#q{txn_file_stale = true})
+    end.
+
+txn_store_if_stale(State = #q{txn_file_stale = true}) ->
+    txn_store(State);
+txn_store_if_stale(State) ->
     State.
 
-txn_sync(State = #q{txns = Txns}) ->
-    _ = case lists:any(fun(#txn{prepared = Prepared}) -> Prepared end, maps:values(Txns)) of
-        true -> txn_write(State, true);
-        false -> ok
-    end,
-    State.
-
-txn_write(State = #q{txns = Txns}, Sync) ->
+txn_write(State = #q{txns = Txns}) ->
     Prepared = [{TxnId, [mc:prepare(store, Msg) || #delivery{message = Msg} <- Posts],
                  [{Kind, DelFailed, mc:prepare(store, Msg)} || {Kind, DelFailed, Msg} <- Detached]}
                 || TxnId := #txn{prepared = true, posts = Posts, detached = Detached} <- Txns],
-    File = txn_file(State),
+    File = txn_file(qname(State)),
     Result = case Prepared of
                  [] ->
                      case file:delete(File) of
@@ -1512,8 +1516,8 @@ txn_write(State = #q{txns = Txns}, Sync) ->
                  _ ->
                      case filelib:ensure_dir(File) of
                          ok ->
-                             txn_write_file(File, term_to_binary({?TXN_FILE_VERSION, Prepared}),
-                                            Sync);
+                             rabbit_file:write_file(
+                               File, term_to_binary({?TXN_FILE_VERSION, Prepared}));
                          Err ->
                              Err
                      end
@@ -1527,31 +1531,41 @@ txn_write(State = #q{txns = Txns}, Sync) ->
             Error
     end.
 
-txn_write_file(File, Bin, true) ->
-    rabbit_file:write_file(File, Bin);
-txn_write_file(File, Bin, false) ->
-    Tmp = File ++ ".tmp",
-    case file:write_file(Tmp, Bin) of
-        ok -> file:rename(Tmp, File);
-        Err -> Err
-    end.
-
 %% Not in the directory of the queue, which the backing queue deletes, for
 %% example when the queue is purged.
-txn_file(State) ->
-    #resource{virtual_host = VHost} = QName = qname(State),
+txn_file(#resource{virtual_host = VHost} = QName) ->
     VHostDir = rabbit_vhost:msg_store_dir_path(VHost),
     QueueDir = rabbit_classic_queue_index_v2:queue_dir(VHostDir, QName),
-    filename:join([VHostDir, "txns", filename:basename(QueueDir)]).
+    filename:join(txn_dir(VHost), filename:basename(QueueDir)).
+
+txn_dir(VHost) ->
+    filename:join(rabbit_vhost:msg_store_dir_path(VHost), "txns").
 
 txn_delete_file(State) ->
     case txn_supported(State) of
-        true ->
-            case file:delete(txn_file(State)) of
-                {error, enoent} -> ok;
-                Res -> Res
-            end;
-        false ->
+        true -> delete_txn_file(qname(State));
+        false -> ok
+    end.
+
+-spec delete_txn_file(rabbit_amqqueue:name()) -> ok | {error, file:posix()}.
+delete_txn_file(QName) ->
+    case file:delete(txn_file(QName)) of
+        {error, enoent} -> ok;
+        Res -> Res
+    end.
+
+%% Deletes the files of the queues that the virtual host does not recover,
+%% such as non-durable queues, which do not survive a restart.
+-spec delete_unknown_txn_files(vhost:name(), [rabbit_amqqueue:name()]) -> ok.
+delete_unknown_txn_files(VHost, QNames) ->
+    Dir = txn_dir(VHost),
+    case file:list_dir(Dir) of
+        {ok, Files} ->
+            Known = [filename:basename(txn_file(QName)) || QName <- QNames],
+            Unknown = ordsets:subtract(ordsets:from_list(Files), ordsets:from_list(Known)),
+            _ = rabbit_file:recursive_delete([filename:join(Dir, F) || F <- Unknown]),
+            ok;
+        {error, _} ->
             ok
     end.
 
@@ -1563,7 +1577,7 @@ txn_read(new, State) ->
     {ok, []};
 txn_read(_Recover, State) ->
     case txn_supported(State) of
-        true -> txn_read_file(txn_file(State));
+        true -> txn_read_file(txn_file(qname(State)));
         false -> {ok, []}
     end.
 
@@ -1611,7 +1625,7 @@ txn_recovery_failed(Reason, State = #q{q = Q}) ->
     ?LOG_ERROR("~ts cannot start: failed to read prepared transactions from ~ts: ~tp. "
                "Restore the file, or move it away to discard the prepared transactions, "
                "and restart the node",
-               [rabbit_misc:rs(qname(State)), txn_file(State), Reason]),
+               [rabbit_misc:rs(qname(State)), txn_file(qname(State)), Reason]),
     _ = rabbit_amqqueue:store_queue(amqqueue:set_state(Q, crashed)),
     {stop, {txn_recovery_failed, Reason}, {error, txn_recovery_failed}, State}.
 
@@ -1736,7 +1750,8 @@ txn_resolve(State = #q{txns = Txns, txn_prepared_asked_at = AskedAt}) ->
                                             end}
     end.
 
-txn_ensure_timer(State = #q{txns = Txns}) when map_size(Txns) =:= 0 ->
+txn_ensure_timer(State = #q{txns = Txns, txn_file_stale = false})
+  when map_size(Txns) =:= 0 ->
     State;
 txn_ensure_timer(State) ->
     rabbit_misc:ensure_timer(State, #q.txn_timer_ref, ?TXN_TICK_INTERVAL, txn_tick).
@@ -2430,7 +2445,7 @@ handle_info({'DOWN', MRef, process, _Pid, _Reason},
     noreply(State#q{txn_resolver = undefined});
 
 handle_info(txn_tick, State0) ->
-    State = txn_resolve(State0#q{txn_timer_ref = undefined}),
+    State = txn_resolve(txn_store_if_stale(State0#q{txn_timer_ref = undefined})),
     noreply(txn_ensure_timer(State));
 
 handle_info({'DOWN', _MonitorRef, process, DownPid, _Reason}, State0) ->
