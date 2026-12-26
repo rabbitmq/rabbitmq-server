@@ -4561,19 +4561,16 @@ is_below(Val, Num) when is_integer(Val) andalso is_integer(Num) ->
 
 -spec make_enqueue(option(pid()), option(msg_seqno()), raw_msg()) ->
     protocol().
-make_enqueue(undefined, undefined, Msg) ->
-    %% need to keep this old version for untracked enqueues
-    #enqueue{msg = Msg};
 make_enqueue(Pid, Seq, Msg)
-  when is_pid(Pid) andalso
-       is_integer(Seq) ->
+  when (Pid == undefined andalso Seq == undefined) orelse
+       (is_pid(Pid) andalso is_integer(Seq)) ->
     #?ENQ_V2{seq = Seq,
              msg = Msg,
              size = ?SIZE(Msg)}.
 
+-spec make_enqueue_old(option(pid()), option(msg_seqno()), raw_msg()) ->
+    protocol().
 make_enqueue_old(Pid, Seq, Msg) ->
-    %% we just use this version of the prop test,
-    %% TODO: refactor prop test
     #enqueue{msg = Msg,
              seq = Seq,
              pid = Pid}.
