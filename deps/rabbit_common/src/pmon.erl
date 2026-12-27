@@ -91,6 +91,6 @@ is_empty(#state{monitors = M}) -> maps:size(M) == 0.
 %% message, so we always return true here - but that's OK, it's just
 %% an optimisation.
 node_alive_shortcut(P) when is_pid(P) ->
-    lists:member(node(P), [node() | nodes()]);
+    lists:member(node(P), [node() | nodes(connected)]);
 node_alive_shortcut({_Name, _Node}) ->
     true.
