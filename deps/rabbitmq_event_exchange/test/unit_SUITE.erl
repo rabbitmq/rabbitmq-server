@@ -13,8 +13,47 @@
 -compile(export_all).
 
 all() -> [ encoding,
+           connection_client_properties,
+           client_properties_table,
            parameter_set_value_is_dropped,
            parameter_set_value_is_included_when_enabled ].
+
+connection_client_properties(_) ->
+    Prefix = <<"012345678901234567890123">>,
+    [check_client_properties(Type, Id)
+     || Type <- [connection_created, connection_closed],
+        Id <- [Prefix, <<Prefix/binary, "a">>, <<Prefix/binary, "b">>,
+               binary:copy(Prefix, 8), <<Prefix/binary, "東京"/utf8>>]],
+    ok.
+
+check_client_properties(Type, Id) ->
+    UserProperty = {user_property, table, [{<<"key">>, longstr, binary:copy(<<"x">>, 256)}]},
+    Property = {client_id, longstr, Id},
+    Props = rabbit_exchange_type_event:event_props(
+              Type, [{client_properties, [UserProperty, Property]}, {other, [Property]}]),
+    Full = unicode:characters_to_binary(io_lib:format("{client_id,longstr,~0tp}", [Id])),
+    ?assertEqual([{<<"client_properties">>, array, [{longstr, Full}]}],
+                 rabbit_exchange_type_event:fmt_proplist([{client_properties, [Property]}])),
+    Table = unicode:characters_to_binary(rabbit_misc:format_term(UserProperty)),
+    Bounded = unicode:characters_to_binary(rabbit_misc:format_term(Property)),
+    ?assertEqual([{<<"other">>, array, [{longstr, Bounded}]},
+                  {<<"client_properties">>, array, [{longstr, Table}, {longstr, Full}]}],
+                 rabbit_exchange_type_event:fmt_proplist(Props)),
+    ?assertEqual([{{symbol, <<"x-opt-client-properties">>},
+                   {list, [{utf8, Table}, {utf8, Full}]}},
+                  {{symbol, <<"x-opt-other">>}, {list, [{utf8, Bounded}]}}],
+                 rabbit_exchange_type_event:props_to_message_annotations(Props)).
+
+client_properties_table(_) ->
+    Name = <<"0123456789012345678901234">>,
+    Property = {<<"name">>, longstr, Name},
+    Props = [{client_properties, [Property]}],
+    Bounded = unicode:characters_to_binary(rabbit_misc:format_term(Property)),
+    ?assertEqual([{<<"client_properties">>, array, [{longstr, Bounded}]}],
+                 rabbit_exchange_type_event:fmt_proplist(Props)),
+    ?assertEqual([{{symbol, <<"x-opt-client-properties">>},
+                   {map, [{{symbol, <<"name">>}, {utf8, Name}}]}}],
+                 rabbit_exchange_type_event:props_to_message_annotations(Props)).
 
 parameter_set_value_is_dropped(_) ->
     Props = [{name, <<"p">>},

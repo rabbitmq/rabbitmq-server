@@ -21,7 +21,7 @@
          terminate/2, code_change/3]).
 -export([info/1, info/2]).
 
--export([fmt_proplist/1, event_props/2]). %% testing
+-export([fmt_proplist/1, event_props/2, props_to_message_annotations/1]). %% testing
 
 -define(APP_NAME, rabbitmq_event_exchange).
 
@@ -254,6 +254,10 @@ props_to_message_annotations(Props) ->
                        Ann0 = {to_message_annotation_key(K), {utf8, Name}},
                        Ann1 = {{symbol, <<"x-opt-vhost">>}, {utf8, Vhost}},
                        [Ann0, Ann1 | Acc];
+                  ({client_properties = K, [{Key, _, _} | _] = Values}, Acc) when is_atom(Key) ->
+                       Ann = {to_message_annotation_key(K),
+                              {list, [{utf8, fmt_client_property(V)} || V <- Values]}},
+                       [Ann | Acc];
                   ({K, V}, Acc) ->
                        Ann = {to_message_annotation_key(K),
                               to_message_annotation_val(V)},
@@ -338,6 +342,8 @@ fmt(K, V) when is_integer(V) -> {K, long, V};
 fmt(K, V) when is_number(V)  -> {K, float, V};
 fmt(K, V) when is_binary(V)  -> {K, longstr, V};
 fmt(K, [{_, _}|_] = Vs)      -> {K, table, fmt_proplist(Vs)};
+fmt(<<"client_properties">> = K, [{_, _, _} | _] = Vs) ->
+    {K, array, [{longstr, fmt_client_property(V)} || V <- Vs]};
 fmt(K, Vs) when is_list(Vs)  -> {K, array, [fmt(V) || V <- Vs]};
 fmt(K, V) when is_pid(V)     -> {K, longstr, to_pid(V)};
 fmt(K, V)                    -> {K, longstr, fmt_other(V)}.
@@ -353,6 +359,11 @@ fmt([{_, _}|_] = Vs)      -> {table, fmt_proplist(Vs)};
 fmt(Vs) when is_list(Vs)  -> {array, [fmt(V) || V <- Vs]};
 fmt(V) when is_pid(V)     -> {longstr, to_pid(V)};
 fmt(V)                    -> {longstr, fmt_other(V)}.
+
+fmt_client_property({client_id, longstr, Id} = V) when is_binary(Id) ->
+    unicode:characters_to_binary(io_lib:format("~0tp", [V]));
+fmt_client_property(V) ->
+    fmt_other(V).
 
 fmt_other(V) ->
     unicode:characters_to_binary(rabbit_misc:format_term(V)).
