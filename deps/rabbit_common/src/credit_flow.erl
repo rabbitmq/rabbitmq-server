@@ -189,7 +189,7 @@ block(From) ->
 
 unblock(From) ->
     ?TRACE_UNBLOCKED(self(), From),
-    ?UPDATE(credit_blocked, [], Blocks, Blocks -- [From]),
+    ?UPDATE(credit_blocked, [], Blocks, [B || B <- Blocks, B =/= From]),
     case blocked() of
         false ->
             case erase(credit_deferred) of
