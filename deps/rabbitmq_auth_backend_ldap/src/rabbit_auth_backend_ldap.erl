@@ -87,7 +87,7 @@ user_login_authentication(Username, AuthProps) when is_list(AuthProps) ->
         PW ->
             ?L("CHECK: login for ~ts", [Username]),
             R = case dn_lookup_when() of
-                    prebind -> case username_to_dn_prebind(Username, PW) of
+                    prebind -> case username_to_dn_prebind(Username) of
                                    UserDN when is_list(UserDN) ->
                                        with_ldap({ok, {UserDN, PW}},
                                                  login_fun(Username, UserDN, PW, AuthProps));
@@ -927,7 +927,7 @@ do_login(Username, PrebindUserDN, Password, LDAP) ->
     do_login(Username, PrebindUserDN, Password, <<>>, LDAP).
 
 do_login(Username, unknown, Password, VHost, LDAP) ->
-    case username_to_dn(Username, Password, LDAP, dn_lookup_when()) of
+    case username_to_dn(Username, LDAP, dn_lookup_when()) of
         UserDN when is_list(UserDN) -> do_login1(Username, UserDN, Password, VHost, LDAP);
         Refused                     -> Refused
     end;
@@ -979,18 +979,15 @@ dn_lookup_when() ->
             prebind
     end.
 
-username_to_dn_prebind(Username, Password) ->
+username_to_dn_prebind(Username) ->
     with_ldap({ok, env(dn_lookup_bind)},
-              fun (LDAP) -> dn_lookup(Username, Password, LDAP, prebind) end).
+              fun (LDAP) -> dn_lookup(Username, LDAP, prebind) end).
 
-username_to_dn(Username, Password, LDAP, postbind) ->
-    dn_lookup(Username, Password, LDAP, postbind);
-username_to_dn(Username, Password, _LDAP, prebind) ->
-    username_to_dn_prebind(Username, Password);
-username_to_dn(Username, _Password, _LDAP, _When) ->
-    escaped_user_dn(Username).
+username_to_dn(Username, LDAP,  postbind) -> dn_lookup(Username, LDAP, postbind);
+username_to_dn(Username, _LDAP, prebind)  -> username_to_dn_prebind(Username);
+username_to_dn(Username, _LDAP, _When)    -> escaped_user_dn(Username).
 
-dn_lookup(Username, Password, LDAP, When) ->
+dn_lookup(Username, LDAP, When) ->
     Filled = fill_user_dn_pattern(Username),
     case dn_search(LDAP, get_expected_env_str(dn_lookup_attribute, none), Filled, any) of
         {ok, DN} ->
@@ -999,7 +996,7 @@ dn_lookup(Username, Password, LDAP, When) ->
         not_found ->
             ?L1("DN lookup: no entry for ~ts", [Filled]),
             case When =:= prebind orelse env(user_bind_pattern) =:= none of
-                true  -> try_ad_lookups(ad_lookups(Filled, Password), Username, LDAP);
+                true  -> ad_lookup(Filled, Username, LDAP);
                 false -> dn_lookup_refused(Username)
             end;
         {not_unique, DNs} ->
@@ -1033,24 +1030,26 @@ dn_search(LDAP, Attribute, Value, Domain) ->
     end.
 
 %% Active Directory also accepts `DOMAIN\user` and `user@domain` as bind names.
-try_ad_lookups([], Username, LDAP) ->
-    existing_user_dn(Username, LDAP);
-try_ad_lookups([{Attribute, Value, Domain} | Rest], Username, LDAP) ->
-    case dn_search(LDAP, Attribute, Value, Domain) of
-        {ok, DN} ->
-            ?L1("DN lookup: ~ts -> ~ts", [Username, DN]),
-            DN;
-        not_found ->
-            try_ad_lookups(Rest, Username, LDAP);
-        {not_unique, DNs} ->
-            log_not_unique(Value, DNs),
-            dn_lookup_not_unique(Username);
-        {error, _} = E ->
-            E
+ad_lookup(Filled, Username, LDAP) ->
+    case ad_search(list_to_binary(Filled)) of
+        {Attribute, Value, Domain} ->
+            case dn_search(LDAP, Attribute, Value, Domain) of
+                {ok, DN} ->
+                    ?L1("DN lookup: ~ts -> ~ts", [Username, DN]),
+                    DN;
+                not_found ->
+                    existing_user_dn(Username, LDAP);
+                {not_unique, DNs} ->
+                    log_not_unique(Value, DNs),
+                    dn_lookup_not_unique(Username);
+                {error, _} = E ->
+                    E
+            end;
+        none ->
+            existing_user_dn(Username, LDAP)
     end.
 
-ad_lookups(Filled, Password) ->
-    Name = list_to_binary(Filled),
+ad_search(Name) ->
     IsAD = is_binary(unicode:characters_to_binary(Name)) andalso
         string:equal(get_expected_env_str(dn_lookup_attribute, none),
                      "sAMAccountName", true),
@@ -1058,12 +1057,11 @@ ad_lookups(Filled, Password) ->
           rabbit_auth_backend_ldap_util:get_active_directory_args(Name),
           string:split(Name, "@", trailing)} of
         {true, [{ad_domain, Domain}, {ad_user, User}], _} ->
-            [{"sAMAccountName", User, {principal_name, Domain}}];
+            {"sAMAccountName", User, {principal_name, Domain}};
         {true, [], [User, DNSDomain]} when User =/= <<>>, DNSDomain =/= <<>> ->
-            [{"userPrincipalName", Name, any} |
-             [{"sAMAccountName", User, {dns_domain, DNSDomain}} || Password =/= none]];
+            {"userPrincipalName", Name, any};
         _ ->
-            []
+            none
     end.
 
 domain_attributes({principal_name, _}) -> ["msDS-PrincipalName"];
@@ -1086,24 +1084,12 @@ in_domain({principal_name, Domain}, #eldap_entry{attributes = Attrs}) ->
                           end;
                  (_) ->
                       false
-              end, Attrs);
-in_domain({dns_domain, DNSDomain}, #eldap_entry{object_name = DN}) ->
-    case eldap:parse_dn(DN) of
-        {ok, RDNs} -> string:equal(dc_suffix(RDNs), DNSDomain, true);
-        _          -> false
-    end.
+              end, Attrs).
 
 %% NetBIOS domain names are ASCII, and Unicode case folding would also match
 %% other characters, such as U+017F for `s`.
 ascii_lowercase(Bin) ->
     << <<(if C >= $A, C =< $Z -> C + 32; true -> C end)>> || <<C>> <= Bin >>.
-
-dc_suffix(RDNs) ->
-    DCs = lists:takewhile(
-            fun([{attribute_type_and_value, Type, _}]) -> string:equal(Type, "dc", true);
-               (_)                                     -> false
-            end, lists:reverse(RDNs)),
-    iolist_to_binary(lists:join(".", [V || [{_, _, V}] <- lists:reverse(DCs)])).
 
 existing_user_dn(Username, LDAP) ->
     case search(LDAP,
