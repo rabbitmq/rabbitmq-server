@@ -26,8 +26,11 @@ defmodule RabbitMQ.CLI.Ctl.Commands.SetDiskFreeLimitCommand do
 
   def validate([limit], _) do
     case Integer.parse(limit) do
-      {_, ""} ->
+      {val, ""} when val >= 0 ->
         :ok
+
+      {_, ""} ->
+        {:validation_failure, :bad_argument}
 
       {limit_val, units} ->
         case memory_unit_absolute(limit_val, units) do
