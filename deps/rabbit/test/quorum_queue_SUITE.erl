@@ -460,10 +460,6 @@ init_per_testcase(Testcase, Config) ->
                               add_member_with_leftover_member]) andalso
       not rabbit_ct_broker_helpers:is_feature_flag_enabled(
             Config, track_qq_members_uids)),
-    NoRabbitMQ500 = (
-      Testcase =:= policy_repair_delivery_limit andalso
-      not rabbit_ct_broker_helpers:is_feature_flag_enabled(
-            Config, 'rabbitmq_5.0.0')),
     case Testcase of
         leader_locator_balanced_random_maintenance when IsMixed ->
             {skip, "leader_locator_balanced_random_maintenance isn't mixed "
@@ -477,6 +473,8 @@ init_per_testcase(Testcase, Config) ->
         queue_length_limit_policy_reject_publish_to_drop_head when IsMixed ->
             {skip, "queue_length_limit_policy_reject_publish_to_drop_head "
              "needs quorum queue machine version 10"};
+        policy_repair_delivery_limit when IsMixed ->
+            {skip, "older nodes may not repair an outdated delivery-limit"};
         leadership_takeover when not SameKhepriMacVers ->
             {skip, "leadership_takeover will fail with a mix of Khepri state "
              "machine versions"};
@@ -484,8 +482,6 @@ init_per_testcase(Testcase, Config) ->
             {skip, "requires the quorum_queue_deleting_state feature flag"};
         _ when NoUIds ->
             {skip, "requires the track_qq_members_uids feature flag"};
-        _ when NoRabbitMQ500 ->
-            {skip, "requires the rabbitmq_5.0.0 feature flag"};
         _ ->
             Config1 = rabbit_ct_helpers:testcase_started(Config, Testcase),
             rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, delete_queues, []),
