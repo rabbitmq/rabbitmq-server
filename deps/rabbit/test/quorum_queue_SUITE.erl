@@ -433,31 +433,6 @@ init_per_testcase(Testcase, Config) ->
             {skip, "reclaim_memory_with_wrong_queue_type isn't mixed versions compatible"};
         peek_with_wrong_queue_type when IsMixed ->
             {skip, "peek_with_wrong_queue_type isn't mixed versions compatible"};
-<<<<<<< HEAD
-=======
-        decorator_added_to_idle_queue_is_notified when IsMixed ->
-            {skip, "decorator_added_to_idle_queue_is_notified isn't mixed versions compatible"};
-<<<<<<< HEAD
-=======
-        single_active_cancel_and_consume_with_same_tag when IsMixed ->
-            {skip, "single_active_cancel_and_consume_with_same_tag needs "
-             "quorum queue machine version 10"};
-        queue_length_limit_policy_reject_publish_to_drop_head when IsMixed ->
-            {skip, "queue_length_limit_policy_reject_publish_to_drop_head "
-             "needs quorum queue machine version 10"};
-        policy_repair_delivery_limit when IsMixed ->
-            {skip, "older nodes may not repair an outdated delivery-limit"};
-        leadership_takeover when not SameKhepriMacVers ->
-            {skip, "leadership_takeover will fail with a mix of Khepri state "
-             "machine versions"};
-        _ when NoDeletingState ->
-            {skip, "requires the quorum_queue_deleting_state feature flag"};
-        _ when NoUIds ->
-            {skip, "requires the track_qq_members_uids feature flag"};
->>>>>>> a5a9019 (Skip a test that's not mixed version cluster-compatible)
->>>>>>> 7918705 (Skip a test that's not mixed version cluster-compatible)
-=======
->>>>>>> 2136584 (Resolve conflicts #18953 #18954)
         _ ->
             Config1 = rabbit_ct_helpers:testcase_started(Config, Testcase),
             rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, delete_queues, []),
