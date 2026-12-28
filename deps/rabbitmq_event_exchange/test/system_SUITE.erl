@@ -320,7 +320,9 @@ audit_channel(Config) ->
 audit_connection(Config) ->
     Ch = declare_event_queue(Config, <<"connection.*">>),
 
-    Conn = rabbit_ct_client_helpers:open_unmanaged_connection(Config),
+    ConnName = <<"orders-service-7f9c4d5b8-x2kqp">>,
+    Port = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_amqp),
+    {ok, Conn} = amqp_connection:start(#amqp_params_network{port = Port}, ConnName),
     receive_user_in_event(<<"connection.created">>, Config),
 
     %% Username is not available in connection_close
@@ -328,9 +330,13 @@ audit_connection(Config) ->
     Headers = receive_event(<<"connection.closed">>, user_key(Config), undefined),
     case group_name(Config) of
         amqp_0_9_1 ->
-            ?assert(lists:keymember(<<"client_properties">>, 1, Headers));
+            {array, ClientProps} = rabbit_misc:table_lookup(Headers, <<"client_properties">>),
+            Expected = <<"{<<\"connection_name\">>,longstr,<<\"", ConnName/binary, "\">>}">>,
+            ?assert(lists:member({longstr, Expected}, ClientProps));
         amqp_1_0 ->
             {table, ClientProps} = rabbit_misc:table_lookup(Headers, <<"x-opt-client-properties">>),
+            ?assertEqual({longstr, ConnName},
+                         rabbit_misc:table_lookup(ClientProps, <<"connection_name">>)),
             ?assertEqual({longstr, <<"Erlang">>},
                          rabbit_misc:table_lookup(ClientProps, <<"platform">>)),
             {table, Caps} = rabbit_misc:table_lookup(ClientProps, <<"capabilities">>),

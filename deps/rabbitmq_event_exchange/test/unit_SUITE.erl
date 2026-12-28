@@ -13,8 +13,52 @@
 -compile(export_all).
 
 all() -> [ encoding,
+           mqtt_client_properties_are_not_truncated,
+           amqp091_client_properties_are_not_truncated,
            parameter_set_value_is_dropped,
            parameter_set_value_is_included_when_enabled ].
+
+mqtt_client_properties_are_not_truncated(_) ->
+    UserProperty = {user_property, table,
+                    [{<<"device-model">>, longstr, <<"thermostat-v2">>},
+                     {<<"firmware-version">>, longstr, <<"2.4.1">>}]},
+    ClientId = {client_id, longstr,
+                <<"urn:uuid:52baad43-112c-4f6e-9a3b-0123456789ab">>},
+    Expected = [<<"{user_property,table,"
+                  "[{<<\"device-model\">>,longstr,<<\"thermostat-v2\">>},"
+                  "{<<\"firmware-version\">>,longstr,<<\"2.4.1\">>}]}">>,
+                <<"{client_id,longstr,"
+                  "<<\"urn:uuid:52baad43-112c-4f6e-9a3b-0123456789ab\">>}">>],
+    Props = [UserProperty, ClientId],
+    ?assertEqual(Expected, client_properties_header(Props)),
+    ?assertEqual({list, [{utf8, V} || V <- Expected]},
+                 rabbit_exchange_type_event:to_message_annotation_val(Props)).
+
+amqp091_client_properties_are_not_truncated(_) ->
+    Props = [{<<"product">>, longstr, <<"RabbitMQ">>},
+             {<<"platform">>, longstr, <<"Erlang/OTP 27">>},
+             {<<"capabilities">>, table,
+              [{<<"publisher_confirms">>, bool, true},
+               {<<"consumer_cancel_notify">>, bool, true},
+               {<<"connection.blocked">>, bool, true},
+               {<<"authentication_failure_close">>, bool, true}]},
+             {<<"connection_name">>, longstr, <<"orders-service-7f9c4d5b8-x2kqp">>}],
+    ?assertEqual(
+       [<<"{<<\"product\">>,longstr,<<\"RabbitMQ\">>}">>,
+        <<"{<<\"platform\">>,longstr,<<\"Erlang/OTP 27\">>}">>,
+        <<"{<<\"capabilities\">>,table,"
+          "[{<<\"publisher_confirms\">>,bool,true},"
+          "{<<\"consumer_cancel_notify\">>,bool,true},"
+          "{<<\"connection.blocked\">>,bool,true},"
+          "{<<\"authentication_failure_close\">>,bool,true}]}">>,
+        <<"{<<\"connection_name\">>,longstr,"
+          "<<\"orders-service-7f9c4d5b8-x2kqp\">>}">>],
+       client_properties_header(Props)).
+
+client_properties_header(Props) ->
+    [{<<"client_properties">>, array, Vals}] =
+        rabbit_exchange_type_event:fmt_proplist([{client_properties, Props}]),
+    [V || {longstr, V} <- Vals].
 
 parameter_set_value_is_dropped(_) ->
     Props = [{name, <<"p">>},
