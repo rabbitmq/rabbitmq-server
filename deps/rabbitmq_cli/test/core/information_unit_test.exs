@@ -44,4 +44,12 @@ defmodule InformationUnitTest do
     assert IU.convert(97_893_000_000, "gb") == 97.893
     assert IU.convert(978_930_000_000, "gb") == 978.93
   end
+
+  test "conversion to binary units" do
+    assert IU.convert(1024, "ki") == 1.0
+    assert IU.convert(1_048_576, "mib") == 1.0
+    assert IU.convert(1_073_741_824, "gi") == 1.0
+    assert IU.convert(1_073_741_824, "GiB") == 1.0
+    assert IU.convert(1_099_511_627_776, "tib") == 1.0
+  end
 end
