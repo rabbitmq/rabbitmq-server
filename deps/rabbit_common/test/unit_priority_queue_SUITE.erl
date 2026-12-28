@@ -14,7 +14,8 @@
 all() ->
     [
         member,
-        member_priority_queue
+        member_priority_queue,
+        join_infinity
     ].
 
 member(_Config) ->
@@ -32,3 +33,13 @@ member_priority_queue(_Config) ->
     ?assert(priority_queue:member(50, Q)),
     ?assertNot(priority_queue:member(200, Q)),
     ok.
+
+join_infinity(_Config) ->
+    A = priority_queue:from_list([{1, a}, {0, b}]),
+    B = priority_queue:from_list([{infinity, c}, {0, d}]),
+    ?assertEqual([c, a, b, d], to_values(priority_queue:join(A, B))),
+    ?assertEqual([c, a, d, b], to_values(priority_queue:join(B, A))),
+    ok.
+
+to_values(Q) ->
+    [V || {_P, V} <- priority_queue:to_list(Q)].
