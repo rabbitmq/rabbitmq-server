@@ -21,7 +21,7 @@
          terminate/2, code_change/3]).
 -export([info/1, info/2]).
 
--export([fmt_proplist/1, event_props/2]). %% testing
+-export([fmt_proplist/1, event_props/2, to_message_annotation_val/1]). %% testing
 
 -define(APP_NAME, rabbitmq_event_exchange).
 
@@ -355,7 +355,10 @@ fmt(V) when is_pid(V)     -> {longstr, to_pid(V)};
 fmt(V)                    -> {longstr, fmt_other(V)}.
 
 fmt_other(V) ->
-    unicode:characters_to_binary(rabbit_misc:format_term(V)).
+    %% `rabbit_misc:format_term/1` limits depth, which truncates binaries
+    %% nested in client properties. rabbitmq/rabbitmq-server#18949.
+    unicode:characters_to_binary(
+      io_lib:format("~0tp", [V], [{chars_limit, ?FORMAT_CHARS_LIMIT}])).
 
 to_binary(Val) when is_atom(Val) ->
     atom_to_binary(Val);
