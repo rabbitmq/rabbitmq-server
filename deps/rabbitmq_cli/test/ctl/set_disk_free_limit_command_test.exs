@@ -37,6 +37,12 @@ defmodule SetDiskFreeLimitCommandTest do
     {:ok, opts: %{node: get_rabbit_hostname()}}
   end
 
+  test "validate: a negative absolute limit returns a bad argument", context do
+    assert @command.validate(["-1"], context[:opts]) == {:validation_failure, :bad_argument}
+    assert @command.validate(["-1GB"], context[:opts]) == {:validation_failure, :bad_argument}
+    assert @command.validate(["0"], context[:opts]) == :ok
+  end
+
   test "validate: an invalid number of arguments results in arg count errors" do
     assert @command.validate([], %{}) == {:validation_failure, :not_enough_args}
     assert @command.validate(["too", "many"], %{}) == {:validation_failure, :too_many_args}

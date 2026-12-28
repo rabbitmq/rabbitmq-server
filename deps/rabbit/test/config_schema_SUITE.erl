@@ -7,11 +7,14 @@
 
 -module(config_schema_SUITE).
 
+-include_lib("eunit/include/eunit.hrl").
+
 -compile(export_all).
 
 all() ->
     [
-        run_snippets
+        run_snippets,
+        information_unit_validation
     ].
 
 %% -------------------------------------------------------------------
@@ -39,3 +42,22 @@ end_per_testcase(Testcase, Config) ->
 
 run_snippets(Config) ->
     rabbit_ct_config_schema:run_snippets(Config).
+
+information_unit_validation(_Config) ->
+    Schema = cuttlefish_schema:files(
+               [filename:join(code:priv_dir(rabbit), "schema/rabbit.schema")]),
+    Keys = [["disk_free_limit", "absolute"],
+            ["vm_memory_high_watermark", "absolute"],
+            ["total_memory_available_override_value"]],
+    [?assertNotMatch({error, _, _},
+                     cuttlefish_generator:map(Schema, [{Key, Value}]),
+                     {Key, Value})
+     || Key <- Keys, Value <- ["512KiB", "2t", "2Ti", "1pi", " 2GB"]],
+    [?assertMatch({error, validation, _},
+                  cuttlefish_generator:map(Schema, [{Key, Value}]),
+                  {Key, Value})
+     || Key <- Keys, Value <- ["10xkb", "10bytes", "abc", "1.5GB", "-1GB", "-1", "10ГБ"]],
+    ?assertMatch({error, validation, _},
+                 cuttlefish_generator:map(Schema, [{["disk_free_limit", "relative"], -1.0}])),
+    ?assertNotMatch({error, _, _},
+                    cuttlefish_generator:map(Schema, [{["disk_free_limit", "relative"], 1.5}])).
