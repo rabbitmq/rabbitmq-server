@@ -29,10 +29,14 @@ defmodule RabbitMQ.CLI.Ctl.Commands.SetVmMemoryHighWatermarkCommand do
       :error ->
         {:validation_failure, :bad_argument}
 
-      {_, rest} ->
-        case Enum.member?(memory_units(), rest) do
-          true ->
+      {num, rest} ->
+        case valid_memory_unit?(rest) do
+          true when num >= 0 ->
             :ok
+
+          true ->
+            {:validation_failure,
+             {:bad_argument, "The threshold should be greater than or equal to 0."}}
 
           false ->
             case Float.parse(arg) do
@@ -76,7 +80,7 @@ defmodule RabbitMQ.CLI.Ctl.Commands.SetVmMemoryHighWatermarkCommand do
   def run(["absolute", arg], opts) do
     case Integer.parse(arg) do
       {num, rest} ->
-        valid_units = rest in memory_units()
+        valid_units = valid_memory_unit?(rest)
         set_vm_memory_high_watermark_absolute({num, rest}, valid_units, opts)
     end
   end
@@ -133,7 +137,7 @@ defmodule RabbitMQ.CLI.Ctl.Commands.SetVmMemoryHighWatermarkCommand do
   #
 
   defp set_vm_memory_high_watermark_absolute({num, rest}, true, %{node: node_name})
-       when num > 0 do
+       when num >= 0 do
     val = memory_unit_absolute(num, rest)
 
     :rabbit_misc.rpc_call(
