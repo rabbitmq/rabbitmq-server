@@ -424,6 +424,8 @@ init_per_testcase(Testcase, Config) ->
         leader_health_check_node_without_replica when IsMixed ->
             {skip, "leader_health_check_node_without_replica isn't mixed "
              "versions compatible"};
+        policy_repair_delivery_limit when IsMixed ->
+            {skip, "older nodes may not repair an outdated delivery-limit"};
         leadership_takeover when not SameKhepriMacVers ->
             {skip, "leadership_takeover will fail with a mix of Khepri state "
              "machine versions"};
