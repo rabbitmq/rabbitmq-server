@@ -2928,12 +2928,11 @@ end}.
     end
 }.
 
-{mapping, "stream.read_ahead", "rabbit.stream_read_ahead",
-    [{datatype, [boolean, integer, string]}]}.
-
-{mapping, "stream.read_ahead_limit", "rabbit.stream_read_ahead_limit", [
-    {datatype, [integer, string]},
-    {validators, ["is_supported_information_unit"]}
+%% `stream.read_ahead_limit` is accepted because `4.3.x` and `4.4.x` ship it.
+{mapping, "stream.read_ahead", "rabbit.stream_read_ahead", [
+    {datatype, [boolean, integer, string]},
+    {validators, ["is_stream_read_ahead"]},
+    {aliases, ["stream.read_ahead_limit"]}
 ]}.
 
 {mapping, "cluster_tags.$tag", "rabbit.cluster_tags", [
@@ -3265,6 +3264,15 @@ end}.
 
 {validator, "is_supported_information_unit", "supported formats: 500MB, 500MiB, 10GB, 10GiB, 2TB, 2TiB, 10000000000",
  fun(S) ->
+    case rabbit_resource_monitor_misc:parse_information_unit(S) of
+        {ok, _} -> true;
+        {error, parse_error} -> false
+    end
+ end}.
+
+{validator, "is_stream_read_ahead", "supported values: true, false, or a size such as 4096, 64KiB or 1MB",
+ fun(B) when is_boolean(B) -> true;
+    (S) ->
     case rabbit_resource_monitor_misc:parse_information_unit(S) of
         {ok, _} -> true;
         {error, parse_error} -> false
