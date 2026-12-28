@@ -165,24 +165,22 @@ handle_call({set_max_check_interval, MaxInterval}, _From, State) ->
     {reply, ok, set_max_check_interval(MaxInterval, State)};
 
 handle_call({set_enabled, _Enabled = true}, _From, State = #state{enabled = true}) ->
-    _ = start_timer(set_disk_limits(State, State#state.limit)),
+    State1 = start_timer(set_disk_limits(cancel_timer(State), State#state.limit)),
     ?LOG_INFO("Free disk space monitor was already enabled"),
-    {reply, ok, State#state{enabled = true}};
+    {reply, ok, State1#state{enabled = true}};
 
 handle_call({set_enabled, _Enabled = true}, _From, State = #state{enabled = false}) ->
-  _ = start_timer(set_disk_limits(State, State#state.limit)),
+  State1 = start_timer(set_disk_limits(cancel_timer(State), State#state.limit)),
   ?LOG_INFO("Free disk space monitor was manually enabled"),
-  {reply, ok, State#state{enabled = true}};
+  {reply, ok, State1#state{enabled = true}};
 
 handle_call({set_enabled, _Enabled = false}, _From, State = #state{enabled = true}) ->
-    _ = erlang:cancel_timer(State#state.timer),
     ?LOG_INFO("Free disk space monitor was manually disabled"),
-    {reply, ok, State#state{enabled = false}};
+    {reply, ok, (cancel_timer(State))#state{enabled = false}};
 
 handle_call({set_enabled, _Enabled = false}, _From, State = #state{enabled = false}) ->
-  _ = erlang:cancel_timer(State#state.timer),
   ?LOG_INFO("Free disk space monitor was already disabled"),
-  {reply, ok, State#state{enabled = false}};
+  {reply, ok, (cancel_timer(State))#state{enabled = false}};
 
 handle_call(_Request, _From, State) ->
     {noreply, State}.
@@ -420,6 +418,12 @@ emit_update_info(StateStr, CurrentFree, Limit) ->
 
 start_timer(State) ->
     State#state{timer = erlang:send_after(interval(State), self(), update)}.
+
+cancel_timer(#state{timer = Timer} = State) when is_reference(Timer) ->
+    _ = erlang:cancel_timer(Timer),
+    State#state{timer = undefined};
+cancel_timer(State) ->
+    State.
 
 interval(#state{alarmed      = true,
                 max_interval = MaxInterval}) ->
