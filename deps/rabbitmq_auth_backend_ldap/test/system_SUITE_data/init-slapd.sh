@@ -42,6 +42,9 @@ case "$(uname -s)" in
         elif [ -d /usr/lib/ldap ]
         then
             readonly modulepath=/usr/lib/ldap
+        elif [ -d /usr/lib64/openldap ]
+        then
+            readonly modulepath=/usr/lib64/openldap
         fi
 
         if [ -d /etc/openldap/schema ]

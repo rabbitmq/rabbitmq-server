@@ -996,28 +996,107 @@ username_to_dn(Username, _LDAP, _When)    -> escaped_user_dn(Username).
 
 dn_lookup(Username, LDAP, When) ->
     Filled = fill_user_dn_pattern(Username),
-    DnLookupBase = get_expected_env_str(dn_lookup_base, none),
-    DnLookupAttribute = get_expected_env_str(dn_lookup_attribute, none),
-    case search(LDAP,
-                      [{base, DnLookupBase},
-                       {filter, eldap:equalityMatch(DnLookupAttribute, Filled)},
-                       {attributes, ["distinguishedName"]}]) of
-        {ok, {referral, Referrals}} ->
-            {error, {referrals_not_supported, Referrals}};
-        {ok, {eldap_search_result, [#eldap_entry{object_name = DN}], _Referrals, _Controls}}->
+    case dn_search(LDAP, get_expected_env_str(dn_lookup_attribute, none), Filled, any) of
+        {ok, DN} ->
             ?L1("DN lookup: ~ts -> ~ts", [Username, DN]),
             DN;
+        not_found ->
+            ?L1("DN lookup: no entry for ~ts", [Filled]),
+            case When =:= prebind orelse env(user_bind_pattern) =:= none of
+                true  -> ad_lookup(Filled, Username, LDAP);
+                false -> dn_lookup_refused(Username)
+            end;
+        {not_unique, DNs} ->
+            log_not_unique(Filled, DNs),
+            dn_lookup_not_unique(Username);
+        {error, _} = E ->
+            E
+    end.
+
+log_not_unique(Value, DNs) ->
+    ?LOG_WARNING("Searching for DN for ~ts, got back ~tp",
+                 [Value, DNs],
+                 #{domain => ?RMQLOG_DOMAIN_LDAP}).
+
+dn_search(LDAP, Attribute, Value, Domain) ->
+    case search(LDAP,
+                [{base, get_expected_env_str(dn_lookup_base, none)},
+                 {filter, eldap:equalityMatch(Attribute, rabbit_data_coercion:to_list(Value))},
+                 {attributes, ["distinguishedName" | domain_attributes(Domain)]}]) of
+        {ok, {referral, Referrals}} ->
+            {error, {referrals_not_supported, Referrals}};
         {ok, {eldap_search_result, Entries, _Referrals, _Controls}} ->
-            ?LOG_WARNING("Searching for DN for ~ts, got back ~tp",
-                         [Filled, Entries],
-                         #{domain => ?RMQLOG_DOMAIN_LDAP}),
-            case {Entries, When =:= prebind orelse env(user_bind_pattern) =:= none} of
-                {[], true} -> existing_user_dn(Username, LDAP);
-                _          -> dn_lookup_refused(Username)
+            case [DN || #eldap_entry{object_name = DN} = E <- Entries,
+                        in_domain(Domain, E)] of
+                [DN] -> {ok, DN};
+                []   -> not_found;
+                DNs  -> {not_unique, DNs}
             end;
         {error, _} = E ->
             E
     end.
+
+%% Active Directory also accepts `DOMAIN\user` and `user@domain` as bind names.
+ad_lookup(Filled, Username, LDAP) ->
+    case ad_search(list_to_binary(Filled)) of
+        {Attribute, Value, Domain} ->
+            case dn_search(LDAP, Attribute, Value, Domain) of
+                {ok, DN} ->
+                    ?L1("DN lookup: ~ts -> ~ts", [Username, DN]),
+                    DN;
+                not_found ->
+                    existing_user_dn(Username, LDAP);
+                {not_unique, DNs} ->
+                    log_not_unique(Value, DNs),
+                    dn_lookup_not_unique(Username);
+                {error, _} = E ->
+                    E
+            end;
+        none ->
+            existing_user_dn(Username, LDAP)
+    end.
+
+ad_search(Name) ->
+    IsAD = is_binary(unicode:characters_to_binary(Name)) andalso
+        string:equal(get_expected_env_str(dn_lookup_attribute, none),
+                     "sAMAccountName", true),
+    case {IsAD,
+          rabbit_auth_backend_ldap_util:get_active_directory_args(Name),
+          string:split(Name, "@", trailing)} of
+        {true, [{ad_domain, Domain}, {ad_user, User}], _} ->
+            {"sAMAccountName", User, {principal_name, Domain}};
+        {true, [], [User, DNSDomain]} when User =/= <<>>, DNSDomain =/= <<>> ->
+            {"userPrincipalName", Name, any};
+        _ ->
+            none
+    end.
+
+domain_attributes({principal_name, _}) -> ["msDS-PrincipalName"];
+domain_attributes(_)                   -> [].
+
+%% A lookup by the user part matches in every domain, so keep only the entries
+%% in the domain the user named.
+in_domain(any, _Entry) ->
+    true;
+%% The search has already matched the user part, so only the domain
+%% part of `msDS-PrincipalName` is compared.
+in_domain({principal_name, Domain}, #eldap_entry{attributes = Attrs}) ->
+    lists:any(fun({Attr, [Value]}) ->
+                      string:equal(Attr, "msDS-PrincipalName", true) andalso
+                          case binary:split(list_to_binary(Value), <<"\\">>) of
+                              [EntryDomain, _] ->
+                                  ascii_lowercase(EntryDomain) =:= ascii_lowercase(Domain);
+                              _ ->
+                                  false
+                          end;
+                 (_) ->
+                      false
+              end, Attrs).
+
+%% NetBIOS domain names are ASCII, and Unicode case folding would also match
+%% other characters, such as U+017F for `s`.
+ascii_lowercase(Bin) ->
+    << <<(if C >= $A, C =< $Z -> C + 32; true -> C end)>> || <<C>> <= Bin >>.
 
 existing_user_dn(Username, LDAP) ->
     case search(LDAP,
@@ -1033,6 +1112,9 @@ existing_user_dn(Username, LDAP) ->
 
 dn_lookup_refused(Username) ->
     {refused, "LDAP DN lookup for '~ts' did not find a matching entry", [Username]}.
+
+dn_lookup_not_unique(Username) ->
+    {refused, "LDAP DN lookup for '~ts' found more than one matching entry", [Username]}.
 
 invalid_credentials_refused(UserDN) ->
     {refused, "LDAP bind failed with invalid credentials for DN '~ts'", [UserDN]}.
