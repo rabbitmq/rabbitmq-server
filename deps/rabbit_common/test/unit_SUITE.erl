@@ -35,6 +35,7 @@ groups() ->
     [
         {parallel_tests, [parallel], [
             integer_argument_range,
+            parse_information_unit,
             format_term,
             limit_term,
             data_coercion_as_list,
@@ -784,3 +785,40 @@ date_time_in_the_past(_) ->
 
     ?assertEqual(false, rabbit_date_time:is_in_the_past({Year + 1, Month, Day})),
     ?assertEqual(true,  rabbit_date_time:is_in_the_past({Year - 3, Month, Day})).
+
+parse_information_unit(_Config) ->
+    Cases = [{0, 0},
+             {10, 10},
+             {"10", 10},
+             {<<"10">>, 10},
+             {" 10GB ", 10_000_000_000},
+             {"2k", 2_000},
+             {"2K", 2_000},
+             {"2kB", 2_000},
+             {"2M", 2_000_000},
+             {"2mB", 2_000_000},
+             {"2G", 2_000_000_000},
+             {"2t", 2_000_000_000_000},
+             {"2TB", 2_000_000_000_000},
+             {"2P", 2_000_000_000_000_000},
+             {"8Ki", 8_192},
+             {"8kiB", 8_192},
+             {"8KiB", 8_192},
+             {"8KIB", 8_192},
+             {"2mi", 2_097_152},
+             {"2MiB", 2_097_152},
+             {"2gi", 2_147_483_648},
+             {"2GiB", 2_147_483_648},
+             {"2ti", 2_199_023_255_552},
+             {"2TiB", 2_199_023_255_552},
+             {"1pi", 1_125_899_906_842_624},
+             {"1PiB", 1_125_899_906_842_624}],
+    [?assertEqual({ok, Expected},
+                  rabbit_resource_monitor_misc:parse_information_unit(Value),
+                  Value)
+     || {Value, Expected} <- Cases],
+    [?assertEqual({error, parse_error},
+                  rabbit_resource_monitor_misc:parse_information_unit(Value),
+                  Value)
+     || Value <- ["", "GB", "abc", "10bytes", "10xkb", "10 GB", "1.5GB", "-1GB",
+                  "10ГБ", <<"10ГБ"/utf8>>, <<255, 254>>, -1, 5.0e9, undefined]].
