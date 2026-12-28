@@ -1072,16 +1072,22 @@ end}.
 %%
 %% Or you can set absolute value using memory unit symbols (with RabbitMQ 3.6.0+).
 %%
-%% {vm_memory_high_watermark, {absolute, "1024M"}},
+%% {vm_memory_high_watermark, {absolute, "1024Mi"}},
 %%
 %% Supported unit symbols:
 %%
-%% k, kiB: kibibytes (2^10 - 1,024 bytes)
-%% M, MiB: mebibytes (2^20 - 1,048,576 bytes)
-%% G, GiB: gibibytes (2^30 - 1,073,741,824 bytes)
-%% kB: kilobytes (10^3 - 1,000 bytes)
-%% MB: megabytes (10^6 - 1,000,000 bytes)
-%% GB: gigabytes (10^9 - 1,000,000,000 bytes)
+%% k, kB: kilobytes (10^3 - 1,000 bytes)
+%% M, MB: megabytes (10^6 - 1,000,000 bytes)
+%% G, GB: gigabytes (10^9 - 1,000,000,000 bytes)
+%% T, TB: terabytes (10^12 bytes)
+%% P, PB: petabytes (10^15 bytes)
+%% Ki, KiB: kibibytes (2^10 - 1,024 bytes)
+%% Mi, MiB: mebibytes (2^20 - 1,048,576 bytes)
+%% Gi, GiB: gibibytes (2^30 - 1,073,741,824 bytes)
+%% Ti, TiB: tebibytes (2^40 bytes)
+%% Pi, PiB: pebibytes (2^50 bytes)
+%%
+%% Unit symbols are case-insensitive.
 
 {mapping, "vm_memory_high_watermark.relative", "rabbit.vm_memory_high_watermark", [
     {datatype, float}
@@ -1254,12 +1260,18 @@ end}.
 
 %% Mirror sync max throughput (in bytes) per second.
 %% Supported unit symbols:
-%% k, kiB: kibibytes (2^10 - 1,024 bytes)
-%% M, MiB: mebibytes (2^20 - 1,048,576 bytes)
-%% G, GiB: gibibytes (2^30 - 1,073,741,824 bytes)
-%% kB: kilobytes (10^3 - 1,000 bytes)
-%% MB: megabytes (10^6 - 1,000,000 bytes)
-%% GB: gigabytes (10^9 - 1,000,000,000 bytes)
+%% k, kB: kilobytes (10^3 - 1,000 bytes)
+%% M, MB: megabytes (10^6 - 1,000,000 bytes)
+%% G, GB: gigabytes (10^9 - 1,000,000,000 bytes)
+%% T, TB: terabytes (10^12 bytes)
+%% P, PB: petabytes (10^15 bytes)
+%% Ki, KiB: kibibytes (2^10 - 1,024 bytes)
+%% Mi, MiB: mebibytes (2^20 - 1,048,576 bytes)
+%% Gi, GiB: gibibytes (2^30 - 1,073,741,824 bytes)
+%% Ti, TiB: tebibytes (2^40 bytes)
+%% Pi, PiB: pebibytes (2^50 bytes)
+%%
+%% Unit symbols are case-insensitive.
 %%
 %% 0 means "no limit".
 %%
