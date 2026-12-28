@@ -101,7 +101,7 @@ defmodule RabbitMQ.CLI.InformationUnit do
   defp do_convert(bytes, "g"), do: do_convert(bytes, "gb")
 
   defp do_convert(bytes, "gi") do
-    Float.round(bytes / @gigabyte_bytes, 4)
+    Float.round(bytes / @gibibyte_bytes, 4)
   end
 
   defp do_convert(bytes, "gib"), do: do_convert(bytes, "gi")
