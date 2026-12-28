@@ -57,6 +57,21 @@ information_unit_validation(_Config) ->
                   cuttlefish_generator:map(Schema, [{Key, Value}]),
                   {Key, Value})
      || Key <- Keys, Value <- ["10xkb", "10bytes", "abc", "1.5GB", "-1GB", "-1", "10ГБ"]],
+    StreamKeys = [["stream", "read_ahead"], ["stream", "read_ahead_limit"]],
+    [?assertNotMatch({error, _, _},
+                     cuttlefish_generator:map(Schema, [{Key, Value}]),
+                     {Key, Value})
+     || Key <- StreamKeys, Value <- ["512KiB", "64kb", "4096"]],
+    [?assertMatch({error, validation, _},
+                  cuttlefish_generator:map(Schema, [{Key, Value}]),
+                  {Key, Value})
+     || Key <- StreamKeys, Value <- ["10xkb", "1.5MB", "-1", "abc"]],
+    [?assertNotMatch({error, _, _},
+                     cuttlefish_generator:map(Schema, [{["stream", "read_ahead"], Value}]),
+                     Value)
+     || Value <- ["true", "false", "0"]],
+    ?assertMatch({error, validation, _},
+                 cuttlefish_generator:map(Schema, [{["stream", "read_ahead"], "on"}])),
     ?assertMatch({error, validation, _},
                  cuttlefish_generator:map(Schema, [{["disk_free_limit", "relative"], -1.0}])),
     ?assertNotMatch({error, _, _},
