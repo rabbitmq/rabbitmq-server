@@ -1160,8 +1160,6 @@ ad_name_forms_dn_lookup_prebind(_Config) ->
                           [{<<"AMERICAS\\USER">>, DN},
                            {<<"americas\\USER">>, DN},
                            {<<"EMEA\\USER">>, Emea},
-                           {<<"USER@amer.example.com">>, DN},
-                           {<<"USER@EMEA.example.com">>, Emea},
                            {<<"U.Ser@example.com">>, DN},
                            {<<"AMERICAS\\Jörg"/utf8>>, Joerg},
                            {list_to_binary(FullDN), FullDN}]],
@@ -1169,6 +1167,7 @@ ad_name_forms_dn_lookup_prebind(_Config) ->
                    ?assertMatch({refused, _, _}, login_as(Name)),
                    ?assertEqual([], bind_names())
                end || Name <- [<<"OTHER\\USER">>, <<"USER">>, <<"USER@example.com">>,
+                               <<"USER@amer.example.com">>, <<"USER@EMEA.example.com">>,
                                <<"USER@other.amer.example.com">>, <<"AMERICAS\\NOBODY">>,
                                <<"AMERICA", 16#17F/utf8, "\\USER">>,
                                <<"NOBODY@amer.example.com">>,
@@ -1215,7 +1214,7 @@ ad_name_forms_dn_lookup_prebind(_Config) ->
     with_ad_dn_lookup_env(
       fun() ->
               User = "CN=user,CN=Users,DC=example,DC=com",
-              mock_ad_search(#{{"sAMAccountName", "user"} => [User]}),
+              mock_ad_search(#{{"userPrincipalName", "user@example.com"} => [User]}),
               {ok, #auth_user{impl = ImplFun}} = login_as(<<"user">>),
               ?assertEqual(User, (ImplFun())#impl.user_dn)
       end,
@@ -1226,11 +1225,10 @@ ad_name_forms_dn_lookup_postbind(_Config) ->
     with_ad_dn_lookup_env(
       fun() ->
               mock_ad_search(#{{"sAMAccountName", "USER"} => [{DN, "AMERICAS\\USER"}]}),
-              [begin
-                   {ok, #auth_user{impl = ImplFun}} = login_as(Name),
-                   ?assertEqual(DN, (ImplFun())#impl.user_dn),
-                   ?assertEqual([binary_to_list(Name)], bind_names())
-               end || Name <- [<<"AMERICAS\\USER">>, <<"USER@amer.example.com">>]],
+              {ok, #auth_user{impl = ImplFun}} = login_as(<<"AMERICAS\\USER">>),
+              ?assertEqual(DN, (ImplFun())#impl.user_dn),
+              ?assertEqual(["AMERICAS\\USER"], bind_names()),
+              ?assertMatch({refused, _, _}, login_as(<<"USER@amer.example.com">>)),
               ?assertMatch({refused, _, _}, login_as(<<"EMEA\\USER">>)),
               ?assertNot(bound(DN))
       end,
