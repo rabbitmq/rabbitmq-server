@@ -33,6 +33,7 @@ all_tests() ->
      handles_reject_notification,
      resends_lost_command,
      resends_lost_txn_enqueue_after_abort,
+     discharge_retries_stop_after_abort_with_lost_enqueue,
      resends_enqueues_in_order_after_abort,
      txn_pending,
      txn_pending_on_old_machine_version,
@@ -377,6 +378,26 @@ resends_lost_txn_enqueue_after_abort(Config) ->
         rabbit_fifo_client:dequeue(ClusterName, <<"tag">>, settled, undefined, F9),
     {empty, _} = rabbit_fifo_client:dequeue(ClusterName, <<"tag">>, settled, undefined, F10),
     {ok, {_, #{num_pending_txns := 0}}, _} = ra:local_query(ServerId, fun rabbit_fifo:overview/1),
+    rabbit_quorum_queue:stop_server(ServerId),
+    ok.
+
+discharge_retries_stop_after_abort_with_lost_enqueue(Config) ->
+    ClusterName = ?config(cluster_name, Config),
+    ServerId = ?config(node_id, Config),
+    ok = start_cluster(ClusterName, [ServerId]),
+    TxnId = <<"txn">>,
+    F0 = rabbit_fifo_client:init([ServerId]),
+    {ok, F1, []} = rabbit_fifo_client:enqueue_txn(ClusterName, 1, m1, TxnId, F0),
+    F2 = await_action({settled, ClusterName, [1]}, ClusterName, F1),
+    ok = meck:new(ra, [passthrough]),
+    meck:expect(ra, pipeline_command, fun (_, _, _, _) -> ok end),
+    {ok, F3, []} = rabbit_fifo_client:enqueue_txn(ClusterName, 2, m2, TxnId, F2),
+    meck:unload(ra),
+    {F4, []} = rabbit_fifo_client:discharge_txn(ClusterName, TxnId, abort, F3),
+    F5 = await_action({txn_discharged, ClusterName, TxnId}, ClusterName, F4),
+    Deadline = erlang:monotonic_time(millisecond) + 1500,
+    {Actions, _} = handle_queue_events_until(Deadline, ClusterName, F5, []),
+    ?assertEqual([], [A || {txn_discharged, _, _} = A <- Actions]),
     rabbit_quorum_queue:stop_server(ServerId),
     ok.
 
@@ -1101,6 +1122,20 @@ await_action(Action, ClusterName, State0) ->
             end
     after 10_000 ->
               ct:fail({missing_action, Action})
+    end.
+
+handle_queue_events_until(Deadline, ClusterName, State0, Acc) ->
+    Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {ra_event, _, _} = Evt ->
+            {_, Actions, State} = process_ra_events([Evt], ClusterName, State0),
+            handle_queue_events_until(Deadline, ClusterName, State, Acc ++ Actions);
+        {'$gen_cast', {queue_event, ClusterName, {From, Evt}}} ->
+            {ok, State, Actions} = rabbit_fifo_client:handle_ra_event(
+                                     ClusterName, From, Evt, State0),
+            handle_queue_events_until(Deadline, ClusterName, State, Acc ++ Actions)
+    after Timeout ->
+              {Acc, State0}
     end.
 
 %% Flusing the mailbox to later check that deliveries hasn't been received

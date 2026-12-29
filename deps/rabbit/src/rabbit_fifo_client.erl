@@ -284,11 +284,11 @@ schedule_txn_retry(_QName, _Server, State) ->
 %% Sends the pending discharges to another member with the same sequence
 %% numbers, so that the `applied' of an earlier send still matches.
 probe_discharges(Server, #state{pending = Pending}) ->
-    maps:foreach(fun(Seq, {_Corr, Cmd}) ->
-                         case rabbit_fifo:txn_command(Cmd) of
-                             {discharge, _} ->
+    maps:foreach(fun(Seq, {_Corr, Cmd} = Pend) ->
+                         case is_retried_discharge(Pend) of
+                             true ->
                                  ok = ra:pipeline_command(Server, Cmd, Seq, normal);
-                             _ ->
+                             false ->
                                  ok
                          end
                  end, Pending).
@@ -298,12 +298,16 @@ has_pending_discharge(#state{pending = Pending, txn = Txn}) ->
                {draining, _, Commands} -> queue:to_list(Commands);
                _ -> []
            end,
-    lists:any(fun({_Corr, Cmd}) ->
-                      case rabbit_fifo:txn_command(Cmd) of
-                          {discharge, _} -> true;
-                          _ -> false
-                      end
-              end, maps:values(Pending) ++ Held).
+    lists:any(fun is_retried_discharge/1, maps:values(Pending) ++ Held).
+
+%% The abort that `drop_txn/3' adds is sent only with the resends.
+is_retried_discharge({resend_only, _Cmd}) ->
+    false;
+is_retried_discharge({_Corr, Cmd}) ->
+    case rabbit_fifo:txn_command(Cmd) of
+        {discharge, _} -> true;
+        _ -> false
+    end.
 
 next_server(From, #state{cfg = #cfg{servers = [First | _] = Servers}}) ->
     case lists:dropwhile(fun(Server) -> Server =/= From end, Servers) of
@@ -1234,7 +1238,7 @@ drop_txn(TxnId, Corrs0, #state{pending = Pending0,
         case Kept of
             true ->
                 Abort = rabbit_fifo:make_tx_discharge(TxnId, abort),
-                {Pending1#{Seq => {undefined, Abort}}, Seq + 1};
+                {Pending1#{Seq => {resend_only, Abort}}, Seq + 1};
             false ->
                 {Pending1, Seq}
         end,

@@ -227,8 +227,9 @@ recover(VHost, Queues) ->
     %% We rely on BQ:start/1 returning the recovery terms in the same
     %% order as the supplied queue names, so that we can zip them together
     %% for further processing in recover_durable_queues.
-    {ok, OrderedRecoveryTerms} =
-        BQ:start(VHost, [amqqueue:get_name(Q) || Q <- Queues]),
+    QNames = [amqqueue:get_name(Q) || Q <- Queues],
+    {ok, OrderedRecoveryTerms} = BQ:start(VHost, QNames),
+    ok = rabbit_amqqueue_process:delete_unknown_txn_files(VHost, QNames),
     case rabbit_amqqueue_sup_sup:start_for_vhost(VHost) of
         {ok, _}         ->
             RecoveredQs = recover_durable_queues(lists:zip(Queues,
@@ -643,6 +644,7 @@ delete_crashed_internal(Q, ActingUser) ->
 
 delete_crashed_in_backing_queue(Q) ->
     {ok, BQ} = application:get_env(rabbit, backing_queue_module),
+    _ = rabbit_amqqueue_process:delete_txn_file(amqqueue:get_name(Q)),
     BQ:delete_crashed(Q).
 
 recover_durable_queues(QueuesAndRecoveryTerms) ->

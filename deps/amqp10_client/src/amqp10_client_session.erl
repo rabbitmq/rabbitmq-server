@@ -83,7 +83,8 @@
                         durable => terminus_durability()}.
 -type source_def() :: #{address => terminus_address(),
                         durable => terminus_durability(),
-                        distribution_mode => distribution_mode()}.
+                        distribution_mode => distribution_mode(),
+                        default_outcome => amqp10_client_types:delivery_state()}.
 
 %% A sender link to `coordinator' is a control link for transactions [4.2].
 -type attach_role() :: {sender, target_def() | coordinator} | {receiver, source_def(), pid()}.
@@ -913,6 +914,7 @@ make_source(#{role := {receiver, Source, _Pid}} = AttachArgs) ->
                        undefined
                end,
     Dynamic = maps:get(dynamic, Source, false),
+    DefaultOutcome = translate_delivery_state(maps:get(default_outcome, Source, undefined)),
     TranslatedFilter = translate_filters(maps:get(filter, AttachArgs, #{})),
     #'v1_0.source'{address = make_address(Source),
                    durable = {uint, Durable},
@@ -920,6 +922,7 @@ make_source(#{role := {receiver, Source, _Pid}} = AttachArgs) ->
                    dynamic = Dynamic,
                    distribution_mode = DistMode,
                    filter = TranslatedFilter,
+                   default_outcome = DefaultOutcome,
                    capabilities = make_capabilities(Source)}.
 
 make_target(#{role := {receiver, _Source, _Pid}}) ->
@@ -1231,14 +1234,14 @@ translate_delivery_state(#'v1_0.declared'{txn_id = {binary, TxnId}}) ->
 %% xids, because client libraries cannot decode a new outcome.
 translate_delivery_state(#'v1_0.modified'{message_annotations = {map, Anns}} = Modified)
   when is_list(Anns) ->
-    case lists:keyfind({symbol, <<"x-opt-rabbitmq-xids">>}, 1, Anns) of
-        {_, {list, Xids}} ->
-            {_, More} = lists:keyfind({symbol, <<"x-opt-rabbitmq-more">>}, 1, Anns),
+    case {lists:keyfind({symbol, <<"x-opt-rabbitmq-xids">>}, 1, Anns),
+          lists:keyfind({symbol, <<"x-opt-rabbitmq-more">>}, 1, Anns)} of
+        {{_, {list, Xids}}, {_, More}} when is_boolean(More) ->
             {xa_recovered,
              [{FormatId, Gtrid, Bqual} ||
               {list, [{int, FormatId}, {binary, Gtrid}, {binary, Bqual}]} <- Xids],
              More};
-        false ->
+        _ ->
             translate_modified(Modified)
     end;
 translate_delivery_state(#'v1_0.modified'{} = Modified) ->
@@ -1700,6 +1703,19 @@ send_frames_frame_size_too_small_test_() ->
                    send_frames(undefined, 1, #'v1_0.transfer'{},
                                <<"payload">>, MaxPayloadSize))
      || MaxPayloadSize <- [0, -1, -100]].
+
+translate_modified_with_partial_xa_annotations_test() ->
+    Xids = {{symbol, <<"x-opt-rabbitmq-xids">>}, {list, []}},
+    More = {{symbol, <<"x-opt-rabbitmq-more">>}, false},
+    ?assertEqual({xa_recovered, [], false},
+                 translate_delivery_state(
+                   #'v1_0.modified'{message_annotations = {map, [Xids, More]}})),
+    [?assertEqual(modified,
+                  translate_delivery_state(
+                    #'v1_0.modified'{message_annotations = {map, Anns}}))
+     || Anns <- [[Xids],
+                 [More],
+                 [{element(1, Xids), {utf8, <<"x">>}}, More]]].
 
 handle_session_flow_test() ->
     % see spec section: 2.5.6 for logic

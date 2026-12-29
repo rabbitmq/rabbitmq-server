@@ -5365,8 +5365,13 @@ queue_ttl_with_pending_txn_test(Config) ->
     {S2, ok, []} = txn_prepare(Config, 2, TxnId, S1),
     ?assertNotMatch([{mod_call, rabbit_quorum_queue, spawn_deleter, _}],
                     rabbit_fifo:tick(5000, S2)),
-    {S3, ok, _} = txn_discharge(Config, 3, 5000, TxnId, abort, S2),
-    [{mod_call, rabbit_quorum_queue, spawn_deleter, [QName]}] = rabbit_fifo:tick(5000, S3),
+    [begin
+         {S3, ok, _} = txn_discharge(Config, 3, 5000, TxnId, Outcome, S2),
+         ?assertNotMatch([{mod_call, rabbit_quorum_queue, spawn_deleter, _}],
+                         rabbit_fifo:tick(5000, S3)),
+         [{mod_call, rabbit_quorum_queue, spawn_deleter, [QName]}] =
+             rabbit_fifo:tick(6001, S3)
+     end || Outcome <- [commit, abort]],
     ok.
 
 queue_ttl_with_single_active_consumer_test(Config) ->
