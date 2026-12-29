@@ -21,7 +21,9 @@ groups() ->
       {sequential_tests, [], [
           disk_monitor,
           disk_monitor_enable,
-          disk_monitor_reenable
+          disk_monitor_reenable,
+          disk_monitor_disable_with_expired_timer,
+          disk_monitor_reenable_with_expired_timer
         ]}
     ].
 
@@ -109,6 +111,79 @@ disk_monitor_reenable1(_Config) ->
     ok = rabbit_disk_monitor:set_enabled(true),
     ?assert(is_integer(erlang:read_timer(disk_monitor_timer()))),
     ok.
+
+disk_monitor_disable_with_expired_timer(Config) ->
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE,
+                                      disk_monitor_disable_with_expired_timer1, [Config]).
+
+disk_monitor_disable_with_expired_timer1(_Config) ->
+    disk_monitor_expired_timer(false).
+
+disk_monitor_reenable_with_expired_timer(Config) ->
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE,
+                                      disk_monitor_reenable_with_expired_timer1, [Config]).
+
+disk_monitor_reenable_with_expired_timer1(_Config) ->
+    disk_monitor_expired_timer(true).
+
+disk_monitor_expired_timer(Enabled) ->
+    MinInterval = rabbit_disk_monitor:get_min_check_interval(),
+    MaxInterval = rabbit_disk_monitor:get_max_check_interval(),
+    Limit = rabbit_disk_monitor:get_disk_free_limit(),
+    Interval = 2000,
+    ok = rabbit_disk_monitor:set_min_check_interval(Interval),
+    ok = rabbit_disk_monitor:set_max_check_interval(Interval),
+    try
+        ok = rabbit_disk_monitor:set_enabled(true),
+        Timer = disk_monitor_timer(),
+        rabbit_ct_helpers:await_condition(
+          fun() -> disk_monitor_timer() =/= Timer end),
+        Requests = queue_disk_monitor_calls(Enabled),
+        lists:foreach(
+          fun(Request) ->
+                  ?assertEqual({reply, ok}, gen_server:wait_response(Request, 5000))
+          end, Requests),
+        rabbit_ct_helpers:consistently(
+          ?_assertEqual(undefined, disk_monitor_timer()), 100, 2 * Interval div 100 + 1),
+        ok
+    after
+        ok = rabbit_sup:stop_child(rabbit_disk_monitor_sup),
+        ok = rabbit_sup:start_delayed_restartable_child(rabbit_disk_monitor, [Limit]),
+        ok = rabbit_disk_monitor:set_min_check_interval(MinInterval),
+        ok = rabbit_disk_monitor:set_max_check_interval(MaxInterval),
+        ok = rabbit_disk_monitor:set_enabled(true)
+    end.
+
+queue_disk_monitor_calls(Enabled) ->
+    Pid = whereis(rabbit_disk_monitor),
+    ok = sys:suspend(Pid),
+    try
+        Timer = disk_monitor_timer(),
+        Request = gen_server:send_request(Pid, {set_enabled, Enabled}),
+        rabbit_ct_helpers:await_condition(
+          fun() -> timer_queued_after_request(Pid, Timer, Enabled) end),
+        case Enabled of
+            true ->
+                Disable = gen_server:send_request(Pid, {set_enabled, false}),
+                [Request, Disable];
+            false ->
+                [Request]
+        end
+    after
+        ok = sys:resume(Pid)
+    end.
+
+timer_queued_after_request(Pid, Timer, Enabled) ->
+    {messages, Messages} = process_info(Pid, messages),
+    case lists:dropwhile(
+           fun({'$gen_call', _, {set_enabled, Value}}) -> Value =/= Enabled;
+              (_) -> true
+           end, Messages) of
+        [_Request | Rest] ->
+            lists:member(update, Rest) orelse lists:member({timeout, Timer, update}, Rest);
+        [] ->
+            false
+    end.
 
 disk_monitor_timer() ->
     %% `timer` is the sixth field of the `state` record in `rabbit_disk_monitor`.

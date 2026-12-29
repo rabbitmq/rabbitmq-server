@@ -191,8 +191,11 @@ handle_cast(_Request, State) ->
 handle_info(try_enable, #state{retries = Retries} = State) ->
     {noreply, enable(State#state{retries = Retries - 1})};
 
-handle_info(update, State) ->
+handle_info({timeout, Timer, update}, #state{timer = Timer} = State) ->
     {noreply, start_timer(internal_update(State))};
+
+handle_info({timeout, _Timer, update}, State) ->
+    {noreply, State};
 
 handle_info(Info, State) ->
     ?LOG_DEBUG("~tp unhandled msg: ~tp", [?MODULE, Info]),
@@ -417,7 +420,7 @@ emit_update_info(StateStr, CurrentFree, Limit) ->
       [StateStr, CurrentFree, Limit]).
 
 start_timer(State) ->
-    State#state{timer = erlang:send_after(interval(State), self(), update)}.
+    State#state{timer = erlang:start_timer(interval(State), self(), update)}.
 
 cancel_timer(#state{timer = Timer} = State) when is_reference(Timer) ->
     _ = erlang:cancel_timer(Timer),
