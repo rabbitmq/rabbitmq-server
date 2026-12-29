@@ -2522,6 +2522,8 @@ or:
             <td>String</td>
             <td>
               Filter by name, for example queue name, exchange name etc.
+              At most 1024 bytes long. Only the first 1024 bytes of a value are matched,
+              and a regular expression never matches a longer value.
             </td>
           </tr>
           <tr>
