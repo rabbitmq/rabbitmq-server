@@ -96,7 +96,7 @@ Displays general help and commands supported by
 Adds a stream replica on the given node.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-streams add_replica --vhost Qo a-vhost Qc Qo a-queue Qc Qo rabbit@new-node Qc
 .\" ------------------------------------
 .It Cm delete_replica Ar queue Ar node Fl -vhost Ar virtual-host
@@ -104,7 +104,7 @@ Example:
 Removes a stream replica on the given node.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-streams delete_replica --vhost Qo a-vhost Qc Qo a-queue Qc Qo rabbit@decomissioned-node Qc
 .\" ------------------------------------
 .It Cm transfer_leadership Ar stream Ar node Fl -vhost Ar virtual-host
@@ -112,7 +112,7 @@ Example:
 Transfers the leadership of a stream to the given node.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-streams transfer_leadership --vhost Qo a-vhost Qc Qo a-stream Qc Qo rabbit@new-leader-node Qc
 .\" ------------------------------------
 .El
@@ -124,7 +124,7 @@ Example:
 Displays the status of a stream.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-streams stream_status --vhost Qo a-vhost Qc Qo a-stream Qc
 .\" ------------------------------------
 .It Cm restart_stream Ar stream Fl -vhost Ar virtual-host Fl -preferred-leader-node Ar node
@@ -133,7 +133,7 @@ Restarts a stream including all of it's replicas. The optional preferred
 node flag instructs the command to try to place the leader on a specific node during the restart.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-streams restart_stream --vhost Qo a-vhost Qc Qo a-stream Qc --preferred-leader-node Qo node Qc
 .\" ------------------------------------
 .El
@@ -145,7 +145,7 @@ Example:
 Trigger a rebalancing to activate a consumer in a single active consumer group.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-streams activate_stream_consumer --stream stream --reference app-1
 .\" ------------------------------------------------------------------
 .It Cm list_stream_connections Op Ar connectioninfoitem ...
@@ -460,7 +460,7 @@ List only writer deduplication tracking information.
 .El
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-streams list_stream_tracking stream-1 --offset
 .\" ------------------------------------------------------------------
 .It Cm reset_offset Fl -stream Ar stream Fl -reference Ar reference Oo Fl -vhost Ar vhost Oc
@@ -468,7 +468,7 @@ Example:
 Reset the stored offset for a consumer name on a stream.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-streams reset_offset --stream stream --reference app-1
 .El
 .\" ------------------------------------------------------------------
