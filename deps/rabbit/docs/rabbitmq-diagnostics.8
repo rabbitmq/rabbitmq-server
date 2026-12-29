@@ -356,7 +356,7 @@ Example:
 .Sp
 .Dl rabbitmq-diagnostics command_line_arguments -n rabbit@hostname
 .\" ------------------------------------
-.It Cm consume_event_stream Oo Fl -duration Ar seconds | Fl d Ar seconds Oc Oo Fl -pattern Ar pattern Oc Op Fl -timeout Ar milliseconds
+.It Cm consume_event_stream Oo Fl -duration Ar seconds | Fl d Ar seconds Oc Oo Fl -pattern Ar pattern Oc Op Fl -timeout Ar seconds
 .Pp
 Streams internal events from a running node. Output is jq-compatible.
 .Pp
@@ -478,7 +478,7 @@ See
 in
 .Xr rabbitmqctl 8
 .\" ------------------------------------
-.It Cm list_unresponsive_queues Oc Oo Fl -local Oc Oo Fl -queue-timeout Ar milliseconds Oc Oo Ar column ... Oc Op Fl -no-table-headers
+.It Cm list_unresponsive_queues Oc Oo Fl -local Oc Oo Fl -queue-timeout Ar seconds Oc Oo Ar column ... Oc Op Fl -no-table-headers
 .Pp
 See
 .Cm list_unresponsive_queues
@@ -499,7 +499,7 @@ Example:
 .Sp
 .Dl rabbitmq-diagnostics listeners
 .\" ------------------------------------
-.It Cm log_tail Oo Fl -number Ar number | Fl N Ar number  Op Fl -timeout Ar milliseconds
+.It Cm log_tail Oo Fl -number Ar number | Fl N Ar number  Op Fl -timeout Ar seconds
 .Pp
 Prints the last N lines of the log on the node
 .Pp
@@ -507,7 +507,7 @@ Example:
 .Sp
 .Dl rabbitmq-diagnostics log_tail --number 100
 .\" ------------------------------------
-.It Cm log_tail_stream Oo Fl -duration Ar seconds | Fl d Ar seconds Oc Op Fl -timeout Ar milliseconds
+.It Cm log_tail_stream Oo Fl -duration Ar seconds | Fl d Ar seconds Oc Op Fl -timeout Ar seconds
 .Pp
 Streams logs from a running node for a period of time
 .Pp
@@ -670,7 +670,7 @@ in
 .Ss Node configuration
 .Bl -tag -width Ds
 .\" ------------------------------------
-.It Cm log_location Oo Fl -all | Fl a Oc Op Fl -timeout Ar milliseconds
+.It Cm log_location Oo Fl -all | Fl a Oc Op Fl -timeout Ar seconds
 .Pp
 Shows log file location(s) on target node
 .Pp
@@ -681,7 +681,7 @@ Example:
 .Ss Feature flags
 .Bl -tag -width Ds
 .\" ------------------------------------
-.It Cm list_feature_flags Oo Ar column ... Oc Op Fl -timeout Ar milliseconds
+.It Cm list_feature_flags Oo Ar column ... Oc Op Fl -timeout Ar seconds
 .Pp
 See
 .Cm list_feature_flags
