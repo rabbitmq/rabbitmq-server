@@ -420,6 +420,7 @@ command.
 .Pp
 To learn more, see the
 .Lk https://www.rabbitmq.com/docs/clustering "RabbitMQ Clustering guide".
+.El
 .\" ------------------------------------------------------------------
 .\" ## User management
 .\" ------------------------------------------------------------------
@@ -1698,7 +1699,7 @@ This command disables client connections in vhost
 .sp
 .Dl rabbitmqctl set_vhost_limits -p qa_env '{"max-connections": 0}'
 .\" ------------------------------------------------------------------
-.It Cm set_user_limits Oc Ar username Oc Ar definition
+.It Cm set_user_limits Ar username Ar definition
 .Pp
 Sets user limits.
 .Bl -tag -width Ds
@@ -1738,7 +1739,7 @@ This command clears the maximum number of connections limit for user
 .sp
 .Dl rabbitmqctl set_user_limits limited_user '{"max-connections": 0}'
 .\" ------------------------------------------------------------------
-.It Cm clear_user_limits Oc Ar username Oc Ar limit
+.It Cm clear_user_limits Ar username Ar limit
 .Pp
 Clears user limits.
 .Bl -tag -width Ds
@@ -2042,6 +2043,7 @@ to the connected client:
 .It Cm eval Ar expression
 .Pp
 Evaluates an Erlang expression on the target node
+.El
 .\" ------------------------------------------------------------------
 .\" ## Queue Operations
 .\" ------------------------------------------------------------------
