@@ -4205,20 +4205,32 @@ get_amqp_body_sections_test(Config) ->
     List = <<14:32, 2:32, 16#80, 5:64, 16#01>>,
     GetBody = #{count => 1, encoding => base64, protocol => <<"amqp">>},
     [begin
-         ok = amqp10_client:send_msg(Sender, amqp10_msg:new(<<"tag">>, Body)),
+         Msg = amqp10_msg:set_message_annotations(
+                 #{<<"x-k">> => <<"v">>},
+                 amqp10_msg:set_application_properties(
+                   #{<<"k">> => <<"v">>}, amqp10_msg:new(<<"tag">>, Body))),
+         ok = amqp10_client:send_msg(Sender, Msg),
          receive {amqp10_disposition, {accepted, <<"tag">>}} -> ok
          after 5000 -> ct:fail({accepted_timeout, Body})
          end,
-         [Truncated] = http_post(Config, Path ++ "/get",
-                                 GetBody#{ackmode => ack_requeue_true, truncate => 10}, ?OK),
+         [begin
+              [Truncated] = http_post(Config, Path ++ "/get",
+                                      GetBody#{ackmode => ack_requeue_true, truncate => Len}, ?OK),
+              ?assertEqual(binary:part(Payload, 0, min(Len, byte_size(Payload))),
+                           base64:decode(maps:get(payload, Truncated))),
+              ?assertEqual(byte_size(Payload), maps:get(payload_bytes, Truncated))
+          end || Len <- [0, 10]],
          [Full] = http_post(Config, Path ++ "/get",
                             GetBody#{ackmode => ack_requeue_false}, ?OK),
-         ?assertEqual(binary:part(Payload, 0, min(10, byte_size(Payload))),
-                      base64:decode(maps:get(payload, Truncated))),
          ?assertEqual(Payload, base64:decode(maps:get(payload, Full))),
-         [?assertEqual(byte_size(Payload), maps:get(payload_bytes, M)) || M <- [Truncated, Full]]
+         ?assertEqual(byte_size(Payload), maps:get(payload_bytes, Full)),
+         ?assertEqual(#{k => <<"v">>}, maps:get(application_properties, Full)),
+         ?assertMatch(#{'x-k' := <<"v">>}, maps:get(message_annotations, Full))
      end || {Body, Payload} <-
                 [{[Data, Data, Footer], <<"hello hello ">>},
+                 {[#'v1_0.data'{content = <<"0123456789">>}, Data], <<"0123456789hello ">>},
+                 {#'v1_0.amqp_value'{content = {binary, <<"b">>}}, <<0, 16#53, 16#77, 16#a0, 1, "b">>},
+                 {#'v1_0.amqp_value'{content = {symbol, <<"s">>}}, <<0, 16#53, 16#77, 16#a3, 1, "s">>},
                  {[Sequence, Sequence], <<SequenceBin/binary, SequenceBin/binary>>},
                  {#'v1_0.amqp_value'{content = {utf8, <<"v">>}}, <<"v">>},
                  {#'v1_0.amqp_value'{content = {utf8, LongString}}, LongString},
