@@ -1319,7 +1319,7 @@ Queue type, one of: quorum, stream, classic.
 .Pp
 For example, this command lists only those unresponsive queues whose leader replica
 is hosted on the target node.
-.Sp
+.Pp
 .Dl rabbitmqctl list_unresponsive_queues --local name
 .\" ------------------------------------------------------------------
 .It Cm ping
@@ -1878,7 +1878,7 @@ none
 .El
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmqctl set_log_level debug
 .\" ------------------------------------------------------------------
 .It Cm set_vm_memory_high_watermark Ar fraction
@@ -1932,11 +1932,11 @@ Unit symbols are case-insensitive.
 Enables a feature flag on the target node.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmqctl enable_feature_flag restart_streams
 .Pp
 You can also enable all feature flags by specifying "all":
-.Sp
+.Pp
 .Dl rabbitmqctl enable_feature_flag "all"
 .\" ------------------------------------------------------------------
 .It Cm list_feature_flags Op Ar column ...
@@ -1962,7 +1962,7 @@ doc_url
 .El
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmqctl list_feature_flags name state
 .El
 .\" ------------------------------------------------------------------
