@@ -522,37 +522,41 @@ filter_and_paginate(Sorted, Pagination) ->
 %%
 maybe_filter_context(List, #pagination{name = Name, use_regex = UseRegex,
                                        filter_field = FilterField}) when
-      is_list(Name) ->
-    lists:filter(fun(ListF) ->
-			 maybe_filter_by_keyword(FilterField, Name, ListF, UseRegex)
-		 end,
-		 List);
+      is_list(Name), length(Name) > 0 ->
+    Match = matcher(Name, UseRegex),
+    lists:filter(fun(Item) -> Match(filter_value(FilterField, Item)) end, List);
 %% Here it is backward with the other API(s), that don't filter the data
 maybe_filter_context(List, _) ->
     List.
 
-
-match_value(undefined, _ValueTag, _) ->
-    false;
-match_value(Value, _ValueTag, "true") when byte_size(Value) > ?MAX_FILTERED_VALUE_LENGTH ->
-    false;
-match_value(Value, ValueTag, UseRegex) when UseRegex =:= "true" ->
-    case rabbit_re:run(Value, ValueTag, [caseless]) of
-        {match, _} -> true;
-        {error, _} -> false;
-        nomatch -> false
+matcher(ValueTag, "true") ->
+    case rabbit_re:compile(ValueTag, [caseless]) of
+        {ok, MP} ->
+            fun(undefined) ->
+                    false;
+               (Value) when byte_size(Value) > ?MAX_FILTERED_VALUE_LENGTH ->
+                    false;
+               (Value) ->
+                    rabbit_re:run(Value, MP, [{capture, none}]) =:= match
+            end;
+        {error, _} ->
+            fun(_) -> false end
     end;
-match_value(Value, ValueTag, _) ->
-    Prefix = binary:part(Value, 0, min(byte_size(Value), ?MAX_FILTERED_VALUE_LENGTH)),
-    binary:match(lowercase_bytes(binary_to_list(Prefix)),
-                 lowercase_bytes(ValueTag)) =/= nomatch.
+matcher(ValueTag, _) ->
+    Pattern = lowercase_bytes(list_to_binary(ValueTag)),
+    fun(undefined) ->
+            false;
+       (Value) ->
+            Prefix = binary:part(Value, 0, min(byte_size(Value), ?MAX_FILTERED_VALUE_LENGTH)),
+            binary:match(lowercase_bytes(Prefix), Pattern) =/= nomatch
+    end.
 
-lowercase_bytes(Bytes) ->
-    list_to_binary(string:lowercase(Bytes)).
+lowercase_bytes(Bin) ->
+    list_to_binary(string:lowercase(binary_to_list(Bin))).
 
 maybe_filter_by_keyword(Field, ValueTag, Item, UseRegex) when
       is_list(ValueTag), length(ValueTag) > 0 ->
-    match_value(filter_value(Field, Item), ValueTag, UseRegex);
+    (matcher(ValueTag, UseRegex))(filter_value(Field, Item));
 maybe_filter_by_keyword(_, _, _, _) ->
     true.
 

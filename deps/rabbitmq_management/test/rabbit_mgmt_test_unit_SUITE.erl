@@ -139,7 +139,9 @@ filter_by_field_test(_) ->
             {peer_cert_subject, ''},
             {recv_oct_details, [{rate, 0.5}]},
             {arguments, #{<<"long">> => <<(binary:copy(<<"a">>, 1024))/binary, "b">>,
-                          <<"max">> => binary:copy(<<"a">>, 1024)}},
+                          <<"max">> => binary:copy(<<"a">>, 1024),
+                          <<"large">> => binary:copy(<<"a">>, 1_000_000),
+                          <<"utf8">> => <<"Zürich-ORCHARD"/utf8, 16#FF>>}},
             {client_properties,
              #{<<"some_custom_property">> => <<"(zone-a) orchard-1:5672">>,
                <<"product">> => <<"apples">>,
@@ -173,8 +175,16 @@ filter_by_field_test(_) ->
 
     ?assertEqual(true, F("arguments.long", lists:duplicate(1024, $A), "false")),
     ?assertEqual(false, F("arguments.long", "b", "false")),
-    ?assertEqual(false, F("arguments.long", "a$", "true")),
+    ?assertEqual(false, F("arguments.long", "b$", "true")),
+    ?assertEqual(false, F("arguments.long", "^a{1024}b$", "true")),
+    {Micros, false} = timer:tc(fun() -> F("arguments.large", "a{1000}[yz]", "true") end),
+    ?assert(Micros < 100_000),
     ?assertEqual(true, F("arguments.max", "^a+$", "true")),
+    ?assertEqual(false, F("arguments.max", "(", "true")),
+
+    ?assertEqual(true, F("arguments.utf8", "orchard", "false")),
+    ?assertEqual(true, F("arguments.utf8", binary_to_list(<<"zürich"/utf8>>), "false")),
+    ?assertEqual(false, F("arguments.utf8", binary_to_list(<<"ZÜRICH"/utf8>>), "false")),
 
     MqttItem = [{name, <<"[::1]:59091 -> [::1]:1883">>},
                 {client_properties, #{client_id => <<"mqtt-sensor-gateway">>,

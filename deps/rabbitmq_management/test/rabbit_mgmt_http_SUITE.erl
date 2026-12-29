@@ -3368,8 +3368,10 @@ connections_filter_by_client_property_test(Config) ->
         ?assertEqual(0, Count("&filter_field=client_properties.missing&name=orchard")),
         ?assertEqual(2, Count("&filter_field=&name=127.0.0.1")),
 
+        ?assertEqual(0, Count("&name=" ++ lists:duplicate(1024, $a))),
         TooLong = lists:duplicate(1025, $a),
         http_get(Config, Page ++ "&name=" ++ TooLong, ?BAD_REQUEST),
+        http_get(Config, Page ++ "&name=" ++ TooLong ++ "&use_regex=true", ?BAD_REQUEST),
         http_get(Config, "/connections?name=" ++ TooLong, ?OK),
         http_get(Config, Page ++ "&name=x&filter_field=" ++ TooLong, ?BAD_REQUEST),
         http_get(Config, Page ++ "&name=x&filter_field=.", ?BAD_REQUEST),
