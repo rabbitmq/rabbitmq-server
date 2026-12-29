@@ -28,6 +28,15 @@ defmodule StatusCommandTest do
     assert @command.run([], context[:opts])[:pid] != nil
   end
 
+  test "output: units are case-insensitive", context do
+    result = @command.run([], context[:opts])
+
+    for unit <- ["bytes", "BYTES", "GiB"] do
+      opts = Map.put(context[:opts], :unit, unit)
+      assert {:ok, _} = @command.output(result, opts)
+    end
+  end
+
   test "run: request to a non-existent node returns a badrpc" do
     opts = %{node: :jake@thedog, timeout: 200}
     assert match?({:badrpc, _}, @command.run([], opts))

@@ -27,6 +27,8 @@ defmodule InformationUnitTest do
     assert IU.convert(0, "bytes") == 0
     assert IU.convert(100, "bytes") == 100
     assert IU.convert(9988, "bytes") == 9988
+    assert IU.convert(9988, "BYTES") == 9988
+    assert IU.convert(9988, "Bytes") == 9988
   end
 
   test "conversion to MB" do
