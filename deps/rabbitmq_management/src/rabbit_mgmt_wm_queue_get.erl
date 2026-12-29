@@ -222,15 +222,13 @@ modify_op(Body) ->
 amqp_msg(Mc0, MsgCount, Redelivered, Enc, Trunc, IcptCtx) ->
     Mc1 = rabbit_msg_interceptor:intercept_outgoing(Mc0, IcptCtx),
     Mc = mc:convert(mc_amqp, Mc1),
-    Sections = mc_amqp:decode_bin_until_footer(
-                 iolist_to_binary(mc:protocol_state(Mc))),
-    Payload = iolist_to_binary(
-                [body_bytes(S) || S <- Sections, is_body_section(S)]),
+    Sections = decode_sections(iolist_to_binary(mc:protocol_state(Mc))),
+    Body = [S || S <- Sections, is_binary(S)],
     RoutingKey = case mc:routing_keys(Mc) of
                      [RK | _] -> RK;
                      [] -> <<>>
                  end,
-    [{payload_bytes, size(Payload)},
+    [{payload_bytes, iolist_size(Body)},
      {redelivered, Redelivered},
      {exchange, mc:exchange(Mc)},
      {routing_key, RoutingKey},
@@ -239,7 +237,7 @@ amqp_msg(Mc0, MsgCount, Redelivered, Enc, Trunc, IcptCtx) ->
         optional_section(header, 'v1_0.header', Sections) ++
         optional_section(application_properties, 'v1_0.application_properties', Sections) ++
         optional_section(message_annotations, 'v1_0.message_annotations', Sections) ++
-        payload_part(maybe_truncate(Payload, Trunc), Enc).
+        payload_part(truncate_body(Body, Trunc), Enc).
 
 optional_section(Key, Tag, Sections) ->
     case section_to_json(lists:keyfind(Tag, 1, Sections)) of
@@ -247,17 +245,43 @@ optional_section(Key, Tag, Sections) ->
         Json -> [{Key, Json}]
     end.
 
-is_body_section(#'v1_0.data'{}) -> true;
-is_body_section(#'v1_0.amqp_value'{}) -> true;
-is_body_section(#'v1_0.amqp_sequence'{}) -> true;
-is_body_section(_) -> false.
+%% Body sections are returned as binaries, all other sections as records.
+decode_sections(<<>>) ->
+    [];
+decode_sections(Bin) ->
+    {Descriptor, Size} = amqp10_binary_parser:peek(Bin),
+    <<Section:Size/binary, Rest/binary>> = Bin,
+    case amqp10_framing0:record_for(Descriptor) of
+        #'v1_0.footer'{} ->
+            [];
+        #'v1_0.amqp_sequence'{} ->
+            [Section | decode_sections(Rest)];
+        #'v1_0.amqp_value'{} ->
+            [value_bytes(Section) | decode_sections(Rest)];
+        #'v1_0.data'{} ->
+            [#'v1_0.data'{content = Content}] = amqp10_framing:decode_bin(Section),
+            [Content | decode_sections(Rest)];
+        _ ->
+            amqp10_framing:decode_bin(Section) ++ decode_sections(Rest)
+    end.
 
-body_bytes(#'v1_0.data'{content = Bin}) ->
-    Bin;
-body_bytes(#'v1_0.amqp_value'{content = {utf8, Bin}}) ->
-    Bin;
-body_bytes(Section) ->
-    amqp10_framing:encode_bin(Section).
+%% Strings are returned without their encoding, other values as stored.
+value_bytes(<<0, Described/binary>> = Section) ->
+    {_Descriptor, Size} = amqp10_binary_parser:parse(Described),
+    case Described of
+        <<_:Size/binary, 16#a1, _:8, String/binary>> -> String;
+        <<_:Size/binary, 16#b1, _:32, String/binary>> -> String;
+        _ -> Section
+    end.
+
+truncate_body(Body, none) ->
+    Body;
+truncate_body([Bin | Rest], Len) when byte_size(Bin) < Len ->
+    [Bin | truncate_body(Rest, Len - byte_size(Bin))];
+truncate_body([Bin | _], Len) ->
+    [binary:copy(binary_part(Bin, 0, Len))];
+truncate_body([], _) ->
+    [].
 
 section_to_json(false) ->
     #{};
@@ -435,7 +459,7 @@ basic_get(Ch, Q, AckMode, Enc, Trunc) ->
              {message_count, MessageCount},
              {delivery_tag,  DeliveryTag},
              {properties,    rabbit_mgmt_format:basic_properties(Props)}] ++
-                payload_part(maybe_truncate(Payload, Trunc), Enc);
+                payload_part(truncate_body([Payload], Trunc), Enc);
         #'basic.get_empty'{} ->
             none
     end.
@@ -446,13 +470,8 @@ is_authorized(ReqData, Context) ->
 
 %%--------------------------------------------------------------------
 
-maybe_truncate(Payload, none)                         -> Payload;
-maybe_truncate(Payload, Len) when size(Payload) < Len -> Payload;
-maybe_truncate(Payload, Len) ->
-    <<Start:Len/binary, _Rest/binary>> = Payload,
-    binary:copy(Start).
-
-payload_part(Payload, Enc) ->
+payload_part(Body, Enc) ->
+    Payload = iolist_to_binary(Body),
     {PL, E} = case Enc of
                   auto -> case is_utf8(Payload) of
                               true -> {Payload, string};

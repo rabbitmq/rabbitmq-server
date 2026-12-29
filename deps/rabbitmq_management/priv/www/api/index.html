@@ -707,8 +707,18 @@ vary: accept, accept-encoding, origin</pre>
             will always be base64 encoded).</li>
             <li>If <code>truncate</code> is present it will truncate the
             message payload if it is larger than the size given (in bytes).</li>
+            <li><code>protocol</code> must be either "amqp091" (the default) or
+            "amqp", which returns the sections of an AMQP 1.0 message.</li>
           </ul>
-          <p><code>truncate</code> is optional; all other keys are mandatory.</p>
+          <p><code>truncate</code> and <code>protocol</code> are optional; all other keys are mandatory.</p>
+          <p>
+            When <code>protocol</code> is "amqp", the payload of a message with <code>data</code>
+            sections or with a string in an <code>amqp-value</code> section is just their content.
+            Any other body is returned in its AMQP 1.0 encoding, as stored in the queue.
+            <code>payload_bytes</code> and <code>truncate</code> apply to the payload in this form,
+            which also counts towards the limit on the total size of the returned messages.
+            This means that the results can differ for equal values that are encoded differently.
+          </p>
           <p>
             Please note that the get path in the HTTP API is intended
             for diagnostics etc - it does not implement reliable
