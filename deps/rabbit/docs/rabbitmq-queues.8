@@ -110,7 +110,7 @@ Selects replicated queues with an even number of replicas
 .El
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-queues grow Qo rabbit@newhost Qc Qo all Qc --vhost-pattern Qo a-vhost Qc --queue-pattern Qo .* Qc
 .\" ------------------------------------
 .It Cm rebalance Ar type Fl -vhost-pattern Ar pattern Fl -queue-pattern Ar pattern
@@ -132,7 +132,7 @@ Only streams
 .El
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-queues rebalance Qo all Qc --vhost-pattern Qo a-vhost Qc --queue-pattern Qo .* Qc
 .\" ------------------------------------
 .It Cm shrink Ar node
@@ -140,7 +140,7 @@ Example:
 Shrinks queue clusters by removing any members (replicas) on the given node.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-queues shrink Qo rabbit@decomissioned-node Qc
 .\" ------------------------------------
 .El
@@ -152,7 +152,7 @@ Example:
 Adds a queue member (replica) on the given node.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-queues add_member --vhost Qo a-vhost Qc Qo a-queue Qc Qo rabbit@new-node Qc
 .\" ------------------------------------
 .It Cm delete_member Ar queue Ar node Fl -vhost Ar virtual-host
@@ -160,7 +160,7 @@ Example:
 Removes a queue member (replica) on the given node.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-queues delete_member --vhost Qo a-vhost Qc Qo a-queue Qc Qo rabbit@decomissioned-node Qc
 .\" ------------------------------------
 .It Cm transfer_leadership Ar queue Ar node Fl -vhost Ar virtual-host
@@ -168,7 +168,7 @@ Example:
 Transfers the leadership of a quorum queue to the given node.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-queues transfer_leadership --vhost Qo a-vhost Qc Qo a-queue Qc Qo rabbit@new-leader-node Qc
 .\" ------------------------------------
 .El
@@ -180,7 +180,7 @@ Example:
 Displays quorum status of a queue.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-queues quorum_status --vhost Qo a-vhost Qc Qo a-queue Qc
 .It Cm peek Ar queue Ar position Fl -vhost Ar virtual-host Fl -timeout
 .Pp
@@ -188,7 +188,7 @@ Displays the details of a message at the given position in the queue.
 This command is currently only supported by quorum queues.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-queues peek --vhost Qo a-vhost Qc Qo a-queue Qc Qo 1 Qc
 .It Cm check_if_cluster_has_classic_queue_mirroring_policy
 .Pp
@@ -196,14 +196,14 @@ Health check that exits with a non-zero code if there are policies in the cluste
 Classic queue mirroring has been deprecated since 2021 and was completely removed in the RabbitMQ 4.0 development cycle.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-queues check_if_cluster_has_classic_queue_mirroring_policy
 .It Cm check_if_node_is_quorum_critical
 .Pp
 Health check that exits with a non-zero code if there are queues with minimum online quorum (queues that would lose their quorum if the target node is shut down).
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-queues check_if_node_is_quorum_critical
 .\" ------------------------------------------------------------------
 .Sh SEE ALSO
