@@ -17,8 +17,7 @@
          prepare/2
         ]).
 
--export([init_from_stream/2,
-         decode_bin_until_footer/1]).
+-export([init_from_stream/2]).
 
 -import(rabbit_misc,
         [maps_put_truthy/3]).

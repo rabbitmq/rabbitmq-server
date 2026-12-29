@@ -226,6 +226,7 @@ all_tests() -> [
     get_fail_test,
     get_amqp_exclusive_queue_test,
     get_amqp_requeue_order_test,
+    get_amqp_body_sections_test,
     publish_test,
     publish_amqp_test,
     publish_amqp_topic_permissions_test,
@@ -1265,12 +1266,7 @@ connections_amqpl(Config) ->
 %% Test that AMQP 1.0 connection can be listed and closed via the rabbitmq_management plugin.
 connections_amqp(Config) ->
     Node = atom_to_binary(rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename)),
-    Port = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_amqp),
-    User = <<"guest">>,
-    OpnConf = #{address => ?config(rmq_hostname, Config),
-                port => Port,
-                container_id => <<"my container">>,
-                sasl => {plain, User, <<"guest">>}},
+    OpnConf = amqp10_connection_config(Config),
     {ok, C1} = amqp10_client:open_connection(OpnConf),
     receive {amqp10_event, {connection, C1, opened}} -> ok
     after 5000 -> ct:fail(opened_timeout)
@@ -1280,7 +1276,7 @@ connections_amqp(Config) ->
     [Connection1] = http_get(Config, "/connections"),
     ?assertMatch(#{node := Node,
                    vhost := <<"/">>,
-                   user := User,
+                   user := <<"guest">>,
                    auth_mechanism := <<"PLAIN">>,
                    protocol := <<"AMQP 1-0">>,
                    client_properties := #{version := _,
@@ -1322,13 +1318,7 @@ connections_amqp(Config) ->
 
 %% Test that AMQP 1.0 sessions and links can be listed via the rabbitmq_management plugin.
 amqp_sessions(Config) ->
-    Port = rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_amqp),
-    User = <<"guest">>,
-    OpnConf = #{address => ?config(rmq_hostname, Config),
-                port => Port,
-                container_id => <<"my container">>,
-                sasl => {plain, User, <<"guest">>}},
-    {ok, C} = amqp10_client:open_connection(OpnConf),
+    {ok, C} = amqp10_client:open_connection(amqp10_connection_config(Config)),
     receive {amqp10_event, {connection, C, opened}} -> ok
     after 5000 -> ct:fail(opened_timeout)
     end,
@@ -4198,6 +4188,66 @@ get_amqp_requeue_order_test(Config) ->
          ?assertEqual(Payloads, Get(ack_requeue_false)),
          http_delete(Config, Path, {group, '2xx'})
      end || Type <- ["classic", "quorum"]].
+
+get_amqp_body_sections_test(Config) ->
+    QName = <<"get_amqp_body_sections_test">>,
+    Path = "/queues/%2F/" ++ binary_to_list(QName),
+    http_put(Config, Path, #{durable => true}, {group, '2xx'}),
+    {ok, C} = amqp10_client:open_connection(amqp10_connection_config(Config)),
+    {ok, Session} = amqp10_client:begin_session_sync(C),
+    {ok, Sender} = amqp10_client:attach_sender_link_sync(
+                     Session, <<"sender">>, rabbitmq_amqp_address:queue(QName)),
+    receive {amqp10_event, {link, Sender, credited}} -> ok
+    after 5000 -> ct:fail(credited_timeout)
+    end,
+    Data = #'v1_0.data'{content = <<"hello ">>},
+    Footer = #'v1_0.footer'{content = [{{symbol, <<"x-f">>}, {utf8, <<"v">>}}]},
+    %% `16#01` is not an AMQP type, so these bodies can only be returned as published.
+    Sequence = #'v1_0.amqp_sequence'{content = [{as_is, 16#01, <<>>}]},
+    SequenceBin = iolist_to_binary(amqp10_framing:encode_bin(Sequence)),
+    LongString = binary:copy(<<"a">>, 256),
+    List = <<14:32, 2:32, 16#80, 5:64, 16#01>>,
+    GetBody = #{count => 1, encoding => base64, protocol => <<"amqp">>},
+    [begin
+         Msg = amqp10_msg:set_message_annotations(
+                 #{<<"x-k">> => <<"v">>},
+                 amqp10_msg:set_application_properties(
+                   #{<<"k">> => <<"v">>}, amqp10_msg:new(<<"tag">>, Body))),
+         ok = amqp10_client:send_msg(Sender, Msg),
+         receive {amqp10_disposition, {accepted, <<"tag">>}} -> ok
+         after 5000 -> ct:fail({accepted_timeout, Body})
+         end,
+         [begin
+              [Truncated] = http_post(Config, Path ++ "/get",
+                                      GetBody#{ackmode => ack_requeue_true, truncate => Len}, ?OK),
+              ?assertEqual(binary:part(Payload, 0, min(Len, byte_size(Payload))),
+                           base64:decode(maps:get(payload, Truncated))),
+              ?assertEqual(byte_size(Payload), maps:get(payload_bytes, Truncated))
+          end || Len <- [0, 10]],
+         [Full] = http_post(Config, Path ++ "/get",
+                            GetBody#{ackmode => ack_requeue_false}, ?OK),
+         ?assertEqual(Payload, base64:decode(maps:get(payload, Full))),
+         ?assertEqual(byte_size(Payload), maps:get(payload_bytes, Full)),
+         ?assertEqual(#{k => <<"v">>}, maps:get(application_properties, Full)),
+         ?assertMatch(#{'x-k' := <<"v">>}, maps:get(message_annotations, Full))
+     end || {Body, Payload} <-
+                [{[Data, Data, Footer], <<"hello hello ">>},
+                 {[#'v1_0.data'{content = <<"0123456789">>}, Data], <<"0123456789hello ">>},
+                 {#'v1_0.amqp_value'{content = {binary, <<"b">>}}, <<0, 16#53, 16#77, 16#a0, 1, "b">>},
+                 {#'v1_0.amqp_value'{content = {symbol, <<"s">>}}, <<0, 16#53, 16#77, 16#a3, 1, "s">>},
+                 {[Sequence, Sequence], <<SequenceBin/binary, SequenceBin/binary>>},
+                 {#'v1_0.amqp_value'{content = {utf8, <<"v">>}}, <<"v">>},
+                 {#'v1_0.amqp_value'{content = {utf8, LongString}}, LongString},
+                 {#'v1_0.amqp_value'{content = {as_is, 16#d0, List}},
+                  <<0, 16#53, 16#77, 16#d0, List/binary>>}]],
+    ok = amqp10_client:close_connection(C),
+    http_delete(Config, Path, {group, '2xx'}).
+
+amqp10_connection_config(Config) ->
+    #{address => ?config(rmq_hostname, Config),
+      port => rabbit_ct_broker_helpers:get_node_config(Config, 0, tcp_port_amqp),
+      container_id => <<"my container">>,
+      sasl => {plain, <<"guest">>, <<"guest">>}}.
 
 
 -define(LARGE_BODY_BYTES, 5000000).
