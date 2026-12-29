@@ -138,6 +138,8 @@ filter_by_field_test(_) ->
             {state, undefined},
             {peer_cert_subject, ''},
             {recv_oct_details, [{rate, 0.5}]},
+            {arguments, #{<<"long">> => <<(binary:copy(<<"a">>, 1024))/binary, "b">>,
+                          <<"max">> => binary:copy(<<"a">>, 1024)}},
             {client_properties,
              #{<<"some_custom_property">> => <<"(zone-a) orchard-1:5672">>,
                <<"product">> => <<"apples">>,
@@ -168,6 +170,11 @@ filter_by_field_test(_) ->
     ?assertEqual(false, F("client_properties.capabilities", "x", "false")),
     ?assertEqual(false, F("client_properties.array", "a", "false")),
     ?assertEqual(false, F("name.nested", "x", "false")),
+
+    ?assertEqual(true, F("arguments.long", lists:duplicate(1024, $A), "false")),
+    ?assertEqual(false, F("arguments.long", "b", "false")),
+    ?assertEqual(false, F("arguments.long", "a$", "true")),
+    ?assertEqual(true, F("arguments.max", "^a+$", "true")),
 
     MqttItem = [{name, <<"[::1]:59091 -> [::1]:1883">>},
                 {client_properties, #{client_id => <<"mqtt-sensor-gateway">>,

@@ -3369,6 +3369,8 @@ connections_filter_by_client_property_test(Config) ->
         ?assertEqual(2, Count("&filter_field=&name=127.0.0.1")),
 
         TooLong = lists:duplicate(1025, $a),
+        http_get(Config, Page ++ "&name=" ++ TooLong, ?BAD_REQUEST),
+        http_get(Config, "/connections?name=" ++ TooLong, ?OK),
         http_get(Config, Page ++ "&name=x&filter_field=" ++ TooLong, ?BAD_REQUEST),
         http_get(Config, Page ++ "&name=x&filter_field=.", ?BAD_REQUEST),
         %% Endpoints that do not paginate ignore the pagination parameters.

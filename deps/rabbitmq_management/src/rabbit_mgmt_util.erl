@@ -71,6 +71,7 @@
 -define(MAX_RANGE, 500).
 -define(MAX_LIST_RANGE, 60).
 -define(MAX_FILTER_LENGTH, 1024).
+-define(MAX_FILTERED_VALUE_LENGTH, 1024).
 
 %% Erlang's own ceiling for a receive/gen_server/gen_event/rpc timeout value.
 -define(MAX_HTTP_TIMEOUT, 4294967295).
@@ -533,6 +534,8 @@ maybe_filter_context(List, _) ->
 
 match_value(undefined, _ValueTag, _) ->
     false;
+match_value(Value, _ValueTag, "true") when byte_size(Value) > ?MAX_FILTERED_VALUE_LENGTH ->
+    false;
 match_value(Value, ValueTag, UseRegex) when UseRegex =:= "true" ->
     case rabbit_re:run(Value, ValueTag, [caseless]) of
         {match, _} -> true;
@@ -540,12 +543,12 @@ match_value(Value, ValueTag, UseRegex) when UseRegex =:= "true" ->
         nomatch -> false
     end;
 match_value(Value, ValueTag, _) ->
-    Pos = string:str(string:lowercase(binary_to_list(Value)),
-        string:lowercase(ValueTag)),
-    case Pos of
-        Pos  when Pos > 0 -> true;
-        _ -> false
-    end.
+    Prefix = binary:part(Value, 0, min(byte_size(Value), ?MAX_FILTERED_VALUE_LENGTH)),
+    binary:match(lowercase_bytes(binary_to_list(Prefix)),
+                 lowercase_bytes(ValueTag)) =/= nomatch.
+
+lowercase_bytes(Bytes) ->
+    list_to_binary(string:lowercase(Bytes)).
 
 maybe_filter_by_keyword(Field, ValueTag, Item, UseRegex) when
       is_list(ValueTag), length(ValueTag) > 0 ->
@@ -574,12 +577,10 @@ filter_text(unknown)              -> undefined;
 filter_text(V) when is_atom(V)    -> atom_to_binary(V, utf8);
 filter_text(_)                    -> undefined.
 
-validate_name_filter(undefined, _) ->
-    undefined;
-validate_name_filter(Name, "true") when length(Name) > ?MAX_FILTER_LENGTH ->
+validate_name_filter(Name) when length(Name) > ?MAX_FILTER_LENGTH ->
     throw({error, invalid_pagination_parameters,
-           "name filter regex is too long"});
-validate_name_filter(Name, _) ->
+           "name filter is too long"});
+validate_name_filter(Name) ->
     Name.
 
 validate_filter_field(undefined) ->
@@ -612,15 +613,14 @@ check_request_param(V, ReqData) ->
 pagination_params(ReqData) ->
     PageNum  = check_request_param(<<"page">>, ReqData),
     PageSize = check_request_param(<<"page_size">>, ReqData),
-    Name0 = get_value_param(<<"name">>, ReqData),
+    Name = get_value_param(<<"name">>, ReqData),
     UseRegex = get_value_param(<<"use_regex">>, ReqData),
-    Name = validate_name_filter(Name0, UseRegex),
     case {PageNum, PageSize} of
         {undefined, _} ->
             undefined;
     {PageNum, undefined} when is_integer(PageNum) andalso PageNum > 0 ->
             #pagination{page = PageNum, page_size = ?DEFAULT_PAGE_SIZE,
-                name =  Name, use_regex = UseRegex,
+                name = validate_name_filter(Name), use_regex = UseRegex,
                 filter_field = filter_field_param(ReqData)};
         {PageNum, PageSize}  when is_integer(PageNum)
                                   andalso is_integer(PageSize)
@@ -628,7 +628,7 @@ pagination_params(ReqData) ->
                                   andalso (PageSize > 0)
                                   andalso (PageSize =< ?MAX_PAGE_SIZE) ->
             #pagination{page = PageNum, page_size = PageSize,
-                name =  Name, use_regex = UseRegex,
+                name = validate_name_filter(Name), use_regex = UseRegex,
                 filter_field = filter_field_param(ReqData)};
         _ -> throw({error, invalid_pagination_parameters,
                     io_lib:format("Invalid pagination parameters: page number ~tp, page size ~tp",
