@@ -260,7 +260,7 @@ The default timeout is 10 seconds.
 A suitable pid file is created by the
 .Xr rabbitmq-server 8
 script.
-By default, this is located in the Mnesia directory.
+By default, this is located in the node data directory.
 Modify the
 .Ev RABBITMQ_PID_FILE
 environment variable to change the location.
@@ -297,63 +297,14 @@ For example, this command displays the nodes in the cluster:
 .\" ------------------------------------------------------------------
 .It Cm force_boot
 .Pp
-Ensures that the node will start next time, even if it was not the last
-to shut down.
-.Pp
-Normally when you shut down a RabbitMQ cluster altogether, the first
-node you restart should be the last one to go down, since it may have
-seen things happen that other nodes did not.
-But sometimes that's not possible: for instance, if the entire cluster
-loses power then all nodes may think they were not the last to shut
-down.
-.Pp
-In such a case you can invoke
-.Cm force_boot
-while the node is down.
-This will tell the node to unconditionally start the next time you ask
-it.
-Any changes to the cluster after this node shut down will be lost.
-.Pp
-If the last node to go down is permanently lost then you should use
-.Cm forget_cluster_node Fl -offline
-instead of this command, as it will ensure that mirrored queues
-whose leader replica was on the lost node get promoted.
-.Pp
-For example, this will force the node not to wait for other nodes the
-next time it is started:
-.sp
-.Dl rabbitmqctl force_boot
+This command is unsupported with Khepri. See the
+.Lk https://www.rabbitmq.com/docs/metadata-store/failure-recovery "metadata store recovery guide".
 .\" ------------------------------------------------------------------
-.It Cm force_reset Em (deprecated)
+.It Cm force_reset
 .Pp
-Forcefully returns a RabbitMQ node to its virgin state.
-.Pp
-The
-.Cm force_reset
-command differs from
+This command is unsupported with Khepri. Use
 .Cm reset
-in that it resets the node unconditionally, regardless of the current
-management database state and cluster configuration.
-It should only be used as a last resort if the database or cluster
-configuration has been corrupted.
-.Pp
-The
-.Cm force_reset
-command is
-.Sy deprecated .
-It remains available when the Mnesia metadata store is used.
-It is unsupported with the Khepri metadata store.
-.Pp
-For
-.Cm reset
-and
-.Cm force_reset
-to succeed the RabbitMQ application must have been stopped, e.g. with
-.Cm stop_app .
-.Pp
-For example, to reset the RabbitMQ node:
-.sp
-.Dl rabbitmqctl force_reset
+instead.
 .\" ------------------------------------------------------------------
 .It Cm forget_cluster_node Op Fl -offline
 .Bl -tag -width Ds
