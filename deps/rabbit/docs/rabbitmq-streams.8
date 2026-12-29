@@ -134,7 +134,7 @@ node flag instructs the command to try to place the leader on a specific node du
 .Pp
 Example:
 .Sp
-.Dl rabbitmq-streams restart_stream --vhost Qo a-vhost Qc Qo a-stream Qc --preferred-leader-node Qo node
+.Dl rabbitmq-streams restart_stream --vhost Qo a-vhost Qc Qo a-stream Qc --preferred-leader-node Qo node Qc
 .\" ------------------------------------
 .El
 .Ss Stream plugin
@@ -443,7 +443,6 @@ for each consumer attached to the stream-1 stream and belonging to the stream-1 
 .It Cm list_stream_tracking Ar stream Oo Fl -all | Fl -offset | Fl -writer Oc Oo Fl -vhost Ar vhost Oc
 .Pp
 Lists tracking information for a stream.
-.Pp
 .Bl -tag -width Ds
 .It Ar stream
 The name of the stream.
