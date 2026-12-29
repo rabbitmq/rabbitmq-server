@@ -93,7 +93,6 @@ To learn more, see the
 .\" ------------------------------------------------------------------
 .Sh COMMANDS
 .\" ------------------------------------
-.Pp
 Most commands provided by
 .Nm
 inspect node and cluster state or perform health checks.
@@ -120,9 +119,7 @@ commands accept an optional virtual host parameter for which to display
 results.
 The default value is
 .Qq / .
-.El
 .Ss Help
-.Bl -tag -width Ds
 .\" ------------------------------------
 .Bl -tag -width Ds
 .It Cm help Oo Fl l Oc Op Ar command_name
@@ -479,7 +476,7 @@ See
 in
 .Xr rabbitmqctl 8
 .\" ------------------------------------
-.It Cm list_unresponsive_queues Oc Oo Fl -local Oc Oo Fl -queue-timeout Ar seconds Oc Oo Ar column ... Oc Op Fl -no-table-headers
+.It Cm list_unresponsive_queues Oo Fl -local Oc Oo Fl -queue-timeout Ar seconds Oc Oo Ar column ... Oc Op Fl -no-table-headers
 .Pp
 See
 .Cm list_unresponsive_queues
@@ -703,6 +700,7 @@ See
 .Cm check_if_node_is_quorum_critical
 in
 .Xr rabbitmq-queues 8
+.El
 .\" ------------------------------------------------------------------
 .Sh SEE ALSO
 .\" ------------------------------------------------------------------
