@@ -59,6 +59,7 @@ register() ->
                           {operator_policy_validator, <<"acquired-limit">>},
                           {operator_policy_validator, <<"queue-version">>},
                           {operator_policy_validator, <<"overflow">>},
+                          {operator_policy_validator, <<"stream-max-segment-size-bytes">>},
                           {policy_merge_strategy, <<"expires">>},
                           {policy_merge_strategy, <<"message-ttl">>},
                           {policy_merge_strategy, <<"max-length">>},
@@ -68,7 +69,8 @@ register() ->
                           {policy_merge_strategy, <<"delivery-limit">>},
                           {policy_merge_strategy, <<"acquired-limit">>},
                           {policy_merge_strategy, <<"queue-version">>},
-                          {policy_merge_strategy, <<"overflow">>}]],
+                          {policy_merge_strategy, <<"overflow">>},
+                          {policy_merge_strategy, <<"stream-max-segment-size-bytes">>}]],
     ok.
 
 -spec validate_policy([{binary(), term()}]) -> rabbit_policy_validator:validate_results().
@@ -253,6 +255,8 @@ merge_policy_value(<<"acquired-limit">>, Val, OpVal) ->
 merge_policy_value(<<"queue-version">>, _Val, OpVal) ->
     OpVal;
 merge_policy_value(<<"overflow">>, _Val, OpVal) ->
+    OpVal;
+merge_policy_value(<<"stream-max-segment-size-bytes">>, _Val, OpVal) ->
     OpVal;
 merge_policy_value(_Key, Val, OpVal)
   when is_boolean(Val) andalso
