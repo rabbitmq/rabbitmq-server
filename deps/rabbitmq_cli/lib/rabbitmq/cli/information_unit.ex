@@ -52,10 +52,6 @@ defmodule RabbitMQ.CLI.InformationUnit do
     :rabbit_resource_monitor_misc.parse_information_unit(val)
   end
 
-  def convert(bytes, "bytes") when is_number(bytes) do
-    bytes
-  end
-
   def convert(bytes, unit) when is_number(bytes) do
     do_convert(bytes, String.downcase(unit))
   end
@@ -67,6 +63,8 @@ defmodule RabbitMQ.CLI.InformationUnit do
   def known_unit?(val) do
     MapSet.member?(known_units(), String.downcase(val))
   end
+
+  defp do_convert(bytes, "bytes"), do: bytes
 
   defp do_convert(bytes, "kb") do
     Float.round(bytes / @kilobyte_bytes, 4)
