@@ -879,8 +879,7 @@ publish_coordinator_unavailable(Config) ->
     #'confirm.select_ok'{} = amqp_channel:call(Ch, #'confirm.select'{}),
     amqp_channel:register_confirm_handler(Ch, self()),
     publish(Ch, Q),
-    ok = rabbit_ct_broker_helpers:start_broker(Config, Server0),
-    ok = rabbit_ct_broker_helpers:start_broker(Config, Server2),
+    [{ok, ok}, {ok, ok}] = erpc:multicall([Server0, Server2], rabbit, start, []),
     rabbit_ct_helpers:await_condition(
       fun () ->
               Info = find_queue_info(Config, Server1, [online]),
