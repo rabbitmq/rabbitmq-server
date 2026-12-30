@@ -2758,6 +2758,7 @@ incoming_mgmt_link_transfer(
   #'v1_0.transfer'{
      settled = Settled,
      more = More,
+     aborted = Aborted,
      handle = ?UINT(IncomingHandleInt)},
   Request,
   #state{management_link_pairs = LinkPairs,
@@ -2785,6 +2786,7 @@ incoming_mgmt_link_transfer(
     true = Settled,
     %% In the current implementation, we disallow large incoming management request messages.
     false = default(More, false),
+    false = default(Aborted, false),
     #management_link{name = Name,
                      delivery_count = IncomingDeliveryCount0,
                      credit = IncomingCredit0,
@@ -2879,7 +2881,10 @@ supports_rejected_outcome(#'v1_0.source'{default_outcome = #'v1_0.rejected'{}}) 
 supports_rejected_outcome(_) ->
     false.
 
-control_link_transfer(#'v1_0.transfer'{more = true}, _, State) ->
+control_link_transfer(#'v1_0.transfer'{more = More,
+                                       aborted = Aborted}, _, State)
+  when More =:= true orelse
+       Aborted =:= true ->
     detach_control_link(
       txn_error(?V_1_0_AMQP_ERROR_NOT_IMPLEMENTED,
                 "multi-transfer messages on the control link are not supported", []),
@@ -4288,10 +4293,12 @@ incoming_link_transfer(
                    %% "The delivery-id MUST be supplied on the first transfer of a multi-transfer delivery."
                    delivery_id = ?UINT(DeliveryId),
                    settled = Settled,
-                   state = DeliveryState},
+                   state = DeliveryState,
+                   aborted = Aborted},
   MsgPart,
   Link0 = #incoming_link{multi_transfer_msg = undefined},
-  State) ->
+  State)
+  when Aborted =/= true ->
     %% This is the first transfer of a multi-transfer message.
     TxnId = transfer_txn_id(DeliveryState),
     ok = validate_transfer_txn(TxnId, State),
@@ -4308,7 +4315,8 @@ incoming_link_transfer(
 incoming_link_transfer(
   #'v1_0.transfer'{more = true,
                    delivery_id = DeliveryId,
-                   settled = Settled},
+                   settled = Settled,
+                   aborted = Aborted},
   MsgPart,
   Link0 = #incoming_link{
              max_message_size = MaxMessageSize,
@@ -4317,7 +4325,8 @@ incoming_link_transfer(
                                              payload_size = PayloadSize0,
                                              delivery_id = FirstDeliveryId,
                                              settled = FirstSettled}},
-  State) ->
+  State)
+  when Aborted =/= true ->
     %% This is a continuation transfer with even more transfers to come.
     validate_multi_transfer_delivery_id(DeliveryId, FirstDeliveryId),
     validate_multi_transfer_settled(Settled, FirstSettled),
@@ -4339,6 +4348,33 @@ incoming_link_transfer(
   when Credit =< 0 ->
     Detach = detach(HandleInt, Link, ?V_1_0_LINK_ERROR_TRANSFER_LIMIT_EXCEEDED),
     {error, [Detach]};
+incoming_link_transfer(
+  #'v1_0.transfer'{aborted = true,
+                   delivery_id = DeliveryId,
+                   handle = Handle},
+  _,
+  #incoming_link{delivery_count = DeliveryCount0,
+                 credit = Credit0,
+                 incoming_unconfirmed_map = U,
+                 multi_transfer_msg = MultiTransfer} = Link0,
+  #state{cfg = #cfg{max_link_credit = MaxLinkCredit}} = State) ->
+    %% "An aborted message is implicitly settled." [2.7.5]
+    %% Hence, `settled` may differ from the first transfer, and no DISPOSITION is sent.
+    case MultiTransfer of
+        undefined ->
+            ok;
+        #multi_transfer_msg{delivery_id = FirstDeliveryId} ->
+            ok = validate_multi_transfer_delivery_id(DeliveryId, FirstDeliveryId)
+    end,
+    DeliveryCount = add(DeliveryCount0, 1),
+    {Credit, Reply} = maybe_grant_link_credit(
+                        Credit0 - 1, MaxLinkCredit,
+                        DeliveryCount, map_size(U), Handle),
+    Link = Link0#incoming_link{
+             delivery_count = DeliveryCount,
+             credit = Credit,
+             multi_transfer_msg = undefined},
+    {ok, Reply, Link, State};
 incoming_link_transfer(
   #'v1_0.transfer'{delivery_id = MaybeDeliveryId,
                    delivery_tag = DeliveryTag,

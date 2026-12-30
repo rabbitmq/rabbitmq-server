@@ -162,6 +162,7 @@ groups() ->
        posting_to_unavailable_queue,
        posting_link_error,
        discharge_with_incomplete_delivery,
+       discharge_with_aborted_delivery,
        end_session_with_pending_posting,
        commit_retirement,
        rollback_retirement,
@@ -1354,36 +1355,40 @@ discharge_with_incomplete_delivery(Config) ->
     Sender = attach_sender(Session, rabbitmq_amqp_address:queue(QName)),
     {ok, TxnId} = amqp10_client:declare_txn(Coordinator),
     Counters0 = txn_counters(Config),
-    %% The client sends all frames of a message in one call. We drop the last
-    %% frame of the message that starts with the marker.
-    Marker = <<"drop my last frame">>,
-    Body = <<Marker/binary, (binary:copy(<<"x">>, 500_000))/binary>>,
-    ok = meck:new(amqp10_client_socket, [passthrough, no_link]),
-    try
-        ok = meck:expect(amqp10_client_socket, send,
-                         fun(Socket, [First, _ | _] = Frames) ->
-                                 case binary:match(iolist_to_binary(First), Marker) of
-                                     nomatch ->
-                                         meck:passthrough([Socket, Frames]);
-                                     _ ->
-                                         meck:passthrough([Socket, lists:droplast(Frames)])
-                                 end;
-                            (Socket, Data) ->
-                                 meck:passthrough([Socket, Data])
-                         end),
-        Msg = amqp10_msg:set_txn_id(TxnId, amqp10_msg:new(<<"tag">>, Body, false)),
-        ok = amqp10_client:send_msg(Sender, Msg),
-        ?assertMatch({error, {detached, #'v1_0.error'{condition = ?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK}}},
-                     amqp10_client:discharge_txn(Coordinator, TxnId, false))
-    after
-        ok = meck:unload(amqp10_client_socket)
-    end,
+    ok = send_txn_replace_last_frame(Sender, TxnId, fun(_) -> [] end),
+    ?assertMatch({error, {detached, #'v1_0.error'{condition = ?V_1_0_TRANSACTION_ERROR_TRANSACTION_ROLLBACK}}},
+                 amqp10_client:discharge_txn(Coordinator, TxnId, false)),
     eventually(?_assertEqual(#{transactions_declared_total => 0,
                                transactions_committed_total => 0,
                                transactions_rolled_back_total => 0,
                                transactions_failed_total => 1},
                              diff_counters(txn_counters(Config), Counters0))),
     ?assertEqual(0, message_count(LinkPair, QName)),
+    ok = cleanup(Connection, LinkPair, [QName]).
+
+discharge_with_aborted_delivery(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    {Connection, Session, Coordinator, LinkPair} = init_txn_with_link_pair(Config),
+    ok = declare_qq(LinkPair, QName),
+    Sender = attach_sender(Session, rabbitmq_amqp_address:queue(QName)),
+    {ok, TxnId} = amqp10_client:declare_txn(Coordinator),
+    ok = send_txn(Sender, TxnId, <<"m1">>, false),
+    ?assertEqual({transactional_state, TxnId, accepted}, receive_disposition(<<"m1">>)),
+    ok = send_txn_replace_last_frame(
+           Sender, TxnId,
+           fun(LastFrame) ->
+                   <<_:6/binary, Channel:16, Body/binary>> = iolist_to_binary(LastFrame),
+                   {Described, _} = amqp10_binary_parser:parse(Body),
+                   #'v1_0.transfer'{handle = Handle} = amqp10_framing:decode(Described),
+                   Abort = #'v1_0.transfer'{handle = Handle,
+                                            settled = true,
+                                            aborted = true},
+                   [amqp10_binary_generator:build_frame(
+                      Channel, amqp10_framing:encode_bin(Abort))]
+           end),
+    ok = amqp10_client:discharge_txn(Coordinator, TxnId, false),
+    eventually(?_assertEqual(1, message_count(LinkPair, QName))),
+    ?assertEqual([<<"m1">>], consume(Session, QName, 1)),
     ok = cleanup(Connection, LinkPair, [QName]).
 
 %% Ending the session aborts the transaction at the participants.
@@ -3178,6 +3183,31 @@ attach_sender(Session, Address) ->
 send_txn(Sender, TxnId, Body, Settled) ->
     Msg = amqp10_msg:set_txn_id(TxnId, amqp10_msg:new(Body, Body, Settled)),
     amqp10_client:send_msg(Sender, Msg).
+
+%% The client sends all frames of a message in one call. We replace the last
+%% frame of the message that starts with the marker.
+send_txn_replace_last_frame(Sender, TxnId, Replace) ->
+    Marker = <<"replace my last frame">>,
+    Body = <<Marker/binary, (binary:copy(<<"x">>, 500_000))/binary>>,
+    ok = meck:new(amqp10_client_socket, [passthrough, no_link]),
+    try
+        ok = meck:expect(amqp10_client_socket, send,
+                         fun(Socket, [First, _ | _] = Frames) ->
+                                 case binary:match(iolist_to_binary(First), Marker) of
+                                     nomatch ->
+                                         meck:passthrough([Socket, Frames]);
+                                     _ ->
+                                         meck:passthrough([Socket, lists:droplast(Frames) ++
+                                                                   Replace(lists:last(Frames))])
+                                 end;
+                            (Socket, Data) ->
+                                 meck:passthrough([Socket, Data])
+                         end),
+        Msg = amqp10_msg:set_txn_id(TxnId, amqp10_msg:new(<<"tag">>, Body, false)),
+        ok = amqp10_client:send_msg(Sender, Msg)
+    after
+        ok = meck:unload(amqp10_client_socket)
+    end.
 
 send_txn_cc(Sender, TxnId, Body, CCs) ->
     Msg = amqp10_msg:set_message_annotations(

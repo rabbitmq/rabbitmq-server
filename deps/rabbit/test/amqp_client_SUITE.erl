@@ -123,6 +123,7 @@ groups() ->
        max_message_size_server_to_client,
        multi_transfer_empty_fragments,
        multi_transfer_max_message_size_exceeded,
+       multi_transfer_aborted,
        reuse_link_handle_pipelined_attach,
        reuse_link_handle_after_detach,
        global_counters,
@@ -5023,6 +5024,54 @@ multi_transfer_max_message_size_exceeded(Config) ->
                                         condition = ?V_1_0_LINK_ERROR_MESSAGE_SIZE_EXCEEDED}},
                  raw_recv_until(Sock, 'v1_0.end')),
     ok = gen_tcp:close(Sock).
+
+multi_transfer_aborted(Config) ->
+    QName = atom_to_binary(?FUNCTION_NAME),
+    {Conn, Ch} = rabbit_ct_client_helpers:open_connection_and_channel(Config),
+    #'queue.declare_ok'{} = amqp_channel:call(Ch, #'queue.declare'{queue = QName, durable = true}),
+    ok = rpc(Config, application, set_env, [rabbit, max_link_credit, 4]),
+    Sock = raw_attach_sender(Config, rabbitmq_amqp_address:queue(QName)),
+    ok = rpc(Config, application, unset_env, [rabbit, max_link_credit]),
+    ?assertMatch(#'v1_0.flow'{delivery_count = {uint, 0},
+                              link_credit = {uint, 4}},
+                 raw_recv(Sock)),
+
+    Transfer = fun(DeliveryId, More) ->
+                       raw_frame(#'v1_0.transfer'{handle = {uint, 0},
+                                                  delivery_id = {uint, DeliveryId},
+                                                  delivery_tag = {binary, <<DeliveryId>>},
+                                                  more = More},
+                                 amqp10_framing:encode_bin(#'v1_0.data'{content = <<DeliveryId>>}))
+               end,
+    %% go-amqp, Qpid Proton and ProtonJ2 set `settled` when they abort an unsettled delivery.
+    Abort = #'v1_0.transfer'{handle = {uint, 0},
+                             settled = true,
+                             aborted = true},
+    ok = gen_tcp:send(Sock, [Transfer(0, true),
+                             raw_frame(Abort),
+                             Transfer(1, true),
+                             Transfer(1, true),
+                             raw_frame(Abort#'v1_0.transfer'{more = true}, <<"ignored">>)]),
+    %% Aborted deliveries use up link credit, but get no DISPOSITION.
+    ?assertMatch(#'v1_0.flow'{delivery_count = {uint, 2},
+                              link_credit = {uint, 4}},
+                 raw_recv(Sock)),
+
+    ok = gen_tcp:send(Sock, Transfer(2, false)),
+    ?assertMatch(#'v1_0.disposition'{first = {uint, 2},
+                                     state = #'v1_0.accepted'{}},
+                 raw_recv(Sock)),
+    ?assertMatch({#'basic.get_ok'{message_count = 0}, #amqp_msg{payload = <<2>>}},
+                 amqp_channel:call(Ch, #'basic.get'{queue = QName, no_ack = true})),
+
+    ok = gen_tcp:send(Sock, [Transfer(3, true),
+                             raw_frame(Abort#'v1_0.transfer'{delivery_id = {uint, 4}})]),
+    ?assertMatch(#'v1_0.detach'{error = #'v1_0.error'{
+                                           condition = ?V_1_0_AMQP_ERROR_INVALID_FIELD}},
+                 raw_recv(Sock)),
+    ok = gen_tcp:close(Sock),
+    #'queue.delete_ok'{} = amqp_channel:call(Ch, #'queue.delete'{queue = QName}),
+    ok = rabbit_ct_client_helpers:close_connection_and_channel(Conn, Ch).
 
 reuse_link_handle_pipelined_attach(Config) ->
     {ClassicQ, QuorumQ, Init} = reuse_link_handle_init(Config),
