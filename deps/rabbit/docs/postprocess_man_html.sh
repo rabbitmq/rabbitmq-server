@@ -19,7 +19,7 @@ title: $name
 EOF
 
 $tidy_bin -i --wrap 0 \
-		--asxhtml \
+		-asxhtml \
 		--show-body-only yes \
 		--drop-empty-elements yes \
 		--drop-empty-paras yes \

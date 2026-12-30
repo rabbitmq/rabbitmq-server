@@ -31,11 +31,10 @@ and health checks of RabbitMQ nodes.
 See the
 .Lk https://www.rabbitmq.com/docs "RabbitMQ documentation guides"
 to learn more about RabbitMQ diagnostics, monitoring and health checks.
-
+.Pp
 .Nm
 allows the operator to inspect node and cluster state. A number of
 health checks are available to be used interactively and by monitoring tools.
-
 .Pp
 By default if it is not possible to connect to and authenticate with the target node
 (for example if it is stopped), the operation will fail.
@@ -93,7 +92,6 @@ To learn more, see the
 .\" ------------------------------------------------------------------
 .Sh COMMANDS
 .\" ------------------------------------
-.Pp
 Most commands provided by
 .Nm
 inspect node and cluster state or perform health checks.
@@ -120,9 +118,7 @@ commands accept an optional virtual host parameter for which to display
 results.
 The default value is
 .Qq / .
-.El
 .Ss Help
-.Bl -tag -width Ds
 .\" ------------------------------------
 .Bl -tag -width Ds
 .It Cm help Oo Fl l Oc Op Ar command_name
@@ -219,7 +215,7 @@ See
 to learn more.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics alarms
 .\" ------------------------------------
 .It Cm certificates
@@ -240,7 +236,7 @@ See
 to learn more.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics check_alarms
 .\" ------------------------------------
 .It Cm check_certificate_expiration Oo Fl -unit Ar time_unit Oc Op Fl -within Ar seconds
@@ -259,7 +255,7 @@ years
 .El
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics check_certificate_expiration --unit weeks --within 6
 .\" ------------------------------------
 .It Cm check_local_alarms
@@ -272,7 +268,7 @@ See
 to learn more.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics check_local_alarms
 .\" ------------------------------------
 .It Cm check_port_connectivity
@@ -289,7 +285,7 @@ See
 to learn more.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics check_port_connectivity
 .\" ------------------------------------
 .It Cm check_port_listener Ar port
@@ -303,7 +299,7 @@ See
 to learn more.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics check_port_listener 5672
 .\" ------------------------------------
 .It Cm check_protocol_listener Ar protocol
@@ -316,7 +312,7 @@ See
 to learn more.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics check_protocol_listener mqtt
 .\" ------------------------------------
 .It Cm check_running
@@ -329,7 +325,7 @@ If
 was used to stop the application, this check will fail.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics check_running
 .\" ------------------------------------
 .It Cm check_virtual_hosts
@@ -337,7 +333,7 @@ Example:
 Health check that checks if all vhosts are running in the target node
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics check_virtual_hosts --timeout 60
 .\" ------------------------------------
 .It Cm cipher_suites
@@ -345,7 +341,7 @@ Example:
 Lists cipher suites enabled by default. To list all available cipher suites, add the --all argument.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics cipher_suites --format openssl --all
 .\" ------------------------------------
 .It Cm command_line_arguments
@@ -353,15 +349,15 @@ Example:
 Displays target node's command-line arguments and flags as reported by the runtime.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics command_line_arguments -n rabbit@hostname
 .\" ------------------------------------
-.It Cm consume_event_stream Oo Fl -duration Ar seconds | Fl d Ar seconds Oc Oo Fl -pattern Ar pattern Oc Op Fl -timeout Ar milliseconds
+.It Cm consume_event_stream Oo Fl -duration Ar seconds | Fl d Ar seconds Oc Oo Fl -pattern Ar pattern Oc Op Fl -timeout Ar seconds
 .Pp
 Streams internal events from a running node. Output is jq-compatible.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics consume_event_stream -n rabbit@hostname --duration 20 --pattern "queue_.*"
 .\" ------------------------------------
 .It Cm discover_peers
@@ -373,10 +369,11 @@ See
 to learn more.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics discover_peers --timeout 60
 .\" ------------------------------------
 .It Cm environment
+.Pp
 See
 .Cm environment
 in
@@ -393,7 +390,7 @@ See
 to learn more.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics erlang_cookie_hash -q
 .\" ------------------------------------
 .It Cm erlang_version
@@ -401,7 +398,7 @@ Example:
 Reports target node's Erlang/OTP version.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics erlang_version -q
 .\" ------------------------------------
 .It Cm is_booting
@@ -410,7 +407,7 @@ Reports if RabbitMQ application is currently booting (not booted/running or stop
 the target node.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics is_booting
 .\" ------------------------------------
 .It Cm is_running
@@ -419,7 +416,7 @@ Reports if RabbitMQ application is fully booted and running (that is, not stoppe
 the target node.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics is_running
 .\" ------------------------------------
 .It Cm list_bindings Oo Fl p Ar vhost Oc Op Ar bindinginfoitem ...
@@ -478,7 +475,7 @@ See
 in
 .Xr rabbitmqctl 8
 .\" ------------------------------------
-.It Cm list_unresponsive_queues Oc Oo Fl -local Oc Oo Fl -queue-timeout Ar milliseconds Oc Oo Ar column ... Oc Op Fl -no-table-headers
+.It Cm list_unresponsive_queues Oo Fl -local Oc Oo Fl -queue-timeout Ar seconds Oc Oo Ar column ... Oc Op Fl -no-table-headers
 .Pp
 See
 .Cm list_unresponsive_queues
@@ -496,23 +493,23 @@ See
 to learn more.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics listeners
 .\" ------------------------------------
-.It Cm log_tail Oo Fl -number Ar number | Fl N Ar number  Op Fl -timeout Ar milliseconds
+.It Cm log_tail Oo Fl -number Ar number | Fl N Ar number Oc Op Fl -timeout Ar seconds
 .Pp
 Prints the last N lines of the log on the node
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics log_tail --number 100
 .\" ------------------------------------
-.It Cm log_tail_stream Oo Fl -duration Ar seconds | Fl d Ar seconds Oc Op Fl -timeout Ar milliseconds
+.It Cm log_tail_stream Oo Fl -duration Ar seconds | Fl d Ar seconds Oc Op Fl -timeout Ar seconds
 .Pp
 Streams logs from a running node for a period of time
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics log_tail_stream --duration 60
 .\" ------------------------------------
 .It Cm maybe_stuck
@@ -525,7 +522,7 @@ Identical samples may indicate that the process is not making any progress
 but is not necessarily an indication of a problem.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics maybe_stuck -q
 .\" ------------------------------------
 .It Cm memory_breakdown Op Fl -unit Ar memory_unit
@@ -556,7 +553,7 @@ Example:
 Starts a CLI observer interface on the target node
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics observer --interval 10
 .\" ------------------------------------
 .It Cm ping
@@ -583,22 +580,15 @@ For this command to work, Erlang/OTP on the target node must be compiled with
 microstate accounting support and have the runtime_tools package available.
 .Pp
 Example:
-.Sp
-.Dl rabbitmq-diagnostics runtime_thread_stats --sample-interval 15
-.\" ------------------------------------
-.It Cm schema_info Oo Fl -no_table_headers Oc Oo Ar column ... Oc Op Fl -timeout Ar milliseconds
 .Pp
-See
-.Cm schema_info
-in
-.Xr rabbitmqctl 8
+.Dl rabbitmq-diagnostics runtime_thread_stats --sample-interval 15
 .\" ------------------------------------
 .It Cm server_version
 .Pp
 Reports target node's version.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics server_version -q
 .\" ------------------------------------
 .It Cm status
@@ -619,7 +609,7 @@ See
 to learn more.
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics tls_versions -q
 .El
 .Ss Parameters
@@ -670,18 +660,18 @@ in
 .Ss Node configuration
 .Bl -tag -width Ds
 .\" ------------------------------------
-.It Cm log_location Oo Fl -all | Fl a Oc Op Fl -timeout Ar milliseconds
+.It Cm log_location Oo Fl -all | Fl a Oc Op Fl -timeout Ar seconds
 .Pp
 Shows log file location(s) on target node
 .Pp
 Example:
-.Sp
+.Pp
 .Dl rabbitmq-diagnostics log_location -a
 .El
 .Ss Feature flags
 .Bl -tag -width Ds
 .\" ------------------------------------
-.It Cm list_feature_flags Oo Ar column ... Oc Op Fl -timeout Ar milliseconds
+.It Cm list_feature_flags Oo Ar column ... Oc Op Fl -timeout Ar seconds
 .Pp
 See
 .Cm list_feature_flags
@@ -709,6 +699,7 @@ See
 .Cm check_if_node_is_quorum_critical
 in
 .Xr rabbitmq-queues 8
+.El
 .\" ------------------------------------------------------------------
 .Sh SEE ALSO
 .\" ------------------------------------------------------------------
