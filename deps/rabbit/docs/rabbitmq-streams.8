@@ -283,7 +283,7 @@ For example, this command displays the connection PID, subscription ID and strea
 for each consumer:
 .sp
 .Dl rabbitmq-streams list_stream_consumers connection_pid subscription_id stream
-\" ------------------------------------------------------------------
+.\" ------------------------------------------------------------------
 .It Cm list_stream_publishers Oo Fl p Ar vhost Oc Op Ar publisherinfoitem ...
 .Pp
 Returns registered publishers.
@@ -364,7 +364,7 @@ The name of the super stream to delete.
 .It Ar vhost
 The virtual host of the super stream.
 .El
-\" ------------------------------------------------------------------
+.\" ------------------------------------------------------------------
 .It Cm list_stream_consumer_groups Oo Fl p Ar vhost Oc Op Ar groupinfoitem ...
 .Pp
 Lists groups of stream single active consumers for a vhost.
@@ -396,7 +396,7 @@ For example, this command displays the stream, reference, and number of consumer
 for each group:
 .sp
 .Dl rabbitmq-streams list_stream_consumer_groups stream reference consumers
-\" ------------------------------------------------------------------
+.\" ------------------------------------------------------------------
 .It Cm list_stream_group_consumers Fl -stream Ar stream Fl -reference Ar reference Oo Fl -vhost Ar vhost Oc Op Ar consumerinfoitem ...
 .Pp
 Lists consumers of a stream consumer group in a vhost.
@@ -439,7 +439,7 @@ For example, this command displays the connection name and state
 for each consumer attached to the stream-1 stream and belonging to the stream-1 group:
 .sp
 .Dl rabbitmq-streams list_stream_group_consumers --stream stream-1 --reference stream-1 connection_name state
-\" ------------------------------------------------------------------
+.\" ------------------------------------------------------------------
 .It Cm list_stream_tracking Ar stream Oo Fl -all | Fl -offset | Fl -writer Oc Oo Fl -vhost Ar vhost Oc
 .Pp
 Lists tracking information for a stream.
