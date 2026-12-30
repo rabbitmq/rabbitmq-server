@@ -868,40 +868,34 @@ delete_down_replica(Config) ->
     rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, delete_testcase_queue, [Q]).
 
 publish_coordinator_unavailable(Config) ->
-    %% This testcase leaves Khepri on minority when it is enabled.
-    %% If the Khepri leader is in one of the nodes being stopped, the
-    %% remaining node won't be able to reply to any channel query.
-    %% Let's remove it from the Khepri test suite, as it does not make
-    %% much sense to test something that will randomly work
-    %% depending on where the leader is placed - even though we could
-    %% always select as running node the Khepri leader
     [Server0, Server1, Server2] = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
-    Ch = rabbit_ct_client_helpers:open_channel(Config, Server0),
+    Ch = rabbit_ct_client_helpers:open_channel(Config, Server1),
     Q = ?config(queue_name, Config),
     ?assertEqual({'queue.declare_ok', Q, 0, 0},
-                 declare(Config, Server0, Q, [{<<"x-queue-type">>, longstr, <<"stream">>}])),
+                 declare(Config, Server1, Q, [{<<"x-queue-type">>, longstr, <<"stream">>}])),
     check_leader_and_replicas(Config, [Server0, Server1, Server2]),
-    ok = rabbit_ct_broker_helpers:stop_broker(Config, Server1),
+    %% With mixed versions, `Server1` runs the old version. Keep it running, because
+    %% it does not vote for Khepri members with a newer machine version.
+    ok = rabbit_ct_broker_helpers:stop_broker(Config, Server0),
     ok = rabbit_ct_broker_helpers:stop_broker(Config, Server2),
     rabbit_ct_helpers:await_condition(
       fun () ->
-              N = rabbit_ct_broker_helpers:rpc(Config, Server0, rabbit_nodes, list_running, []),
+              N = rabbit_ct_broker_helpers:rpc(Config, Server1, rabbit_nodes, list_running, []),
               length(N) == 1
       end),
     #'confirm.select_ok'{} = amqp_channel:call(Ch, #'confirm.select'{}),
     amqp_channel:register_confirm_handler(Ch, self()),
     publish(Ch, Q),
-    ok = rabbit_ct_broker_helpers:start_broker(Config, Server1),
+    ok = rabbit_ct_broker_helpers:start_broker(Config, Server0),
     ok = rabbit_ct_broker_helpers:start_broker(Config, Server2),
     rabbit_ct_helpers:await_condition(
       fun () ->
-              Info = find_queue_info(Config, Server0, [online]),
+              Info = find_queue_info(Config, Server1, [online]),
               length(proplists:get_value(online, Info)) == 3
       end),
-    % ?assertExit({{shutdown, {connection_closing, {server_initiated_close, 506, _}}}, _},
-    %%% confirms should be issued when available
+    %% confirms should be issued when available
     amqp_channel:wait_for_confirms(Ch, 60),
-    Ch1 = rabbit_ct_client_helpers:open_channel(Config, Server0),
+    Ch1 = rabbit_ct_client_helpers:open_channel(Config, Server1),
     publish(Ch1, Q),
 
     #'confirm.select_ok'{} = amqp_channel:call(Ch1, #'confirm.select'{}),
