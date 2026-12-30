@@ -488,6 +488,10 @@ mapped(cast, #'v1_0.flow'{handle = {uint, InHandle}} = Flow,
     Links1 = Links#{OutHandle := Link},
     State1 = State#state{links = Links1},
     {keep_state, State1};
+mapped(cast, #'v1_0.transfer'{aborted = true} = Transfer, State) ->
+    handle_aborted_transfer(Transfer, State);
+mapped(cast, {#'v1_0.transfer'{aborted = true} = Transfer, _Payload}, State) ->
+    handle_aborted_transfer(Transfer, State);
 mapped(cast, {#'v1_0.transfer'{handle = {uint, InHandle},
                                more = true} = Transfer, Payload},
        State0) ->
@@ -496,17 +500,8 @@ mapped(cast, {#'v1_0.transfer'{handle = {uint, InHandle},
         {ok, Link} ->
             State = book_partial_transfer_received(update_link(Link, State0)),
             {keep_state, State};
-        {error, {symbol, Reason} = Cond} ->
-            ?LOG_WARNING("amqp10_session: ending session due to ~ts on link ~ts",
-                         [Reason, Link0#link.name]),
-            %% Notify the link owner now, as this peer may not reply to `end` either.
-            Detach = #'v1_0.detach'{handle = uint(Link0#link.output_handle),
-                                    closed = true,
-                                    error = #'v1_0.error'{condition = Cond}},
-            ok = notify_link_detached(Link0, Detach, State0),
-            State = update_link(Link0#link{partial_transfers = undefined}, State0),
-            ok = send_end(State, Cond),
-            {next_state, end_sent, State}
+        {error, Cond} ->
+            end_session_on_link_error(Cond, Link0, State0)
     end;
 mapped(cast, {Transfer0 = #'v1_0.transfer'{handle = {uint, InHandle}},
               Payload0}, State0) ->
@@ -546,12 +541,7 @@ mapped(cast, {Transfer0 = #'v1_0.transfer'{handle = {uint, InHandle}},
                     notify_credit_exhausted(Link3),
                     {keep_state, State};
                 {transfer_limit_exceeded, Link3, State} ->
-                    ?LOG_WARNING("transfer_limit_exceeded for link ~tp", [Link3]),
-                    Link = detach_with_error_cond(Link3,
-                                                  State,
-                                                  ?V_1_0_LINK_ERROR_TRANSFER_LIMIT_EXCEEDED,
-                                                  undefined),
-                    {keep_state, update_link(Link, State)}
+                    {keep_state, detach_transfer_limit_exceeded(Link3, State)}
             end;
         {checksum_error, Expected, Actual} ->
             Description = lists:flatten(
@@ -1034,6 +1024,45 @@ send_detach(Send, {detach, OutHandle}, _From, State = #state{links = Links}) ->
         _ ->
             {{error, link_not_found}, State}
     end.
+
+handle_aborted_transfer(#'v1_0.transfer'{handle = {uint, InHandle}}, State) ->
+    case find_link_by_input_handle(InHandle, State) of
+        {ok, #link{role = receiver} = Link} ->
+            discard_partial_transfers(Link, State);
+        {ok, #link{role = sender} = Link} ->
+            end_session_on_link_error(?V_1_0_AMQP_ERROR_NOT_ALLOWED, Link, State)
+    end.
+
+discard_partial_transfers(Link0, State0) ->
+    case book_transfer_received(State0, Link0#link{partial_transfers = undefined}) of
+        {ok, Link, State} ->
+            {keep_state, auto_flow(Link, State)};
+        {credit_exhausted, Link, State} ->
+            notify_credit_exhausted(Link),
+            {keep_state, State};
+        {transfer_limit_exceeded, Link, State} ->
+            {keep_state, detach_transfer_limit_exceeded(Link, State)}
+    end.
+
+end_session_on_link_error({symbol, Reason} = Cond, Link, State0) ->
+    ?LOG_WARNING("amqp10_session: ending session due to ~ts on link ~ts",
+                 [Reason, Link#link.name]),
+    %% Notify the link owner now, as this peer may not reply to `end` either.
+    Detach = #'v1_0.detach'{handle = uint(Link#link.output_handle),
+                            closed = true,
+                            error = #'v1_0.error'{condition = Cond}},
+    ok = notify_link_detached(Link, Detach, State0),
+    State = update_link(Link#link{partial_transfers = undefined}, State0),
+    ok = send_end(State, Cond),
+    {next_state, end_sent, State}.
+
+detach_transfer_limit_exceeded(Link0, State) ->
+    ?LOG_WARNING("transfer_limit_exceeded for link ~tp", [Link0]),
+    Link = detach_with_error_cond(Link0,
+                                  State,
+                                  ?V_1_0_LINK_ERROR_TRANSFER_LIMIT_EXCEEDED,
+                                  undefined),
+    update_link(Link, State).
 
 detach_with_error_cond(Link = #link{output_handle = OutHandle}, State, Cond, Description) ->
     Err = #'v1_0.error'{condition = Cond,
