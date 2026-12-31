@@ -284,10 +284,14 @@
                          {rabbit_khepri, queue_target_projection_v2_post_enable}}
      }}).
 
-%% Also gates AMQP 1.0 transactions.
+%% Also gates AMQP 1.0 transactions and the topic binding Khepri projection v6.
 -rabbit_feature_flag(
    {'rabbitmq_5.0.0',
     #{desc          => "Allows rolling upgrades to 5.0.x",
       stability     => stable,
-      depends_on    => ['rabbitmq_4.4.0']
+      depends_on    => ['rabbitmq_4.4.0'],
+      callbacks     => #{enable =>
+                         {rabbit_khepri, topic_binding_projection_v6_enable},
+                         post_enable =>
+                         {rabbit_khepri, topic_binding_projection_v6_post_enable}}
      }}).

@@ -22,6 +22,7 @@ all() ->
      empty_binding_key,
      exchange_destinations,
      separate_exchanges,
+     separate_exchanges_delete,
      large_fanout,
      prop_match,
      prop_lifecycle].
@@ -88,6 +89,21 @@ separate_exchanges(Config) ->
     true = rabbit_topic_trie:insert(T, B, XSrc2, <<"a.*">>, d2),
     ?assertEqual([d1], match(T, B, <<"a.b">>, false)),
     ?assertEqual([d2], rabbit_topic_trie:match(T, B, XSrc2, [<<"a">>, <<"b">>], false)).
+
+separate_exchanges_delete(Config) ->
+    {T, B} = ?config(tables, Config),
+    XSrc2 = {<<"/">>, <<"other">>},
+    BKeys = [<<>>, <<"a">>, <<"a.*">>, <<"a.#">>],
+    [true = rabbit_topic_trie:insert(T, B, X, BKey, d) || X <- [?XSRC, XSrc2], BKey <- BKeys],
+    [true = rabbit_topic_trie:delete(T, B, ?XSRC, BKey, d) || BKey <- BKeys],
+    [?assertNot(rabbit_topic_trie:has_match(T, B, ?XSRC, Words))
+     || Words <- [[], [<<"a">>], [<<"a">>, <<"b">>]]],
+    ?assertEqual([{d, <<>>}], rabbit_topic_trie:match(T, B, XSrc2, [], true)),
+    ?assertEqual([{d, <<"a.#">>}, {d, <<"a.*">>}],
+                 lists:sort(rabbit_topic_trie:match(T, B, XSrc2, [<<"a">>, <<"b">>], true))),
+    [true = rabbit_topic_trie:delete(T, B, XSrc2, BKey, d) || BKey <- BKeys],
+    ?assertEqual(0, ets:info(T, size)),
+    ?assertEqual(0, ets:info(B, size)).
 
 large_fanout(Config) ->
     {T, B} = ?config(tables, Config),

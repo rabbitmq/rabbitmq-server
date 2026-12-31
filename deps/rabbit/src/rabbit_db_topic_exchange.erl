@@ -38,12 +38,18 @@ match(#resource{virtual_host = VHost, name = XName} = X, RoutingKey, Opts) ->
         V when V >= 4 ->
             XSrc = {VHost, XName},
             {TrieTab, BindingTab} = rabbit_khepri:topic_trie_table_names(V),
-            Root = case V of
-                       4 -> root;
-                       _ -> {root, XSrc}
-                   end,
             try
-                rabbit_topic_trie:match(TrieTab, BindingTab, XSrc, Root, Words, BKeys)
+                case V of
+                    4 ->
+                        rabbit_topic_trie:match_v5(
+                          TrieTab, BindingTab, XSrc, root, Words, BKeys);
+                    5 ->
+                        rabbit_topic_trie:match_v5(
+                          TrieTab, BindingTab, XSrc, {root, XSrc}, Words, BKeys);
+                    _ ->
+                        rabbit_topic_trie:match(
+                          TrieTab, BindingTab, XSrc, Words, BKeys)
+                end
             catch
                 error:badarg ->
                     []

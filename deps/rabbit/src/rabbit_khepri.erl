@@ -191,6 +191,8 @@
          topic_binding_projection_post_enable/1]).
 -export([topic_binding_projection_v5_enable/1,
          topic_binding_projection_v5_post_enable/1]).
+-export([topic_binding_projection_v6_enable/1,
+         topic_binding_projection_v6_post_enable/1]).
 
 -export([queue_target_table_name/0,
          queue_target_projection_v2_enable/1,
@@ -1830,13 +1832,14 @@ register_rabbit_topic_graph_projection() ->
 %% Uses a single Khepri projection with two ETS tables:
 %%
 %% Trie edges table (set) for fast trie navigation during routing:
-%%   Row:   {{XSrc, ParentNodeId, Word}, ChildNodeId, ChildCount}
+%%   Row:   {{ParentNodeId, Word}, ChildNodeId, ChildCount} (v6)
+%%          {{XSrc, ParentNodeId, Word}, ChildNodeId, ChildCount} (v4, v5)
 %%
 %% Leaf bindings table (ordered_set) for collecting destinations:
 %%   Row:   {{NodeId, BindingKey, Dest}}
 %%
 %% XSrc       = {VHost, ExchangeName} (binaries)
-%% NodeId     = {root, XSrc} (v5) | root (v4) | reference()
+%% NodeId     = {root, XSrc} (v5, v6) | root (v4) | reference()
 %% Word       = binary() (a single topic segment, e.g. <<"foo">>, <<"*">>, <<"#">>)
 %% ChildCount = non_neg_integer() (number of outgoing edges)
 %% Dest       = #resource{}
@@ -1874,12 +1877,17 @@ register_rabbit_topic_trie_projection(Vsn) ->
                               4 -> root;
                               _ -> {root, XSrc}
                           end,
+                   EdgeXSrc = case Vsn of
+                                  4 -> XSrc;
+                                  5 -> XSrc;
+                                  _ -> none
+                              end,
                    case {OldProps, NewProps} of
                        {_, #{data := _}} ->
-                           LeafNodeId = trie_follow_down_create(TrieTab, XSrc, Root, Words),
+                           LeafNodeId = trie_follow_down_create(TrieTab, EdgeXSrc, Root, Words),
                            ets:insert(BindingTab, {{LeafNodeId, BindingKey, Dest}});
                        {#{data := _}, _} ->
-                           case trie_follow_down_get_path(TrieTab, XSrc, Root, Words) of
+                           case trie_follow_down_get_path(TrieTab, EdgeXSrc, Root, Words) of
                                {ok, LeafNodeId, TriePath} ->
                                    ets:delete(BindingTab, {LeafNodeId, BindingKey, Dest}),
                                    trie_gc_path(TrieTab, BindingTab, TriePath);
@@ -1916,7 +1924,7 @@ trie_follow_down_create(TrieTab, XSrc, Root, Words) ->
 trie_follow_down_create(_TrieTab, _XSrc, NodeId, _ParentKey, []) ->
     NodeId;
 trie_follow_down_create(TrieTab, XSrc, ParentId, ParentKey, [Word | Rest]) ->
-    Key = {XSrc, ParentId, Word},
+    Key = trie_edge_key(XSrc, ParentId, Word),
     case ets:lookup_element(TrieTab, Key, 2, undefined) of
         undefined ->
             NewId = make_ref(),
@@ -1940,7 +1948,7 @@ trie_follow_down_get_path(TrieTab, XSrc, Root, Words) ->
 trie_follow_down_get_path(_TrieTab, _XSrc, NodeId, _ParentKey, [], Path) ->
     {ok, NodeId, Path};
 trie_follow_down_get_path(TrieTab, XSrc, ParentId, ParentKey, [Word | Rest], Path) ->
-    Key = {XSrc, ParentId, Word},
+    Key = trie_edge_key(XSrc, ParentId, Word),
     case ets:lookup_element(TrieTab, Key, 2, undefined) of
         undefined ->
             error;
@@ -1948,6 +1956,9 @@ trie_follow_down_get_path(TrieTab, XSrc, ParentId, ParentKey, [Word | Rest], Pat
             trie_follow_down_get_path(TrieTab, XSrc, ChildId, Key, Rest,
                                       [{Key, ParentKey, ChildId} | Path])
     end.
+
+trie_edge_key(none, ParentId, Word) -> {ParentId, Word};
+trie_edge_key(XSrc, ParentId, Word) -> {XSrc, ParentId, Word}.
 
 %% Walk the path bottom-up (path is already in leaf-to-root order).
 %% At each level, if the child node has no outgoing edges and no bindings,
@@ -1989,10 +2000,13 @@ supports_rabbit_khepri_topic_trie_v2() ->
 
 -spec supports_rabbit_khepri_topic_trie_version() -> non_neg_integer().
 supports_rabbit_khepri_topic_trie_version() ->
-    5.
+    6.
 
 -spec topic_trie_table_names(non_neg_integer()) -> {atom(), atom()}.
-topic_trie_table_names(V) when V >= 5 ->
+topic_trie_table_names(V) when V >= 6 ->
+    {rabbit_khepri_topic_trie_v6,
+     rabbit_khepri_topic_binding_v6};
+topic_trie_table_names(5) ->
     {rabbit_khepri_topic_trie_v5,
      rabbit_khepri_topic_binding_v5};
 topic_trie_table_names(4) ->
@@ -2000,6 +2014,14 @@ topic_trie_table_names(4) ->
      rabbit_khepri_topic_binding_v4}.
 
 get_effective_topic_binding_projection_version() ->
+    case rabbit_feature_flags:is_enabled('rabbitmq_5.0.0', non_blocking) of
+        true ->
+            6;
+        _ ->
+            get_effective_topic_binding_projection_version_pre_v6()
+    end.
+
+get_effective_topic_binding_projection_version_pre_v6() ->
     IsV5 = rabbit_feature_flags:is_enabled(topic_binding_projection_v5,
                                            non_blocking),
     case IsV5 of
@@ -2014,6 +2036,21 @@ get_effective_topic_binding_projection_version() ->
                 _ ->
                     3
             end
+    end.
+
+topic_binding_projection_v6_enable(
+  #{feature_name := 'rabbitmq_5.0.0' = FeatureName}) ->
+    ?LOG_DEBUG(
+       "Feature flag `~s`: register topic binding projection v6",
+       [FeatureName],
+       #{domain => ?RMQLOG_DOMAIN_DB}),
+    case register_rabbit_topic_trie_projection(6) of
+        ok ->
+            ok;
+        {error, {khepri, projection_already_exists, _Info}} ->
+            ok;
+        {error, _} = Error ->
+            Error
     end.
 
 topic_binding_projection_v5_enable(
@@ -2046,6 +2083,15 @@ topic_binding_projection_enable(
             Error
     end.
 
+topic_binding_projection_v6_post_enable(
+  #{feature_name := 'rabbitmq_5.0.0' = FeatureName}) ->
+    ?LOG_DEBUG(
+       "Feature flag `~s`: unregister old topic binding projections",
+       [FeatureName],
+       #{domain => ?RMQLOG_DOMAIN_DB}),
+    unregister_old_rabbit_topic_trie_projections(),
+    ok.
+
 topic_binding_projection_v5_post_enable(
   #{feature_name := topic_binding_projection_v5 = FeatureName}) ->
     ?LOG_DEBUG(
@@ -2068,7 +2114,12 @@ unregister_old_rabbit_topic_trie_projections() ->
     OldProjections0 = [{1, rabbit_khepri_topic_trie},
                        {2, rabbit_khepri_topic_trie_v2}],
     OldProjections1 = case get_effective_topic_binding_projection_version() of
-                          V when V >= 5 ->
+                          V when V >= 6 ->
+                              OldProjections0 ++
+                              [{3, rabbit_khepri_topic_trie_v3},
+                               {4, rabbit_khepri_topic_trie_v4},
+                               {5, rabbit_khepri_topic_trie_v5}];
+                          5 ->
                               OldProjections0 ++
                               [{3, rabbit_khepri_topic_trie_v3},
                                {4, rabbit_khepri_topic_trie_v4}];
