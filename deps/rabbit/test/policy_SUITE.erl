@@ -223,7 +223,7 @@ queue_type_specific_policies(Config) ->
         <<".*">>, <<"quorum_queues">>, [{<<"message-ttl">>, 40}]),
 
     rabbit_ct_broker_helpers:set_policy(Config, 0, <<"ttl-policy-stream">>,
-        <<".*">>, <<"streams">>, [{<<"max-age">>, "1h"}]),
+        <<".*">>, <<"streams">>, [{<<"max-age">>, <<"1h">>}]),
 
     declare(Ch, ClassicQ, [{<<"x-queue-type">>, longstr, <<"classic">>}]),
     declare(Ch, QuorumQ, [{<<"x-queue-type">>, longstr, <<"quorum">>}]),
@@ -232,7 +232,7 @@ queue_type_specific_policies(Config) ->
 
     ?assertMatch(20, check_policy_value(Server, ClassicQ, <<"message-ttl">>)),
     ?assertMatch(40, check_policy_value(Server, QuorumQ, <<"message-ttl">>)),
-    ?assertMatch("1h", check_policy_value(Server, StreamQ, <<"max-age">>)),
+    ?assertMatch(<<"1h">>, check_policy_value(Server, StreamQ, <<"max-age">>)),
 
     delete(Ch, ClassicQ),
     delete(Ch, QuorumQ),
