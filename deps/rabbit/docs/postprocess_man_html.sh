@@ -32,8 +32,6 @@ $tidy_bin -i --wrap 0 \
 			level = "#";
 		} else if ($0 ~ /<h2/) {
 			level = "##";
-		} else if ($0 ~ /<h2/) {
-			level = "##";
 		} else if ($0 ~ /<h3/) {
 			level = "###";
 		} else if ($0 ~ /<h4/) {
@@ -51,6 +49,10 @@ $tidy_bin -i --wrap 0 \
 		title = $0;
 		sub(/ *<\/.*/, "", title);
 		sub(/.*> */, "", title);
+
+		if (id == "SEE_ALSO") {
+			inject_echopid = 1;
+		}
 
 		print level, title, "{#" id "}";
 		next;
@@ -74,6 +76,13 @@ $tidy_bin -i --wrap 0 \
 		gsub(/>\*</, ">\\&ast;<", title);
 
 		print level "#", title, "{#" id "}";
+		next;
+	}
+	inject_echopid {
+		inject_echopid = 0;
+		line = $0
+		sub(/<\/p>/, ", <a class=\"Xr\" href=\"rabbitmq-echopid.8\">rabbitmq-echopid(8)</a></p>", line);
+		print line;
 		next;
 	}
 	{
