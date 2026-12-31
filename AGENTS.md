@@ -321,6 +321,7 @@ to all prose: comments, commit messages, pull request descriptions, design docs 
    fractions (`bytes/edge`), single-concept abbreviations (`I/O`), and paths
    or code (`tests/unit/`, `m:f/a`, `queue.declare`)
  * Wrap code identifiers — types, functions, modules, file names, paths — and version numbers (`4.3.5`, `27.x`) in backticks in prose
+ * Mention AMQP 1.0 before AMQP 0-9-1 when both come up: "AMQP 1.0 sessions and AMQP 0-9-1 channels"
  * Both British and American spelling are in use. Match the spelling the file already uses
  * Avoid robotic labels such as `**Thing / other:**`; write a plain sentence or a simple label
  * Match the existing conventions of the file and subdirectory you are
