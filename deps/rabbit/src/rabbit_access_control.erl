@@ -564,7 +564,8 @@ set_max_heap_size_unauthenticated(App) ->
     Size = application:get_env(App, max_heap_size_unauthenticated, Default),
     _ = erlang:process_flag(max_heap_size, #{size => Size,
                                              kill => true,
-                                             error_logger => true}),
+                                             error_logger => true,
+                                             include_shared_binaries => true}),
     ok.
 
 -spec clear_max_heap_size() -> ok.
