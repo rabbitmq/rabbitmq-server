@@ -83,6 +83,12 @@ handle_info(tick, #state{timeout = Timeout} = State) ->
                       end,
               rabbit_core_metrics:queue_stats(QName, Infos),
               ok;
+          ({rabbit_stream_queue, _QName, Pid} = Key, _) ->
+              maybe_delete_reader_counters(Pid, Key);
+          ({rabbit_stream_queue, _QName, _Tag, Pid} = Key, _) ->
+              maybe_delete_reader_counters(Pid, Key);
+          ({rabbit_stream_reader, _QName, _SubscriptionId, Pid} = Key, _) ->
+              maybe_delete_reader_counters(Pid, Key);
           (_, _V) ->
               ok
       end, Data),
@@ -94,3 +100,10 @@ terminate(_Reason, _State) ->
 
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
+
+%% A process that is killed does not close its Osiris readers.
+maybe_delete_reader_counters(Pid, Key) ->
+    case is_process_alive(Pid) of
+        true  -> ok;
+        false -> osiris_counters:delete(Key)
+    end.
