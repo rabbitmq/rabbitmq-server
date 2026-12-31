@@ -57,7 +57,7 @@ handle_cast(_Request, State) ->
 
 handle_info(tick, #state{timeout = Timeout} = State) ->
     Data = osiris_counters:overview(),
-    _ = maps:map(
+    maps:foreach(
       fun ({osiris_writer, QName}, #{offset := Offs,
                                      first_offset := FstOffs}) ->
               COffs = Offs + 1 - FstOffs,

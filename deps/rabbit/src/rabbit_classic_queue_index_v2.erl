@@ -405,7 +405,7 @@ terminate(VHost, Terms, State0 = #qi { dir = Dir,
     %% Flush the buffer.
     State = flush_buffer(State0, full, segment_entry_count()),
     %% Fsync and close all FDs.
-    _ = maps:map(fun(_, Fd) ->
+    maps:foreach(fun(_, Fd) ->
         ok = file:sync(Fd),
         ok = file:close(Fd)
     end, OpenFds),
@@ -422,7 +422,7 @@ delete_and_terminate(State = #qi { dir = Dir,
                                    fds = OpenFds }) ->
     ?DEBUG("~0p", [State]),
     %% Close all FDs.
-    _ = maps:map(fun(_, Fd) ->
+    maps:foreach(fun(_, Fd) ->
         ok = file:close(Fd)
     end, OpenFds),
     %% Erase the data on disk.

@@ -2280,19 +2280,19 @@ eval_replica(_Meta, Node, #member{} = Replica, _LeaderState, _Stream,
     {Replicas#{Node => Replica}, Actions}.
 
 fail_active_actions(Streams, Exclude) ->
-    _ = maps:map(
+    maps:foreach(
       fun (_,  #stream{id = Id,
                        members = Members,
                        mnesia = Mnesia})
             when not is_map_key(Id, Exclude)  ->
-              _ = maps:map(fun(N, M) ->
+              maps:foreach(fun(N, M) ->
                                    fail_action(Id, N, M)
                            end, Members),
               case Mnesia of
                   {updating, E} ->
                       ?LOG_DEBUG("~ts: failing stale action to trigger retry. "
-                                       "Stream ID: ~ts, node: ~w, action: ~w",
-                                       [?MODULE, Id, node(), updating_mnesia]),
+                                 "Stream ID: ~ts, node: ~w, action: ~w",
+                                 [?MODULE, Id, node(), updating_mnesia]),
                       send_self_command({action_failed, Id,
                                          #{action => updating_mnesia,
                                            index => 0,
@@ -2302,9 +2302,7 @@ fail_active_actions(Streams, Exclude) ->
                       ok
               end,
               ok
-      end, Streams),
-
-    ok.
+      end, Streams).
 
 fail_action(_StreamId, _, #member{current = undefined}) ->
     ok;
