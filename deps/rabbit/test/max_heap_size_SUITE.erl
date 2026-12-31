@@ -20,7 +20,8 @@ all() ->
     [{group, tests}].
 
 groups() ->
-    [{tests, [], [default_is_memory_high_watermark,
+    [{tests, [], [unauthenticated,
+                  default_is_memory_high_watermark,
                   zero_memory_high_watermark,
                   absolute_value,
                   session_exceeds_limit]}].
@@ -55,6 +56,19 @@ end_per_testcase(Testcase, Config) ->
 %% -------------------------------------------------------------------
 %% Testcases.
 %% -------------------------------------------------------------------
+
+unauthenticated(_Config) ->
+    {Pid, Ref} = spawn_monitor(
+                   fun() ->
+                           ok = rabbit_process_flag:set_max_heap_size_unauthenticated(rabbit),
+                           Bins = [binary:copy(<<0>>, 1024 * 1024) || _ <- lists:seq(1, 32)],
+                           erlang:garbage_collect(),
+                           exit({survived, length(Bins)})
+                   end),
+    receive
+        {'DOWN', Ref, process, Pid, Reason} ->
+            ?assertEqual(killed, Reason)
+    end.
 
 default_is_memory_high_watermark(Config) ->
     MemoryLimit = rpc(Config, vm_memory_monitor, get_memory_limit, []),

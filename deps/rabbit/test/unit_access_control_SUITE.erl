@@ -31,8 +31,7 @@ groups() ->
           tune_ok_with_channel_max_above_maximum,
           expand_topic_permission_prop,
           is_loopback_prop,
-          check_user_loopback_prop,
-          max_heap_size_unauthenticated
+          check_user_loopback_prop
       ]},
       {sequential_tests, [], [
           login_with_credentials_but_no_password,
@@ -645,19 +644,6 @@ expected_is_loopback({0, 0, 0, 0, 0, 65535, AB, CD}) ->
 expected_is_loopback(_)                          -> false.
 
 %% Test AMQP 1.0 §2.2
-max_heap_size_unauthenticated(_Config) ->
-    {Pid, Ref} = spawn_monitor(
-                   fun() ->
-                           ok = rabbit_access_control:set_max_heap_size_unauthenticated(rabbit),
-                           Bins = [binary:copy(<<0>>, 1024 * 1024) || _ <- lists:seq(1, 32)],
-                           erlang:garbage_collect(),
-                           exit({survived, length(Bins)})
-                   end),
-    receive
-        {'DOWN', Ref, process, Pid, Reason} ->
-            ?assertEqual(killed, Reason)
-    end.
-
 version_negotiation(Config) ->
     ok = rabbit_ct_broker_helpers:rpc(Config, ?MODULE, version_negotiation1, [Config]).
 

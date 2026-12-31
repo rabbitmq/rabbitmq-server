@@ -9,6 +9,7 @@
 
 
 -export([adjust_for_message_handling_proc/0,
+         set_max_heap_size_unauthenticated/1,
          set_max_heap_size/0
         ]).
 
@@ -23,6 +24,20 @@ adjust_for_message_handling_proc() ->
     %% testing for processes that may buffer messages, whilst not being
     %% ridiculously large.
     process_flag(min_bin_vheap_size, 46422 * 32),
+    ok.
+
+%% Limit heap size for unauthenticated connections as a defense-in-depth
+%% mechanism to protect the RabbitMQ node against pre-authentication memory
+%% exhaustion attacks.
+-spec set_max_heap_size_unauthenticated(atom()) -> ok.
+set_max_heap_size_unauthenticated(App) ->
+    %% 16 MiB by default
+    Default = 16 * 1024 * 1024 div erlang:system_info(wordsize),
+    Size = application:get_env(App, max_heap_size_unauthenticated, Default),
+    _ = erlang:process_flag(max_heap_size, #{size => Size,
+                                             kill => true,
+                                             error_logger => true,
+                                             include_shared_binaries => true}),
     ok.
 
 %% Limit the heap size of a process that serves a single client, so that this

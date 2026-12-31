@@ -155,7 +155,7 @@ init([KeepaliveSup,
         transport := ConnTransport}]) ->
     process_flag(trap_exit, true),
     logger:set_process_metadata(#{domain => ?RMQLOG_DOMAIN_CONN}),
-    rabbit_access_control:set_max_heap_size_unauthenticated(rabbitmq_stream),
+    rabbit_process_flag:set_max_heap_size_unauthenticated(rabbitmq_stream),
     {ok, Sock} =
         rabbit_networking:handshake(Ref,
                                     application:get_env(rabbitmq_stream,
