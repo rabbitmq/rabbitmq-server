@@ -32,8 +32,6 @@ $tidy_bin -i --wrap 0 \
 			level = "#";
 		} else if ($0 ~ /<h2/) {
 			level = "##";
-		} else if ($0 ~ /<h2/) {
-			level = "##";
 		} else if ($0 ~ /<h3/) {
 			level = "###";
 		} else if ($0 ~ /<h4/) {
