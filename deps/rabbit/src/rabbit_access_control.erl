@@ -18,8 +18,7 @@
          check_user_id/2]).
 
 -export([permission_cache_can_expire/1, update_state/2, expiry_timestamp/1]).
--export([set_max_heap_size_unauthenticated/1,
-         clear_max_heap_size/0]).
+-export([set_max_heap_size_unauthenticated/1]).
 
 -ifdef(TEST).
 -export([check_user_id0/2]).
@@ -566,10 +565,4 @@ set_max_heap_size_unauthenticated(App) ->
                                              kill => true,
                                              error_logger => true,
                                              include_shared_binaries => true}),
-    ok.
-
--spec clear_max_heap_size() -> ok.
-clear_max_heap_size() ->
-    %% "If set to zero, the heap size limit is disabled."
-    _ = erlang:process_flag(max_heap_size, 0),
     ok.

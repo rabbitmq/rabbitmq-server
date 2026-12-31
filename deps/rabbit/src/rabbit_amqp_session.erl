@@ -554,6 +554,7 @@ init({ReaderPid, WriterPid, ChannelNum, MaxFrameSize, User, Vhost, ContainerId, 
             ok
     end,
     rabbit_process_flag:adjust_for_message_handling_proc(),
+    rabbit_process_flag:set_max_heap_size(),
     logger:update_process_metadata(#{channel_number => ChannelNum,
                                      amqp_container => ContainerId,
                                      connection => ConnName,

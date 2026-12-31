@@ -56,6 +56,7 @@ groups() ->
        test_super_stream_creation_deletion,
        test_gc_consumers,
        test_gc_publishers,
+       max_heap_size,
        test_update_secret,
        cannot_update_username_after_authenticated,
        cannot_use_another_authmechanism_when_updating_secret,
@@ -1021,6 +1022,24 @@ test_gc_consumers(Config) ->
                                   <<"guest">>]),
     ?awaitMatch(0, consumer_count(Config), ?WAIT),
     ok.
+
+max_heap_size(Config) ->
+    T = gen_tcp,
+    {ok, S} = T:connect("localhost", get_port(T, Config), get_opts(T)),
+    C0 = rabbit_stream_core:init(0),
+    C1 = test_peer_properties(T, S, C0),
+    C2 = test_authenticate(T, S, C1),
+    [Pid] = ?awaitMatch([_], connection_pids(Config), ?WAIT),
+    MemoryLimit = rabbit_ct_broker_helpers:rpc(Config, 0, vm_memory_monitor, get_memory_limit, []),
+    MaxHeapSize = MemoryLimit div erlang:system_info(wordsize),
+    ?assertMatch({max_heap_size, #{size := MaxHeapSize}},
+                 rabbit_ct_broker_helpers:rpc(Config, 0, erlang, process_info,
+                                              [Pid, max_heap_size])),
+    test_close(T, S, C2),
+    closed = wait_for_socket_close(T, S, 10).
+
+connection_pids(Config) ->
+    rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_stream, list, [<<"/">>]).
 
 test_gc_publishers(Config) ->
     Pid = spawn(fun() -> ok end),

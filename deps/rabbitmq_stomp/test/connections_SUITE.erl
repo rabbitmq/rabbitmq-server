@@ -452,7 +452,9 @@ connection_is_tracked(Config) ->
 reader_process_flags(Config) ->
     {ok, Client} = rabbit_stomp_client:connect(get_stomp_port(Config)),
     [Reader] = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_stomp, list, []),
-    ?assertMatch({max_heap_size, #{size := 0}},
+    MemoryLimit = rabbit_ct_broker_helpers:rpc(Config, 0, vm_memory_monitor, get_memory_limit, []),
+    MaxHeapSize = MemoryLimit div erlang:system_info(wordsize),
+    ?assertMatch({max_heap_size, #{size := MaxHeapSize}},
                  rabbit_ct_broker_helpers:rpc(Config, 0, erlang, process_info,
                                               [Reader, max_heap_size])),
     rabbit_stomp_client:disconnect(Client).

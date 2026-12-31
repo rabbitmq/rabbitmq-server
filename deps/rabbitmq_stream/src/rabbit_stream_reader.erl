@@ -1549,7 +1549,7 @@ handle_frame_pre_auth(Transport,
                              {sasl_authenticate, ?RESPONSE_SASL_CHALLENGE,
                               Challenge}};
                         {ok, User = #user{username = Username}} ->
-                            rabbit_access_control:clear_max_heap_size(),
+                            rabbit_process_flag:set_max_heap_size(),
                             case
                                 rabbit_access_control:check_user_loopback(Username,
                                                                           PeerHost)

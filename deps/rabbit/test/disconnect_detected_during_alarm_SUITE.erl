@@ -96,7 +96,7 @@ disconnect_detected_during_alarm(Config, PortKey, SslOptions) ->
 
     %% Set a low memory high watermark.
     rabbit_ct_broker_helpers:rabbitmqctl(Config, A,
-      ["set_vm_memory_high_watermark", "0.000000001"]),
+      ["set_vm_memory_high_watermark", "0"]),
 
     %% Open a connection and a channel.
     Port = rabbit_ct_broker_helpers:get_node_config(Config, A, PortKey),
