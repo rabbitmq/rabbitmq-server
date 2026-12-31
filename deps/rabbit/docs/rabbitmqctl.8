@@ -144,8 +144,6 @@ deletes all persistent messages.
 .Pp
 For
 .Cm reset
-and
-.Cm force_reset
 to succeed the RabbitMQ application must have been stopped, e.g. with
 .Cm stop_app .
 .Pp
@@ -352,9 +350,8 @@ Instructs the node to become a member of the cluster that the specified
 node is in.
 Before clustering, the node is reset, so be careful when using this
 command.
-For this command to succeed the RabbitMQ application must have been
-stopped, e.g. with
-.Cm stop_app .
+The command performs the necessary preparations; stopping the RabbitMQ
+application first is not required.
 .Pp
 After executing the
 .Cm join_cluster
