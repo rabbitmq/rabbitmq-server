@@ -14,7 +14,15 @@
 all() ->
     [
         run_snippets,
-        information_unit_validation
+        {group, validation}
+    ].
+
+groups() ->
+    [
+        {validation, [parallel], [
+            information_unit_validation,
+            stream_default_retention_validation
+        ]}
     ].
 
 %% -------------------------------------------------------------------
@@ -76,3 +84,17 @@ information_unit_validation(_Config) ->
                  cuttlefish_generator:map(Schema, [{["disk_free_limit", "relative"], -1.0}])),
     ?assertNotMatch({error, _, _},
                     cuttlefish_generator:map(Schema, [{["disk_free_limit", "relative"], 1.5}])).
+
+stream_default_retention_validation(_Config) ->
+    Schema = cuttlefish_schema:files(
+               [filename:join(code:priv_dir(rabbit), "schema/rabbit.schema")]),
+    MaxAge = ["stream", "default_retention", "max_age"],
+    MaxBytes = ["stream", "default_retention", "max_length_bytes"],
+    [?assertMatch({error, validation, _},
+                  cuttlefish_generator:map(Schema, [{MaxAge, Value}]),
+                  Value)
+     || Value <- ["0D", "7", "7d", "-1h", "1.5h", "abc"]],
+    [?assertMatch({error, validation, _},
+                  cuttlefish_generator:map(Schema, [{MaxBytes, Value}]),
+                  Value)
+     || Value <- ["10xkb", "1.5GB", "-1", "abc"]].

@@ -2935,6 +2935,34 @@ end}.
     {aliases, ["stream.read_ahead_limit"]}
 ]}.
 
+{mapping, "stream.default_retention.max_age", "rabbit.stream_default_retention", [
+    {datatype, string},
+    {validators, ["is_stream_max_age"]}
+]}.
+
+{mapping, "stream.default_retention.max_length_bytes", "rabbit.stream_default_retention", [
+    {datatype, [integer, string]},
+    {validators, ["is_supported_information_unit"]}
+]}.
+
+{translation, "rabbit.stream_default_retention",
+fun(Conf) ->
+    MaxBytes = case cuttlefish:conf_get("stream.default_retention.max_length_bytes", Conf, undefined) of
+                   undefined -> [];
+                   Bytes ->
+                       {ok, B} = rabbit_resource_monitor_misc:parse_information_unit(Bytes),
+                       [{max_bytes, B}]
+               end,
+    MaxAge = case cuttlefish:conf_get("stream.default_retention.max_age", Conf, undefined) of
+                 undefined -> [];
+                 Age -> [{max_age, rabbit_amqqueue:check_max_age(list_to_binary(Age))}]
+             end,
+    case MaxBytes ++ MaxAge of
+        [] -> cuttlefish:unset();
+        Retention -> Retention
+    end
+end}.
+
 {mapping, "cluster_tags.$tag", "rabbit.cluster_tags", [
     {datatype, [binary]}
 ]}.
@@ -3269,6 +3297,9 @@ end}.
         {error, parse_error} -> false
     end
  end}.
+
+{validator, "is_stream_max_age", "supported formats: 7D, 12h, 30m, 1Y",
+ fun(S) -> is_integer(rabbit_amqqueue:check_max_age(list_to_binary(S))) end}.
 
 {validator, "is_stream_read_ahead", "supported values: true, false, or a size such as 4096, 64KiB or 1MB",
  fun(B) when is_boolean(B) -> true;
