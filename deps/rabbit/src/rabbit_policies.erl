@@ -70,7 +70,8 @@ register() ->
                           {policy_merge_strategy, <<"acquired-limit">>},
                           {policy_merge_strategy, <<"queue-version">>},
                           {policy_merge_strategy, <<"overflow">>},
-                          {policy_merge_strategy, <<"stream-max-segment-size-bytes">>}]],
+                          {policy_merge_strategy, <<"stream-max-segment-size-bytes">>},
+                          {policy_merge_strategy, <<"max-age">>}]],
     ok.
 
 -spec validate_policy([{binary(), term()}]) -> rabbit_policy_validator:validate_results().
@@ -188,13 +189,15 @@ validate_policy0(<<"acquired-limit">>, Value)
 validate_policy0(<<"acquired-limit">>, Value) ->
     {error, "~tp is not a valid acquired limit", [Value]};
 
-validate_policy0(<<"max-age">>, Value) ->
+validate_policy0(<<"max-age">>, Value) when is_binary(Value) ->
     case rabbit_amqqueue:check_max_age(Value) of
         {error, _} ->
             {error, "~tp is not a valid max age", [Value]};
         _ ->
             ok
     end;
+validate_policy0(<<"max-age">>, Value) ->
+    {error, "~tp is not a valid max age", [Value]};
 
 validate_policy0(<<"queue-leader-locator">>, <<"client-local">>) ->
     ok;
@@ -258,6 +261,11 @@ merge_policy_value(<<"overflow">>, _Val, OpVal) ->
     OpVal;
 merge_policy_value(<<"stream-max-segment-size-bytes">>, _Val, OpVal) ->
     OpVal;
+merge_policy_value(<<"max-age">>, Val, OpVal) ->
+    case rabbit_amqqueue:check_max_age(Val) =< rabbit_amqqueue:check_max_age(OpVal) of
+        true  -> Val;
+        false -> OpVal
+    end;
 merge_policy_value(_Key, Val, OpVal)
   when is_boolean(Val) andalso
        is_boolean(OpVal) ->
