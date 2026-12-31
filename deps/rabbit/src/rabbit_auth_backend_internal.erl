@@ -912,15 +912,13 @@ create_user_with_password_hash(Username, PasswordHash, Tags, User, Version, Prec
 preconfigure_permissions(_Username, undefined, _ActingUser) ->
     ok;
 preconfigure_permissions(Username, Map, ActingUser) when is_map(Map) ->
-    _ = maps:map(fun(VHost, M) ->
-                     set_permissions(Username, VHost,
-                                                  maps:get(<<"configure">>, M),
-                                                  maps:get(<<"write">>,     M),
-                                                  maps:get(<<"read">>,      M),
-                                                  ActingUser)
-             end,
-             Map),
-    ok.
+    maps:foreach(fun(VHost, M) ->
+                         set_permissions(Username, VHost,
+                                         maps:get(<<"configure">>, M),
+                                         maps:get(<<"write">>,     M),
+                                         maps:get(<<"read">>,      M),
+                                         ActingUser)
+                 end, Map).
 
 set_user_limits(Username, Definition, ActingUser) when is_list(Definition); is_binary(Definition) ->
     case rabbit_json:try_decode(rabbit_data_coercion:to_binary(Definition)) of

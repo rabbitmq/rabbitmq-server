@@ -1079,7 +1079,7 @@ open(cast,
                        end
                     end,
                     #{}, CorrelationList),
-    _ = maps:map(fun(PublisherId, PublishingIds) ->
+    maps:foreach(fun(PublisherId, PublishingIds) ->
                     Command = {publish_confirm, PublisherId, PublishingIds},
                     send(Transport, S, rabbit_stream_core:frame(Command)),
                     #{PublisherId := #publisher{message_counters = Cnt}} =
