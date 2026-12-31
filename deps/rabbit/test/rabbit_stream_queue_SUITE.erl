@@ -56,7 +56,8 @@ groups() ->
       [restart_single_node,
        recover,
        format,
-       default_retention]},
+       default_retention,
+       operator_policy_caps_retention]},
      {single_node_parallel_1, [parallel], all_tests_1()},
      {single_node_parallel_2, [parallel], all_tests_2()},
      {single_node_parallel_3, [parallel], all_tests_3() ++ [max_length_bytes]},
@@ -2638,10 +2639,13 @@ update_retention_policy(Config) ->
 
 default_retention(Config) ->
     Server = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
+    ?assertNot(rabbit_ct_broker_helpers:is_feature_flag_enabled(
+                 Config, stream_retention_operator_policies)),
     Default = [{max_bytes, 1_000_000}, {max_age, 3_600_000}],
     ok = rabbit_ct_broker_helpers:rpc(Config, 0, application, set_env,
                                       [rabbit, stream_default_retention, Default]),
     Q = ?config(queue_name, Config),
+    Pattern = <<"^", Q/binary, "$">>,
     QMaxAge = <<Q/binary, "_with_max_age">>,
     ?assertEqual({'queue.declare_ok', Q, 0, 0},
                  declare(Config, Server, Q, [{<<"x-queue-type">>, longstr, <<"stream">>}])),
@@ -2649,18 +2653,76 @@ default_retention(Config) ->
                  declare(Config, Server, QMaxAge, [{<<"x-queue-type">>, longstr, <<"stream">>},
                                                    {<<"x-max-age">>, longstr, <<"1D">>}])),
     ?assertEqual(Default, stream_retention(Config, Q)),
-    ?assertEqual([{max_age, 86_400_000}], stream_retention(Config, QMaxAge)),
+    ?assertEqual([{max_bytes, 1_000_000}, {max_age, 86_400_000}],
+                 stream_retention(Config, QMaxAge)),
 
     PolicyName = atom_to_binary(?FUNCTION_NAME),
     ok = rabbit_ct_broker_helpers:set_policy(
-           Config, 0, PolicyName, <<"^", Q/binary, "$">>, <<"queues">>,
-           [{<<"max-length-bytes">>, 10_000}]),
-    ?awaitMatch([{max_bytes, 10_000}], stream_retention(Config, Q), ?TIMEOUT),
+           Config, 0, PolicyName, Pattern, <<"queues">>, [{<<"max-length-bytes">>, 10_000}]),
+    ?awaitMatch([{max_bytes, 10_000}, {max_age, 3_600_000}],
+                stream_retention(Config, Q), ?TIMEOUT),
     ok = rabbit_ct_broker_helpers:clear_policy(Config, 0, PolicyName),
     ?awaitMatch(Default, stream_retention(Config, Q), ?TIMEOUT),
 
+    ?assertMatch({error_string, _},
+                 rabbit_ct_broker_helpers:rpc(
+                   Config, 0, rabbit_policy, set_op,
+                   [<<"/">>, PolicyName, Pattern, [{<<"max-age">>, <<"1h">>}], 0,
+                    <<"queues">>, <<"acting-user">>])),
+    ok = rabbit_ct_broker_helpers:set_operator_policy(
+           Config, 0, PolicyName, Pattern, <<"queues">>, [{<<"max-length-bytes">>, 100_000_000}]),
+    ?awaitMatch([{max_bytes, 100_000_000}, {max_age, 3_600_000}],
+                stream_retention(Config, Q), ?TIMEOUT),
+
+    ok = rabbit_ct_broker_helpers:enable_feature_flag(Config, stream_retention_operator_policies),
+    ?awaitMatch(Default, stream_retention(Config, Q), ?TIMEOUT),
+    ok = rabbit_ct_broker_helpers:set_operator_policy(
+           Config, 0, PolicyName, Pattern, <<"queues">>, [{<<"max-length-bytes">>, 500}]),
+    ?awaitMatch([{max_bytes, 500}, {max_age, 3_600_000}],
+                stream_retention(Config, Q), ?TIMEOUT),
+    ok = rabbit_ct_broker_helpers:set_operator_policy(
+           Config, 0, PolicyName, Pattern, <<"queues">>, [{<<"max-length-bytes">>, 100_000_000}]),
+    ?awaitMatch(Default, stream_retention(Config, Q), ?TIMEOUT),
+
+    ok = rabbit_ct_broker_helpers:clear_operator_policy(Config, 0, PolicyName),
     rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, delete_testcase_queue, [Q]),
     rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, delete_testcase_queue, [QMaxAge]).
+
+operator_policy_caps_retention(Config) ->
+    Server = rabbit_ct_broker_helpers:get_node_config(Config, 0, nodename),
+    ok = rabbit_ct_broker_helpers:enable_feature_flag(Config, stream_retention_operator_policies),
+    Q = ?config(queue_name, Config),
+    Pattern = <<"^", Q/binary, "$">>,
+    ?assertEqual({'queue.declare_ok', Q, 0, 0},
+                 declare(Config, Server, Q, [{<<"x-queue-type">>, longstr, <<"stream">>},
+                                             {<<"x-max-age">>, longstr, <<"1D">>},
+                                             {<<"x-max-length-bytes">>, long, 2_000}])),
+    ?assertEqual([{max_bytes, 2_000}, {max_age, 86_400_000}], stream_retention(Config, Q)),
+
+    PolicyName = atom_to_binary(?FUNCTION_NAME),
+    ok = rabbit_ct_broker_helpers:set_operator_policy(
+           Config, 0, PolicyName, Pattern, <<"queues">>,
+           [{<<"max-age">>, <<"1h">>}, {<<"max-length-bytes">>, 1_000}]),
+    ?awaitMatch([{max_bytes, 1_000}, {max_age, 3_600_000}],
+                stream_retention(Config, Q), ?TIMEOUT),
+
+    ok = rabbit_ct_broker_helpers:set_operator_policy(
+           Config, 0, PolicyName, Pattern, <<"queues">>,
+           [{<<"max-age">>, <<"7D">>}, {<<"max-length-bytes">>, 1_000_000}]),
+    ?awaitMatch([{max_bytes, 2_000}, {max_age, 86_400_000}],
+                stream_retention(Config, Q), ?TIMEOUT),
+
+    ok = rabbit_ct_broker_helpers:set_policy(
+           Config, 0, PolicyName, Pattern, <<"queues">>, [{<<"max-age">>, <<"30D">>}]),
+    ?awaitMatch([{max_bytes, 2_000}, {max_age, 604_800_000}],
+                stream_retention(Config, Q), ?TIMEOUT),
+
+    ok = rabbit_ct_broker_helpers:clear_operator_policy(Config, 0, PolicyName),
+    ?awaitMatch([{max_bytes, 2_000}, {max_age, 2_592_000_000}],
+                stream_retention(Config, Q), ?TIMEOUT),
+
+    ok = rabbit_ct_broker_helpers:clear_policy(Config, 0, PolicyName),
+    rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, delete_testcase_queue, [Q]).
 
 stream_retention(Config, Q) ->
     {ok, Queue} = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_amqqueue, lookup,

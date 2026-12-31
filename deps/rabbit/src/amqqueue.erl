@@ -447,11 +447,11 @@ get_leader_node(#amqqueue{pid = Pid}) -> node(Pid).
 
 % operator_policy
 
--spec get_operator_policy(amqqueue()) -> binary() | none | undefined.
+-spec get_operator_policy(amqqueue()) -> proplists:proplist() | none | undefined.
 
 get_operator_policy(#amqqueue{operator_policy = OpPolicy}) -> OpPolicy.
 
--spec set_operator_policy(amqqueue(), binary() | none | undefined) ->
+-spec set_operator_policy(amqqueue(), proplists:proplist() | none | undefined) ->
     amqqueue().
 
 set_operator_policy(#amqqueue{} = Queue, Policy) ->

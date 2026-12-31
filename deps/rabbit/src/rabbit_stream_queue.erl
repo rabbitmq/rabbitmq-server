@@ -10,6 +10,7 @@
 -include("mc.hrl").
 
 -behaviour(rabbit_queue_type).
+-behaviour(rabbit_policy_validator).
 
 -export([is_enabled/0,
          is_compatible/3,
@@ -49,7 +50,10 @@
          grow/4]).
 -export([format_osiris_event/2]).
 -export([update_stream_conf/2,
-         apply_default_retention/1]).
+         update_stream_conf/3,
+         retention_options/0]).
+-export([validate_policy/1,
+         operator_policies_post_enable/1]).
 -export([readers/1]).
 -export([read_ahead/0]).
 
@@ -130,6 +134,8 @@
                     [queue, <<"stream">>, ?MODULE]}},
      {cleanup,  {rabbit_registry, unregister,
                  [queue, <<"stream">>]}},
+     {mfa,      {rabbit_registry, register,
+                    [operator_policy_validator, <<"max-age">>, ?MODULE]}},
      {requires, rabbit_registry},
      {enables, [rabbit_policy, queue_type_registrations]}
     ]}).
@@ -1272,26 +1278,35 @@ make_stream_conf(Q) ->
     QName = amqqueue:get_name(Q),
     Name = stream_name(QName),
     Formatter = {?MODULE, format_osiris_event, [QName]},
-    apply_default_retention(
-      update_stream_conf(Q, #{reference => QName,
-                              name => Name,
-                              event_formatter => Formatter,
-                              epoch => 1})).
+    update_stream_conf(Q, #{reference => QName,
+                            name => Name,
+                            event_formatter => Formatter,
+                            epoch => 1},
+                       retention_options()).
 
-%% The coordinator state machine calls `update_stream_conf/2`, so the
-%% node-local default is applied separately.
--spec apply_default_retention(Conf) -> Conf when
-      Conf :: #{retention := [osiris:retention_spec()], atom() => term()}.
-apply_default_retention(#{retention := []} = Conf) ->
-    Conf#{retention => application:get_env(rabbit, stream_default_retention, [])};
-apply_default_retention(Conf) ->
-    Conf.
+-type retention_options() :: #{default := [osiris:retention_spec()],
+                               operator_policy_caps := boolean()}.
 
-update_stream_conf(undefined, #{} = Conf) ->
+-spec retention_options() -> retention_options().
+retention_options() ->
+    #{default => application:get_env(rabbit, stream_default_retention, []),
+      operator_policy_caps => rabbit_feature_flags:is_enabled(
+                                stream_retention_operator_policies)}.
+
+%% Only used by the coordinator state machine to replay `policy_changed`
+%% commands, so it must not depend on node-local settings or feature flags.
+update_stream_conf(Q, Conf) ->
+    update_stream_conf(Q, Conf, #{default => [], operator_policy_caps => false}).
+
+-spec update_stream_conf(amqqueue:amqqueue() | undefined, map(), retention_options()) -> map().
+update_stream_conf(undefined, #{} = Conf, _) ->
     Conf;
-update_stream_conf(Q, #{} = Conf) when ?is_amqqueue(Q) ->
-    MaxBytes = args_policy_lookup(<<"max-length-bytes">>, fun policy_precedence/2, Q),
-    MaxAge = max_age(args_policy_lookup(<<"max-age">>, fun policy_precedence/2, Q)),
+update_stream_conf(Q, #{} = Conf, #{default := Default,
+                                    operator_policy_caps := Caps}) when ?is_amqqueue(Q) ->
+    MaxBytes = retention_limit(<<"max-length-bytes">>, fun(V) -> V end,
+                               proplists:get_value(max_bytes, Default), Caps, Q),
+    MaxAge = retention_limit(<<"max-age">>, fun max_age/1,
+                             proplists:get_value(max_age, Default), Caps, Q),
     MaxSegmentSizeBytes = args_policy_lookup(<<"stream-max-segment-size-bytes">>,
                                              fun policy_precedence/2, Q),
     FilterSizeBytes = args_policy_lookup(<<"stream-filter-size-bytes">>,
@@ -1308,6 +1323,54 @@ update_stream_conf(Q, #{} = Conf) when ?is_amqqueue(Q) ->
         filter_size, FilterSizeBytes,
         add_if_defined(max_segment_size_bytes, MaxSegmentSizeBytes,
                        Conf#{retention => Retention}))).
+
+%% Once `stream_retention_operator_policies` is enabled, an operator policy caps
+%% the value from a policy, an optional queue argument or the node default.
+retention_limit(Name, Convert, Default, Caps, Q) ->
+    Own = case Caps of
+              true -> amqqueue:set_operator_policy(Q, undefined);
+              false -> Q
+          end,
+    Limit = with_default(Convert(args_policy_lookup(Name, fun policy_precedence/2, Own)),
+                         Default),
+    case Caps andalso Convert(definition_value(Name, amqqueue:get_operator_policy(Q))) of
+        false -> Limit;
+        undefined -> Limit;
+        Cap when Limit =:= undefined -> Cap;
+        Cap -> min(Limit, Cap)
+    end.
+
+with_default(undefined, Default) -> Default;
+with_default(Value, _) -> Value.
+
+definition_value(_Name, Policy) when Policy =:= undefined; Policy =:= none ->
+    undefined;
+definition_value(Name, Policy) ->
+    rabbit_misc:pget(Name, rabbit_misc:pget(definition, Policy, [])).
+
+-spec validate_policy([{binary(), term()}]) -> rabbit_policy_validator:validate_results().
+validate_policy(Terms) ->
+    case rabbit_feature_flags:is_enabled(stream_retention_operator_policies) of
+        true ->
+            rabbit_policies:validate_policy(Terms);
+        false ->
+            {error, "max-age in operator policies requires the "
+                    "stream_retention_operator_policies feature flag", []}
+    end.
+
+%% Only streams with an operator policy get a different retention. The callback
+%% runs on every node; updating on just one is sufficient and easier to reason about.
+operator_policies_post_enable(#{enabled := true, nodes := Nodes}) ->
+    case lists:min(Nodes) =:= node() andalso rabbit:is_running() of
+        true ->
+            _ = [policy_changed(Q) || Q <- rabbit_amqqueue:list_by_type(?MODULE),
+                                      is_list(amqqueue:get_operator_policy(Q))],
+            ok;
+        false ->
+            ok
+    end;
+operator_policies_post_enable(_) ->
+    ok.
 
 initial_offset(Q) ->
     case rabbit_misc:table_lookup(amqqueue:get_arguments(Q),

@@ -44,9 +44,14 @@ apply(VHost, ActingUser) ->
     end,
     lists:foreach(
         fun(P) ->
-                ok = rabbit_policy:set_op(VHost, P#seeding_policy.name, P#seeding_policy.queue_pattern, P#seeding_policy.definition,
-                                          undefined, P#seeding_policy.apply_to, ActingUser),
-                ?LOG_INFO("Applied default operator policy to vhost '~tp': ~tp", [VHost, P])
+                case rabbit_policy:set_op(VHost, P#seeding_policy.name, P#seeding_policy.queue_pattern, P#seeding_policy.definition,
+                                          undefined, P#seeding_policy.apply_to, ActingUser) of
+                    ok ->
+                        ?LOG_INFO("Applied default operator policy to virtual host '~tp': ~tp", [VHost, P]);
+                    Error ->
+                        ?LOG_WARNING("Could not apply default operator policy to virtual host '~tp': ~tp, error: ~tp",
+                                     [VHost, P, Error])
+                end
         end,
         list_operator_policies(VHost)
     ),

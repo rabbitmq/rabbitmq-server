@@ -243,6 +243,18 @@ ssl_options.crl_sources.1.path = /var/lib/rabbitmq/crls",
                  {<<"vhost_pattern">>, "banana"}]}]}]}]}],
   []},
 
+ {default_policies_operator_max_age,
+ "
+  default_policies.operator.a.queue_pattern = events
+  default_policies.operator.a.apply_to = streams
+  default_policies.operator.a.max_age = 7D
+ ",
+  [{rabbit, [{default_policies, [{operator, [
+      {<<"a">>, [{<<"apply_to">>, <<"streams">>},
+                 {<<"max_age">>, <<"7D">>},
+                 {<<"queue_pattern">>, <<"events">>}]}]}]}]}],
+  []},
+
  {default_vhost_limits,
  "
   default_limits.vhosts.a.pattern = banana

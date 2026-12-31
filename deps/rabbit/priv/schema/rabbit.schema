@@ -787,6 +787,11 @@ end}.
     {datatype, bytesize}
 ]}.
 
+{mapping, "default_policies.operator.$id.max_age", "rabbit.default_policies.operator", [
+    {validators, ["is_stream_max_age"]},
+    {datatype, string}
+]}.
+
 {mapping, "default_policies.operator.$id.max_in_memory_bytes", "rabbit.default_policies.operator", [
         {validators, ["non_zero_positive_integer"]},
         {datatype, bytesize}
@@ -835,6 +840,8 @@ end}.
                     {["default_policies","operator",ID, "queue_pattern"], list_to_binary(V)};
                    ({["default_policies","operator",ID, "apply_to"], V}) ->
                     {["default_policies","operator",ID, "apply_to"], list_to_binary(V)};
+                   ({["default_policies","operator",ID, "max_age"], V}) ->
+                    {["default_policies","operator",ID, "max_age"], list_to_binary(V)};
                    (E) -> E
                 end),
     case Props of
@@ -2942,7 +2949,7 @@ end}.
 
 {mapping, "stream.default_retention.max_length_bytes", "rabbit.stream_default_retention", [
     {datatype, [integer, string]},
-    {validators, ["is_supported_information_unit"]}
+    {validators, ["is_non_zero_information_unit"]}
 ]}.
 
 {translation, "rabbit.stream_default_retention",
@@ -3294,6 +3301,14 @@ end}.
  fun(S) ->
     case rabbit_resource_monitor_misc:parse_information_unit(S) of
         {ok, _} -> true;
+        {error, parse_error} -> false
+    end
+ end}.
+
+{validator, "is_non_zero_information_unit", "supported formats: 500MB, 500MiB, 10GB, 10GiB, 2TB, 2TiB, 10000000000; must be greater than zero",
+ fun(S) ->
+    case rabbit_resource_monitor_misc:parse_information_unit(S) of
+        {ok, N} -> N > 0;
         {error, parse_error} -> false
     end
  end}.

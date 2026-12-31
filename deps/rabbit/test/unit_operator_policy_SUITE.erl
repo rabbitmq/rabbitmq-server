@@ -22,6 +22,8 @@ groups() ->
       {parallel_tests, [parallel], [
           merge_operator_policy_definitions,
           operator_policy_wins_for_stream_max_segment_size_bytes,
+          merge_max_age,
+          max_age_validation,
           conflict_resolution_for_booleans
         ]}
     ].
@@ -110,6 +112,21 @@ operator_policy_wins_for_stream_max_segment_size_bytes(_Config) ->
                  rabbit_policy:merge_operator_definitions(
                    [{definition, [{<<"stream-max-segment-size-bytes">>, 10_000_000}]}],
                    [{definition, [{<<"stream-max-segment-size-bytes">>, 50_000_000}]}])).
+
+merge_max_age(_Config) ->
+    Merge = fun(Val, OpVal) ->
+                    rabbit_policy:merge_operator_definitions(
+                      [{definition, [{<<"max-age">>, Val}]}],
+                      [{definition, [{<<"max-age">>, OpVal}]}])
+            end,
+    ?assertEqual([{<<"max-age">>, <<"12h">>}], Merge(<<"12h">>, <<"7D">>)),
+    ?assertEqual([{<<"max-age">>, <<"12h">>}], Merge(<<"1Y">>, <<"12h">>)),
+    ?assertEqual([{<<"max-age">>, <<"90m">>}], Merge(<<"90m">>, <<"2h">>)).
+
+max_age_validation(_Config) ->
+    ?assertEqual(ok, rabbit_policies:validate_policy([{<<"max-age">>, <<"7D">>}])),
+    [?assertMatch({error, _, _}, rabbit_policies:validate_policy([{<<"max-age">>, V}]))
+     || V <- [7, <<"7">>, true, [<<"7D">>]]].
 
   conflict_resolution_for_booleans(_Config) ->
     ?assertEqual(

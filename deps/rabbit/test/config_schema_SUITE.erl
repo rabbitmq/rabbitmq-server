@@ -97,4 +97,4 @@ stream_default_retention_validation(_Config) ->
     [?assertMatch({error, validation, _},
                   cuttlefish_generator:map(Schema, [{MaxBytes, Value}]),
                   Value)
-     || Value <- ["10xkb", "1.5GB", "-1", "abc"]].
+     || Value <- ["10xkb", "1.5GB", "-1", "abc", "0", "0GB"]].

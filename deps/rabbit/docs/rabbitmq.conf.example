@@ -609,7 +609,7 @@
 ##
 # stream.replication.address_family = inet6
 
-## Default retention for streams that do not configure any.
+## Default retention limits for streams that do not set them.
 ##
 ## Relevant doc guides:
 ##
