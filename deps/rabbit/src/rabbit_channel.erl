@@ -446,6 +446,7 @@ init([Channel, ReaderPid, WriterPid, ConnPid, ConnName, User, VHost,
       Capabilities, CollectorPid, LimiterPid, AmqpParams, PendingReplies]) ->
     process_flag(trap_exit, true),
     rabbit_process_flag:adjust_for_message_handling_proc(),
+    rabbit_process_flag:set_max_heap_size(),
     logger:set_process_metadata(#{domain => ?RMQLOG_DOMAIN_CHAN}),
 
     ?LG_PROCESS_TYPE(channel),

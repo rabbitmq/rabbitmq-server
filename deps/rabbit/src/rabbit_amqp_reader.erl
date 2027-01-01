@@ -576,7 +576,7 @@ handle_connection_frame(
             Error = rabbit_sole_conn:refuse_connection_error(),
             close(Error, State);
         _ ->
-            rabbit_access_control:clear_max_heap_size(),
+            rabbit_process_flag:set_max_heap_size(),
             Timer = maybe_start_credential_expiry_timer(User),
             rabbit_core_metrics:auth_attempt_succeeded(<<>>, Username, amqp10),
             notify_auth(user_authentication_success, Username, State0),

@@ -26,7 +26,7 @@
 -export([get_total_memory/0, get_vm_limit/0,
          get_check_interval/0, set_check_interval/1,
          get_vm_memory_high_watermark/0, set_vm_memory_high_watermark/1,
-         get_memory_limit/0,
+         get_memory_limit/0, get_cached_memory_limit/0,
          %% TODO: refactor in master
          get_memory_use/1,
          get_process_memory/0,
@@ -40,6 +40,7 @@
 -export([parse_line_linux/1, parse_mem_limit/1]).
 
 -define(SERVER, ?MODULE).
+-define(MEMORY_LIMIT_KEY, {?MODULE, memory_limit}).
 
 -record(state, {total_memory,
                 memory_limit,
@@ -71,6 +72,7 @@
 -spec get_vm_memory_high_watermark() -> vm_memory_high_watermark().
 -spec set_vm_memory_high_watermark(vm_memory_high_watermark()) -> 'ok'.
 -spec get_memory_limit() -> non_neg_integer().
+-spec get_cached_memory_limit() -> non_neg_integer().
 -spec get_memory_use(bytes) -> {non_neg_integer(),  float() | infinity};
                     (ratio) -> float() | infinity.
 -spec get_cached_process_memory_and_limit() -> {non_neg_integer(),
@@ -117,6 +119,10 @@ set_vm_memory_high_watermark(Fraction) ->
 
 get_memory_limit() ->
     gen_server:call(?MODULE, get_memory_limit, infinity).
+
+%% Avoids a call to this server for every new connection.
+get_cached_memory_limit() ->
+    persistent_term:get(?MEMORY_LIMIT_KEY, 0).
 
 get_memory_use(bytes) ->
     {ProcessMemory, MemoryLimit} = get_cached_process_memory_and_limit(),
@@ -364,6 +370,7 @@ set_mem_limits(State, MemLimit) ->
         [trunc(MemLim/?ONE_MiB), MemLim,
          trunc(TotalMemory/?ONE_MiB), TotalMemory]
     ),
+    ok = persistent_term:put(?MEMORY_LIMIT_KEY, MemLim),
     internal_update(State #state { total_memory    = TotalMemory,
                                    memory_limit    = MemLim,
                                    memory_config_limit = MemLimit}).

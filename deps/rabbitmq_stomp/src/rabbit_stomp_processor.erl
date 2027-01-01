@@ -426,7 +426,7 @@ process_connect(Implicit, Frame,
                                 false -> Headers0#{?HEADER_SERVER => iolist_to_binary(server_header())}
                             end,
 
-                  rabbit_access_control:clear_max_heap_size(),
+                  rabbit_process_flag:set_max_heap_size(),
 
                   Connected = StateN1#state{cfg = StateN1#state.cfg#cfg{
                                                      session_id = SessionId, version = Version,

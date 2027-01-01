@@ -86,6 +86,7 @@ init({Sock, ReaderPid}) ->
                    monitored_sessions = #{},
                    stats_timer = rabbit_event:init_stats_timer()},
     process_flag(message_queue_data, off_heap),
+    rabbit_process_flag:set_max_heap_size(),
     {ok, State}.
 
 handle_cast({send_command, ChannelNum, Performative}, State0) ->

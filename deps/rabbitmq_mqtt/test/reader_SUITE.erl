@@ -48,7 +48,8 @@ tests() ->
      event_authentication_failure,
      rabbit_mqtt_qos0_queue_overflow,
      connection_churn,
-     failed_login_cleanup
+     failed_login_cleanup,
+     max_heap_size
     ].
 
 suite() ->
@@ -144,6 +145,15 @@ mqtt_connection_pid(ExistingPorts) ->
                                         end, NewPorts),
     {connected, MqttConnectionPid} = erlang:port_info(MqttConnectionPort, connected),
     MqttConnectionPid.
+
+max_heap_size(Config) ->
+    C = connect(atom_to_binary(?FUNCTION_NAME), Config),
+    [Pid] = all_connection_pids(Config),
+    MemoryLimit = rpc(Config, vm_memory_monitor, get_memory_limit, []),
+    MaxHeapSize = MemoryLimit div erlang:system_info(wordsize),
+    ?assertMatch({max_heap_size, #{size := MaxHeapSize}},
+                 rpc(Config, erlang, process_info, [Pid, max_heap_size])),
+    ok = emqtt:disconnect(C).
 
 handle_invalid_packets(Config) ->
     N = rpc(Config, ets, info, [connection_metrics, size]),
