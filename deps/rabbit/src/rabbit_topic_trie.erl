@@ -8,7 +8,7 @@
 %% A topic trie stored in two ETS tables owned by the caller.
 %%
 %% 1. Trie edges table (set): {Key, ChildNodeId, ChildCount}
-%%    Key = {XSrc, ParentNodeId, Word}
+%%    Key = {ParentNodeId, Word}
 %%    Navigation: ets:lookup_element/4 for O(1) edge traversal.
 %%
 %% 2. Leaf bindings table (ordered_set): {{NodeId, BindingKey, Dest}}
@@ -17,10 +17,13 @@
 %%    O(log N) seek followed by O(F) range scan).
 %%
 %% XSrc       = {VHost, ExchangeName} (binaries)
-%% NodeId     = {root, XSrc} | root | reference() | integer()
+%% NodeId     = {root, XSrc} | reference() | integer()
 %% Word       = binary() (a single topic segment, e.g. <<"foo">>, <<"*">>, <<"#">>)
 %% ChildCount = non_neg_integer() (number of outgoing edges)
 %% Dest       = term()
+%%
+%% The root node ID contains the exchange and all other node IDs are unique, so
+%% exchanges can share the tables without the exchange being part of each key.
 %%
 %% Routing walks the trie (branching on literal word, <<"*">>, <<"#">>)
 %% then collects destinations from the bindings table at each matching
@@ -40,7 +43,7 @@
 -export([insert/5,
          delete/5,
          match/5,
-         match/6,
+         match_v5/6,
          has_match/4,
          match_binding_keys/4]).
 
@@ -58,7 +61,7 @@
     boolean().
 insert(TrieTab, BindTab, XSrc, BindingKey, Dest) ->
     Words = rabbit_db_topic_exchange:split_topic_key_binary(BindingKey),
-    Leaf = follow_down_create(TrieTab, XSrc, {root, XSrc}, none, Words),
+    Leaf = follow_down_create(TrieTab, {root, XSrc}, none, Words),
     ets:insert_new(BindTab, {{Leaf, BindingKey, Dest}}).
 
 %% Returns false if the binding did not exist.
@@ -66,7 +69,7 @@ insert(TrieTab, BindTab, XSrc, BindingKey, Dest) ->
     boolean().
 delete(TrieTab, BindTab, XSrc, BindingKey, Dest) ->
     Words = rabbit_db_topic_exchange:split_topic_key_binary(BindingKey),
-    case follow_down_get_path(TrieTab, XSrc, {root, XSrc}, none, Words, []) of
+    case follow_down_get_path(TrieTab, {root, XSrc}, none, Words, []) of
         {ok, Leaf, Path} ->
             case ets:take(BindTab, {Leaf, BindingKey, Dest}) of
                 [_] ->
@@ -85,11 +88,15 @@ delete(TrieTab, BindTab, XSrc, BindingKey, Dest) ->
 -spec match(ets:tab(), ets:tab(), xsrc(), words(), boolean()) ->
     match_result().
 match(TrieTab, BindTab, XSrc, Words, ReturnBindingKeys) ->
-    match(TrieTab, BindTab, XSrc, {root, XSrc}, Words, ReturnBindingKeys).
+    {_Seen, Acc} = trie_match(none, TrieTab, BindTab, {root, XSrc}, Words,
+                              ReturnBindingKeys, 0, {no_memo, []}),
+    Acc.
 
--spec match(ets:tab(), ets:tab(), xsrc(), node_id(), words(), boolean()) ->
+%% Same as `match/5' for the tables of the Khepri topic binding projections v4
+%% and v5, where the edge keys are {XSrc, ParentNodeId, Word}.
+-spec match_v5(ets:tab(), ets:tab(), xsrc(), node_id(), words(), boolean()) ->
     match_result().
-match(TrieTab, BindTab, XSrc, Root, Words, ReturnBindingKeys) ->
+match_v5(TrieTab, BindTab, XSrc, Root, Words, ReturnBindingKeys) ->
     {_Seen, Acc} = trie_match(XSrc, TrieTab, BindTab, Root, Words,
                               ReturnBindingKeys, 0, {no_memo, []}),
     Acc.
@@ -98,7 +105,7 @@ match(TrieTab, BindTab, XSrc, Root, Words, ReturnBindingKeys) ->
 %% collecting the destinations.
 -spec has_match(ets:tab(), ets:tab(), xsrc(), words()) -> boolean().
 has_match(TrieTab, BindTab, XSrc, Words) ->
-    try trie_match(XSrc, TrieTab, BindTab, {root, XSrc}, Words,
+    try trie_match(none, TrieTab, BindTab, {root, XSrc}, Words,
                    has_match, 0, {no_memo, []}) of
         _ -> false
     catch throw:{?MODULE, has_match} -> true
@@ -109,7 +116,7 @@ has_match(TrieTab, BindTab, XSrc, Words) ->
 -spec match_binding_keys(ets:tab(), ets:tab(), xsrc(), words()) ->
     [{node_id(), rabbit_types:binding_key()}].
 match_binding_keys(TrieTab, BindTab, XSrc, Words) ->
-    {_Seen, Acc} = trie_match(XSrc, TrieTab, BindTab, {root, XSrc}, Words,
+    {_Seen, Acc} = trie_match(none, TrieTab, BindTab, {root, XSrc}, Words,
                               binding_keys, 0, {no_memo, []}),
     Acc.
 
@@ -156,12 +163,15 @@ trie_match1(XSrc, TrieTab, BindTab, Node, [W | RestW] = Words, BKeys, Hashes, St
 
 trie_match_try(XSrc, TrieTab, BindTab, Node, Word, MatchFun, RestW, BKeys, Hashes,
                State) ->
-    case ets:lookup_element(TrieTab, {XSrc, Node, Word}, 2, undefined) of
+    case ets:lookup_element(TrieTab, edge_key(XSrc, Node, Word), 2, undefined) of
         undefined ->
             State;
         NextNode ->
             MatchFun(XSrc, TrieTab, BindTab, NextNode, RestW, BKeys, Hashes, State)
     end.
+
+edge_key(none, Node, Word) -> {Node, Word};
+edge_key(XSrc, Node, Word) -> {XSrc, Node, Word}.
 
 trie_match_skip_any(XSrc, TrieTab, BindTab, Node, [], BKeys, Hashes, State) ->
     trie_match(XSrc, TrieTab, BindTab, Node, [], BKeys, Hashes, State);
@@ -233,10 +243,10 @@ format_dest_bkeys([{#resource{kind = exchange} = Dest, _BKey} | Rest], Acc) ->
 format_dest_bkeys([DestBKey | Rest], Acc) ->
     format_dest_bkeys(Rest, [DestBKey | Acc]).
 
-follow_down_create(_TrieTab, _XSrc, NodeId, _ParentKey, []) ->
+follow_down_create(_TrieTab, NodeId, _ParentKey, []) ->
     NodeId;
-follow_down_create(TrieTab, XSrc, ParentId, ParentKey, [Word | Rest]) ->
-    Key = {XSrc, ParentId, Word},
+follow_down_create(TrieTab, ParentId, ParentKey, [Word | Rest]) ->
+    Key = {ParentId, Word},
     case ets:lookup_element(TrieTab, Key, 2, undefined) of
         undefined ->
             NewId = erlang:unique_integer(),
@@ -247,20 +257,20 @@ follow_down_create(TrieTab, XSrc, ParentId, ParentKey, [Word | Rest]) ->
                     _ ->
                         ets:update_counter(TrieTab, ParentKey, {3, 1})
                 end,
-            follow_down_create(TrieTab, XSrc, NewId, Key, Rest);
+            follow_down_create(TrieTab, NewId, Key, Rest);
         ChildId ->
-            follow_down_create(TrieTab, XSrc, ChildId, Key, Rest)
+            follow_down_create(TrieTab, ChildId, Key, Rest)
     end.
 
-follow_down_get_path(_TrieTab, _XSrc, NodeId, _ParentKey, [], Path) ->
+follow_down_get_path(_TrieTab, NodeId, _ParentKey, [], Path) ->
     {ok, NodeId, Path};
-follow_down_get_path(TrieTab, XSrc, ParentId, ParentKey, [Word | Rest], Path) ->
-    Key = {XSrc, ParentId, Word},
+follow_down_get_path(TrieTab, ParentId, ParentKey, [Word | Rest], Path) ->
+    Key = {ParentId, Word},
     case ets:lookup_element(TrieTab, Key, 2, undefined) of
         undefined ->
             error;
         ChildId ->
-            follow_down_get_path(TrieTab, XSrc, ChildId, Key, Rest,
+            follow_down_get_path(TrieTab, ChildId, Key, Rest,
                                  [{Key, ParentKey, ChildId} | Path])
     end.
 

@@ -14,9 +14,9 @@
 
 -include_lib("rabbitmq_ct_helpers/include/rabbit_assert.hrl").
 
--define(TOPIC_TRIE_PROJECTION, rabbit_khepri_topic_trie_v5).
+-define(TOPIC_TRIE_PROJECTION, (element(1, topic_trie_tables(Config)))).
 -define(MAX_HASH_WILDCARDS, 2).
--define(TOPIC_BINDING_PROJECTION, rabbit_khepri_topic_binding_v5).
+-define(TOPIC_BINDING_PROJECTION, (element(2, topic_trie_tables(Config)))).
 
 -export([all/0,
          groups/0,
@@ -44,7 +44,9 @@
          topic_match_exchange_to_exchange/1,
          topic_match_unicode/1,
          prop_topic_match/1,
-         prop_topic_binding_lifecycle/1
+         prop_topic_binding_lifecycle/1,
+         topic_match_separate_exchanges/1,
+         enable_projection_v6/1
         ]).
 
 %% Used by rabbit_topic_trie_SUITE.
@@ -54,12 +56,14 @@
 
 all() ->
     [
-     {group, cluster_size_3}
+     {group, cluster_size_3},
+     {group, projection_v5}
     ].
 
 groups() ->
     [
-     {cluster_size_3, [], khepri_tests()}
+     {cluster_size_3, [], khepri_tests()},
+     {projection_v5, [], [enable_projection_v6]}
     ].
 
 khepri_tests() ->
@@ -79,6 +83,7 @@ khepri_tests() ->
      topic_match_large_fanout,
      topic_match_exchange_to_exchange,
      topic_match_unicode,
+     topic_match_separate_exchanges,
      prop_topic_match,
      prop_topic_binding_lifecycle
     ].
@@ -112,6 +117,24 @@ init_per_group(cluster_size_3 = _Group, Config0) ->
             end;
         {skip, _} = Skip ->
             Skip
+    end;
+init_per_group(projection_v5, Config0) ->
+    case rabbit_ct_helpers:is_mixed_versions() of
+        true ->
+            {skip, "older nodes fail to boot when told to skip a feature "
+             "flag they do not know"};
+        false ->
+            Config1 = rabbit_ct_helpers:set_config(
+                        Config0, [{rmq_nodes_count, 3},
+                                  {rmq_nodename_suffix, projection_v5}]),
+            Config2 = rabbit_ct_helpers:merge_app_env(
+                        Config1,
+                        {rabbit, [{forced_feature_flags_on_init,
+                                   {rel, [], ['rabbitmq_5.0.0']}}]}),
+            rabbit_ct_helpers:run_steps(
+              Config2,
+              rabbit_ct_broker_helpers:setup_steps() ++
+              rabbit_ct_client_helpers:setup_steps())
     end.
 
 end_per_group(_Group, Config) ->
@@ -816,6 +839,105 @@ prop_topic_match(Config) ->
     end,
     passed.
 
+%% The same binding keys on several exchanges, including the empty one, which
+%% binds at the root node.
+topic_match_separate_exchanges(Config) ->
+    VHosts = [<<"test-vhost-separate-1">>, <<"test-vhost-separate-2">>],
+    [setup_vhost(Config, VHost) || VHost <- VHosts],
+    try
+        Bindings = add_same_bindings(Config, VHosts),
+        assert_separate_exchanges(Config, 0, Bindings),
+
+        [{X, _, _} | _] = Bindings,
+        {Removed, Kept} = lists:partition(fun({X0, _, _}) -> X0 =:= X end, Bindings),
+        remove_bindings(Config, Removed),
+        [?assertEqual([], do_match(Config, X, RKey, #{}))
+         || RKey <- [<<>>, <<"a">>, <<"a.b">>, <<"a.b.c">>]],
+        assert_separate_exchanges(Config, 0, Kept),
+
+        remove_bindings(Config, Kept),
+        [?assertEqual(0, count_trie_entries(Config, VHost)) || VHost <- VHosts],
+        [?assertEqual(0, count_binding_entries(Config, VHost)) || VHost <- VHosts]
+    after
+        [cleanup_vhost(Config, VHost) || VHost <- VHosts]
+    end,
+    passed.
+
+enable_projection_v6(Config) ->
+    Nodes = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+    VHosts = [<<"test-vhost-upgrade-1">>, <<"test-vhost-upgrade-2">>],
+    V5Tables = {rabbit_khepri_topic_trie_v5, rabbit_khepri_topic_binding_v5},
+    V6Tables = {rabbit_khepri_topic_trie_v6, rabbit_khepri_topic_binding_v6},
+    [setup_vhost(Config, VHost) || VHost <- VHosts],
+
+    ?assertEqual(V5Tables, topic_trie_tables(Config)),
+    Bindings = add_same_bindings(Config, VHosts),
+    [?awaitMatch(ok, catch assert_separate_exchanges(Config, Node, Bindings), 30000)
+     || Node <- Nodes],
+    [assert_tables(Config, Node, V5Tables, V6Tables) || Node <- Nodes],
+
+    ?assertEqual(ok, rabbit_ct_broker_helpers:enable_feature_flag(
+                       Config, 'rabbitmq_5.0.0')),
+    ?assertEqual(V6Tables, topic_trie_tables(Config)),
+    [begin
+         ?awaitMatch(ok, catch assert_tables(Config, Node, V6Tables, V5Tables), 30000),
+         ?awaitMatch(ok, catch assert_separate_exchanges(Config, Node, Bindings), 30000)
+     end || Node <- Nodes],
+
+    [_, _, Restarted] = Nodes,
+    ok = rabbit_ct_broker_helpers:restart_node(Config, Restarted),
+    ?awaitMatch(ok, catch assert_separate_exchanges(Config, Restarted, Bindings), 60000),
+    assert_tables(Config, Restarted, V6Tables, V5Tables),
+
+    remove_bindings(Config, Bindings),
+    [?awaitMatch({[], []},
+                 {rabbit_ct_broker_helpers:rpc(Config, Node, ets, tab2list,
+                                               [element(1, V6Tables)]),
+                  rabbit_ct_broker_helpers:rpc(Config, Node, ets, tab2list,
+                                               [element(2, V6Tables)])},
+                 30000)
+     || Node <- Nodes],
+    [cleanup_vhost(Config, VHost) || VHost <- VHosts],
+    passed.
+
+assert_tables(Config, Node, {Trie, Bindings}, {OtherTrie, OtherBindings}) ->
+    Exists = [rabbit_ct_broker_helpers:rpc(Config, Node, ets, whereis, [T]) =/= undefined
+              || T <- [Trie, Bindings, OtherTrie, OtherBindings]],
+    ?assertEqual([true, true, false, false], Exists),
+    ok.
+
+add_same_bindings(Config, VHosts) ->
+    [begin
+         X = rabbit_misc:r(VHost, exchange, XName),
+         Q = rabbit_misc:r(VHost, queue, <<XName/binary, "-", BKey/binary>>),
+         {ok, _} = rabbit_ct_broker_helpers:rpc(
+                     Config, 0, rabbit_exchange, declare,
+                     [X, topic, true, false, false, [], <<"test-user">>]),
+         add_binding(Config, X, BKey, Q),
+         {X, BKey, Q}
+     end || VHost <- VHosts,
+            XName <- [<<"x1">>, <<"x2">>],
+            BKey <- [<<>>, <<"a">>, <<"a.b">>, <<"a.*">>, <<"a.#">>, <<"#.c">>]].
+
+remove_bindings(Config, Bindings) ->
+    [ok = rabbit_ct_broker_helpers:rpc(
+            Config, 0, rabbit_binding, remove,
+            [#binding{source = X, key = BKey, destination = Q, args = []},
+             <<"test-user">>])
+     || {X, BKey, Q} <- Bindings].
+
+assert_separate_exchanges(Config, Node, Bindings) ->
+    [?assertEqual(
+        lists:sort([{Q, BKey} || {X0, BKey, Q} <- Bindings,
+                                 X0 =:= X,
+                                 ref_match_filter(BKey, RKey)]),
+        lists:sort(rabbit_ct_broker_helpers:rpc(
+                     Config, Node, rabbit_db_topic_exchange, match,
+                     [X, RKey, #{return_binding_keys => true}])))
+     || X <- lists:usort([X || {X, _, _} <- Bindings]),
+        RKey <- [<<>>, <<"a">>, <<"b">>, <<"a.b">>, <<"a.c">>, <<"a.b.c">>]],
+    ok.
+
 %% Property: inserting and deleting bindings maintains correct projection
 %% table invariants. After inserting N unique bindings, the binding table
 %% should contain exactly N entries for the vhost. After deleting all
@@ -1076,14 +1198,36 @@ sort_dests(List) ->
 
 read_trie_table(Config, Node, VHost, Table) ->
     Entries = rabbit_ct_broker_helpers:rpc(Config, Node, ets, tab2list, [Table]),
-    [Entry || Entry <- Entries,
-              trie_entry_matches_vhost(Entry, VHost)].
+    trie_entries_in_vhost(Entries, VHost).
 
-trie_entry_matches_vhost(Entry, VHost) when is_tuple(Entry) ->
+%% Since v6, only the edges of the root node contain the vhost. An edge that is
+%% not reachable from a root node has leaked, so it is returned for any vhost.
+trie_entries_in_vhost(Entries, VHost) ->
+    Parents = #{ChildId => ParentId || {{ParentId, _Word}, ChildId, _Count} <- Entries},
+    [Entry || Entry <- Entries,
+              trie_entry_matches_vhost(Entry, VHost, Parents)].
+
+trie_entry_matches_vhost(Entry, VHost, Parents) when is_tuple(Entry) ->
     case element(1, Entry) of
         {{V, _}, _, _} when is_binary(V) -> V =:= VHost;
+        {NodeId, _Word} -> lists:member(node_vhost(NodeId, Parents), [VHost, unreachable]);
         _ -> false
     end.
+
+node_vhost({root, {VHost, _XName}}, _Parents) ->
+    VHost;
+node_vhost(NodeId, Parents) ->
+    case Parents of
+        #{NodeId := ParentId} -> node_vhost(ParentId, Parents);
+        _ -> unreachable
+    end.
+
+topic_trie_tables(Config) ->
+    Version = rabbit_ct_broker_helpers:rpc(
+                Config, 0, rabbit_khepri,
+                get_effective_topic_binding_projection_version, []),
+    rabbit_ct_broker_helpers:rpc(
+      Config, 0, rabbit_khepri, topic_trie_table_names, [Version]).
 
 read_binding_table(Config, Node, Table) ->
     rabbit_ct_broker_helpers:rpc(Config, Node, ets, tab2list, [Table]).
@@ -1097,8 +1241,7 @@ count_binding_entries(Config, VHost) ->
 count_trie_entries(Config, VHost) ->
     All = rabbit_ct_broker_helpers:rpc(
             Config, 0, ets, tab2list, [?TOPIC_TRIE_PROJECTION]),
-    length([E || E = {{XSrc, _NodeId, _Word}, _ChildId, _Count} <- All,
-                 element(1, XSrc) =:= VHost]).
+    length(trie_entries_in_vhost(All, VHost)).
 
 shuffle(List) ->
     [X || {_, X} <- lists:sort([{rand:uniform(), X} || X <- List])].
